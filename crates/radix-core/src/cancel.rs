@@ -23,7 +23,7 @@ pub fn never() -> Result<(), Cancelled> {
 #[inline]
 pub(crate) fn check_every_256(
     offset: usize,
-    check: &mut impl FnMut() -> Result<(), Cancelled>,
+    check: &mut (impl FnMut() -> Result<(), Cancelled> + ?Sized),
 ) -> Result<(), Cancelled> {
     if offset.is_multiple_of(256) {
         check()

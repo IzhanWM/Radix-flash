@@ -267,7 +267,9 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Done: path containment (`path.rs`), the exclusion matcher (`exclusion.rs`) and `CloudStorageLocation` (`cloud.rs`), with all of their Swift tests ported.
   - The matcher compares extended grapheme clusters. Case-sensitive matching uses NFC equality; case-insensitive matching uses the full Unicode case fold. When both pattern and name are ASCII, it matches on bytes.
   - The volume's case policy and the `/private` root rewrite are left to the macOS layer (M2).
-- Next: the shared-allocation owner accumulator and deduplicator, then the tree store.
+- Done: the shared-allocation owner accumulator, claims, the summary type and the rebalancer's replacement pass (`shared_allocation.rs`), with the accumulator tests ported. Cooperative cancellation is `Result<(), Cancelled>` (`cancel.rs`).
+  - The deduplicator tests that change a store (removal, replacement, scoping) wait for the tree store, as do `rebalancedStore` and the metadata-based claim, which moves to M2 with `NodeMetadata`.
+- Next: `FileTreeStore` and its mutations.
 
 ### M2 Scan engine (XL)
 - The `radix-fs` macOS backend plus the posix backend.

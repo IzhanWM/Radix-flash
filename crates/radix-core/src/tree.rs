@@ -24,6 +24,12 @@ impl NodeIndex {
         self.0 as usize
     }
 
+    /// An index from its raw `u32` value.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     /// The raw `u32` value.
     #[must_use]
     pub const fn raw(self) -> u32 {

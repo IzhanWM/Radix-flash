@@ -18,11 +18,13 @@ pub mod math;
 pub mod path;
 pub mod record;
 pub mod shared_allocation;
+pub mod snapshot;
 pub mod sort;
 pub mod stats;
 pub mod store;
 pub mod text;
 pub mod tree;
+pub mod volume;
 
 pub use cancel::Cancelled;
 pub use exclusion::ScanExclusionMatcher;

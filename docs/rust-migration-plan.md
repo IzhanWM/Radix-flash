@@ -272,8 +272,10 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Done: `FileTreeStore` (`store.rs`) with the Swift compact arena and logical scopes. It covers removal, batch replacement, combining, scoping, allocated-size replacement and root-leaf updates.
   - Finder name order (`collation.rs`) uses ICU4X root collation: secondary strength with numeric ordering, then tertiary strength, then UTF-16 order as the forced-ordering tie-break. Golden fixtures from the Swift exporter must confirm it, because child order feeds the tree fingerprint.
   - `CancellableSort` (`sort.rs`) does a stable chunked merge, checking for cancellation between chunks.
-  - 50 of the 52 Swift `FileTreeStore` tests are ported, plus the 5 store-dependent deduplicator tests (`tests/store_part1.rs`, `tests/store_part2.rs`). The two volume-reconciliation tests wait for `VolumeCapacityAccounting` (M2).
-- Next: search, sort and filter, then comparison, projection and query.
+  - 50 of the 52 Swift `FileTreeStore` tests are ported, plus the 5 store-dependent deduplicator tests (`tests/store_part1.rs`, `tests/store_part2.rs`). The two volume-reconciliation tests are in `tests/volume.rs`.
+- Done: browser query, whole-scan search, sorting and result shaping (`browser/`, `labels.rs`), using English labels until app localization.
+- Done: `ScanTarget`, `ScanOptions`, `ScanSnapshot` and its updates (`snapshot.rs`), and volume capacity accounting (`volume.rs`). Symlink resolution, mounted-volume lookup and the startup volume's name come from the macOS layer (M2).
+- Next: comparison, projection and query.
 
 ### M2 Scan engine (XL)
 - The `radix-fs` macOS backend plus the posix backend.

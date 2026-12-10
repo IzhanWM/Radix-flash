@@ -111,6 +111,53 @@ impl FileIdentity {
     }
 }
 
+impl FileIdentity {
+    /// The resource identifier usable as trash evidence, if any.
+    #[must_use]
+    pub fn trash_resource_identifier(&self) -> Option<&[u8]> {
+        match self {
+            Self::ResourceIdentifier { data, .. }
+            | Self::FileSystem {
+                resource_evidence: Some(ResourceEvidence::Identifier(data)),
+                ..
+            } => Some(data),
+            Self::FileSystem { .. } => None,
+        }
+    }
+
+    /// Whether supplementary evidence shows `other` is a different file that
+    /// reuses this identity (different resource identifier or birth time).
+    #[must_use]
+    pub fn has_conflicting_trash_evidence(&self, other: &Self) -> bool {
+        if let (Some(lhs), Some(rhs)) = (
+            self.trash_resource_identifier(),
+            other.trash_resource_identifier(),
+        ) && lhs != rhs
+        {
+            return true;
+        }
+        match (self.birth_time(), other.birth_time()) {
+            (Some(lhs), Some(rhs)) => lhs != rhs,
+            _ => false,
+        }
+    }
+
+    /// Whether this is a device and inode identity.
+    #[must_use]
+    pub const fn is_file_system_identity(&self) -> bool {
+        matches!(self, Self::FileSystem { .. })
+    }
+
+    /// The device of a device and inode identity.
+    #[must_use]
+    pub const fn file_system_device_id(&self) -> Option<u64> {
+        match self {
+            Self::FileSystem { device, .. } => Some(*device),
+            Self::ResourceIdentifier { .. } => None,
+        }
+    }
+}
+
 impl PartialEq for FileIdentity {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {

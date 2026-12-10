@@ -961,10 +961,7 @@ fn deep_tree_indexing_and_aggregate_stats_avoid_recursive_traversal() {
     assert_eq!(updated.aggregate_stats().file_count, 0);
 }
 
-// Not ported (no Rust API yet: `VolumeCapacityAccounting`, `ScanTarget`,
-// `VolumeCapacitySnapshot`):
-// - testVolumeReconciliationUpdatesAndReordersExistingRemainderWithoutChangingTopology
-// - testVolumeReconciliationAddsAndRemovesRemainder
+// The two volume-reconciliation tests live in `tests/volume.rs`.
 
 // MARK: - SharedAllocationDeduplicatorTests (tree-store tests)
 

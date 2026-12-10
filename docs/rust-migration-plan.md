@@ -269,7 +269,10 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - The volume's case policy and the `/private` root rewrite are left to the macOS layer (M2).
 - Done: the shared-allocation owner accumulator, claims, the summary type and the rebalancer's replacement pass (`shared_allocation.rs`), with the accumulator tests ported. Cooperative cancellation is `Result<(), Cancelled>` (`cancel.rs`).
   - The deduplicator tests that change a store (removal, replacement, scoping) wait for the tree store, as do `rebalancedStore` and the metadata-based claim, which moves to M2 with `NodeMetadata`.
-- Next: `FileTreeStore` and its mutations.
+- Done: `FileTreeStore` (`store.rs`) with the Swift compact arena and logical scopes. It covers removal, batch replacement, combining, scoping, allocated-size replacement and root-leaf updates.
+  - Finder name order (`collation.rs`) uses ICU4X root collation: secondary strength with numeric ordering, then tertiary strength, then UTF-16 order as the forced-ordering tie-break. Golden fixtures from the Swift exporter must confirm it, because child order feeds the tree fingerprint.
+  - `CancellableSort` (`sort.rs`) does a stable chunked merge, checking for cancellation between chunks.
+- Next: search, sort and filter, then comparison, projection and query.
 
 ### M2 Scan engine (XL)
 - The `radix-fs` macOS backend plus the posix backend.
@@ -341,6 +344,7 @@ M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and 
 | egui looks and feels less native than SwiftUI: no native table, sheets or inspector | Accepted with the egui choice. Use the `muda` native menu bar, a macOS-like theme and system fonts, and AccessKit for VoiceOver |
 | AppKit interop inside a winit window: Quick Look panel, file drag-out (`NSDraggingSource`), Sparkle | Prototype all three in M0 before any UI work. Fallback is a small Objective-C helper compiled with `cc` |
 | Child order and search folding must match Foundation exactly (child order feeds the fingerprint) | Call Foundation through `TextOps` on macOS; parity tests run on macOS |
+| Sibling order depends on `localizedStandardCompare` (ICU collation inside Foundation), and the order feeds fingerprints and the UI | ICU4X root collation with numeric ordering and a forced-order tie-break; verify against Swift-exported golden orderings (punctuation, digits, accents, case, CJK) before M2 parity runs |
 | The scan engine is complex and concurrent; invariants depend on arrival order (hard-link owner is the lexicographically smallest path; parallel results must equal serial) | Port the invariant tests first (M1 dedup tests), then fingerprint parity at multiple worker counts |
 | A big-bang rewrite delivers no user value until cutover | Pin the Swift reference. Dogfood the CLI from M2 and internal app builds from M5 |
 | Half the work can only be tested on a Mac | macOS CI job from M0. Keep portable crates free of macOS dependencies so cloud sessions stay productive |

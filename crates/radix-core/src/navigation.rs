@@ -614,6 +614,13 @@ impl NavigationState {
 }
 
 impl NavigationState {
+    /// Recomputes the table rows for the current focus (Swift
+    /// `refreshTableNodesForCurrentContext`).
+    #[must_use]
+    pub fn refreshing_table_state(&self) -> Self {
+        self.refreshed_table_state(true)
+    }
+
     /// Gives up a failed load of a large folder (back to unrequested).
     #[must_use]
     pub fn failing_table_load(&self, tree_content_id: u64, directory_id: &str) -> Self {

@@ -56,6 +56,21 @@ impl AggregateStatsAccumulator {
         }
     }
 
+    /// Moves one node between the accessible and inaccessible counts when a
+    /// repair changes its accessibility.
+    pub fn replace_accessibility(&mut self, previous: &FileNodeRecord, updated: &FileNodeRecord) {
+        if previous.is_accessible == updated.is_accessible {
+            return;
+        }
+        if updated.is_accessible {
+            self.accessible_item_count = self.accessible_item_count.saturating_add(1);
+            self.inaccessible_item_count = self.inaccessible_item_count.saturating_sub(1);
+        } else {
+            self.accessible_item_count = self.accessible_item_count.saturating_sub(1);
+            self.inaccessible_item_count = self.inaccessible_item_count.saturating_add(1);
+        }
+    }
+
     /// Final stats; total sizes come from the root record.
     #[must_use]
     pub const fn stats(&self, root: &FileNodeRecord) -> AggregateStats {

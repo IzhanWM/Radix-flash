@@ -9,13 +9,16 @@
 
 pub mod cancel;
 pub mod cloud;
+pub mod collation;
 pub mod exclusion;
 pub mod fingerprint;
 pub mod math;
 pub mod path;
 pub mod record;
 pub mod shared_allocation;
+pub mod sort;
 pub mod stats;
+pub mod store;
 pub mod text;
 pub mod tree;
 

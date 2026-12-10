@@ -296,6 +296,14 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Autosave naming and the keep-both collision suffix.
 - Exit: Swift → Rust and Rust → Swift imports give identical fingerprints, and the golden options hash `vrZHfBWHKFSVW/Wj90PXwF3ZDHHCphJAdnb1LmzfeT0=` is reproduced.
 
+**Progress:**
+- Done, in parallel with M1: `radix-archive` reads v3–v5 and writes v4/v5. It covers manifest and section streams, compact nodes and ordinal topology, integrity and size caps, atomic package install, autosave naming and the keep-both suffix. All 61 Swift archive tests are ported. Both pinned options hashes (`vrZHf…` and the legacy cloud-options hash) are reproduced.
+- The LZFSE codec calls `libcompression` through FFI on macOS, which type-checks but hasn't been run, and uses `lzfse_rust` elsewhere.
+- Must verify on a Mac before relying on cross-app archives:
+  - Foundation's pretty-printed layout for **empty arrays**. Default options have no exclusion patterns, so this decides the options fingerprint of most archives.
+  - The Double exponent threshold.
+  - The libcompression path itself.
+
 ### M4 Incremental rescan and live refresh (L)
 - FSEvents checkpoint and history replay (10 s timeout).
 - The planner and its full-scan fallback matrix.
@@ -360,7 +368,7 @@ M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and 
 | **Fork identity.** Bundle ID `com.colinkim.Radix`, the Sparkle feed `tryradix.app/appcast.xml` and its EdDSA key belong to upstream (`colinvkim/Radix`) | Decided: own name, bundle ID and feed, with a one-time settings import. Existing Radix users are not auto-updated to this build |
 | Intel performance: few cores, throttling, 8 GB RAM, integrated GPUs | Intel Mac is a release gate; per-CPU slices; per-architecture worker tuning; compact tree; Metal rendering with cached meshes |
 | Intel CI disappears when GitHub retires `macos-15-intel` (about August 2027) | Intel reference Mac becomes a self-hosted runner |
-| `.radixscan` byte-exactness: Apple JSON pretty-print layout, ISO-8601 dates without fractions, Double `m` values | Golden files from the Swift exporter plus the pinned options hash |
+| `.radixscan` byte-exactness: Apple JSON pretty-print layout (including empty arrays, unverified), ISO-8601 dates without fractions, Double `m` values | Golden files from the Swift exporter plus the pinned options hash |
 
 ## Decisions and rationale
 

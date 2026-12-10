@@ -1,0 +1,23 @@
+[package]
+name = "radix-archive"
+description = "Import and export of .radixscan scan snapshot archives (format v3-v5) for Radix Flash."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+libc.workspace = true
+radix-core.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.3"
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+lzfse_rust = "0.2.1"

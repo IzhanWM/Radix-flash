@@ -308,6 +308,10 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Mesh building off the UI thread, cached per `layoutID`; reactive repaint.
 - Exit: golden layouts match, and a scan of about 1M nodes keeps 60 fps hover, zoom and pan on the **Intel integrated-GPU** reference Mac at Retina resolution.
 
+**Progress:**
+- Done, in parallel with M1: `radix-charts` with treemap and sunburst layout, renderer geometry, hit testing, child grouping, both palettes, colour branches and the free-space overlay. Sunburst arcs come out as `ScreenArc`s with a tessellated outline for the mesh builder.
+- Next: viewport and transform maths, spatial keyboard selection, tooltip content and placement, Discard Pile overlays, and the chart models.
+
 ### M6 App shell and features (XL)
 - Main window:
   - sidebar with Smart Locations, Recents and the Discard Pile drop target;

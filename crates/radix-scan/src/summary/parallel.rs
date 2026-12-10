@@ -330,9 +330,9 @@ pub fn process_foundation_work_item<F: FileSystem>(
     let listing = match listing {
         Ok(listing) => listing,
         Err(ScanError::Cancelled) => return Err(AtomicSummaryWorkError::Cancelled),
-        Err(ScanError::Io(error)) => {
+        Err(error) => {
             check()?;
-            return Ok(warning_result(&item.path, &error, 0));
+            return Ok(warning_result(&item.path, &error.into_io_error(), 0));
         }
     };
 

@@ -17,7 +17,9 @@
 //! - [`policy`] — scan behavior, volume boundaries, worker limits and the
 //!   engine's pure static helpers;
 //! - [`summary`] — the auto-summary gate and probe, the package and
-//!   auto-summary summarizer, and the scan-scoped summary worker pool.
+//!   auto-summary summarizer, and the scan-scoped summary worker pool;
+//! - [`engine`] — `ScanEngine` itself: the parallel scheduler, traversal,
+//!   leaf batching, bottom-up assembly and snapshot construction.
 //!
 //! Foundation-only inputs (`isPackage`, `fileResourceIdentifier`,
 //! `volumeAvailableCapacityForImportantUsage`, the hardware and power state)
@@ -31,6 +33,7 @@ use radix_core::Cancelled;
 
 pub mod descriptor_pool;
 pub mod diagnostics;
+pub mod engine;
 pub mod entry;
 pub mod filter;
 pub mod metadata;
@@ -46,12 +49,18 @@ pub type CancellationCheck<'a> = dyn FnMut() -> Result<(), Cancelled> + 'a;
 
 /// A scan operation stopped by cancellation or a file-system error.
 ///
-/// Swift throws `CancellationError` or an `NSError` in the POSIX domain;
-/// this is the Rust form of the two.
+/// Swift throws `CancellationError`, an `NSError` in the POSIX domain, or
+/// one of `ScanEngine`'s own errors; this is the Rust form of them.
 #[derive(Debug)]
 pub enum ScanError {
     Cancelled,
     Io(io::Error),
+    /// Swift `ScanEngineError.cloudOnlyRoot`: the scan root is a dataless
+    /// cloud placeholder.
+    CloudOnlyRoot,
+    /// Swift `ScanEngineError.missingRootNode`: the scan produced no root,
+    /// or the shallow-listing directory cannot be traversed.
+    MissingRootNode,
 }
 
 impl ScanError {
@@ -59,8 +68,20 @@ impl ScanError {
     #[must_use]
     pub fn raw_os_error(&self) -> Option<i32> {
         match self {
-            Self::Cancelled => None,
             Self::Io(error) => error.raw_os_error(),
+            Self::Cancelled | Self::CloudOnlyRoot | Self::MissingRootNode => None,
+        }
+    }
+
+    /// The error as an [`io::Error`]: the file-system error itself, `ECANCELED`
+    /// for a cancellation, and [`io::ErrorKind::Other`] with the message for
+    /// the engine's own errors.
+    #[must_use]
+    pub fn into_io_error(self) -> io::Error {
+        match self {
+            Self::Io(error) => error,
+            Self::Cancelled => io::Error::from_raw_os_error(libc::ECANCELED),
+            other @ (Self::CloudOnlyRoot | Self::MissingRootNode) => io::Error::other(other.to_string()),
         }
     }
 
@@ -82,6 +103,10 @@ impl fmt::Display for ScanError {
         match self {
             Self::Cancelled => Cancelled.fmt(f),
             Self::Io(error) => error.fmt(f),
+            Self::CloudOnlyRoot => f.write_str(
+                "The selected item is stored only in cloud storage and has no on-disk data to scan.",
+            ),
+            Self::MissingRootNode => f.write_str("The scan could not assemble a root node."),
         }
     }
 }
@@ -89,8 +114,8 @@ impl fmt::Display for ScanError {
 impl std::error::Error for ScanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Cancelled => None,
             Self::Io(error) => Some(error),
+            Self::Cancelled | Self::CloudOnlyRoot | Self::MissingRootNode => None,
         }
     }
 }

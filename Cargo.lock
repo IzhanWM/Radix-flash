@@ -2893,6 +2893,8 @@ dependencies = [
  "clap",
  "libc",
  "radix-core",
+ "radix-fs",
+ "radix-scan",
  "serde",
  "serde_json",
  "tempfile",

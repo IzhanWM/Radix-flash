@@ -53,6 +53,32 @@ impl DirectoryEntry {
         }
     }
 
+    /// An entry whose full path is already built (`child_path(parent,
+    /// name)`), so no second path is allocated. `name_len` is the byte
+    /// length of the last component.
+    ///
+    /// # Panics
+    /// If `name_len` exceeds the path length or does not fall on a
+    /// character boundary.
+    #[must_use]
+    pub fn from_child_path(
+        path: String,
+        name_len: usize,
+        metadata: Option<NodeMetadata>,
+        enumeration_error: Option<i32>,
+        is_directory_hint: Option<bool>,
+    ) -> Self {
+        let name_start = path.len() - name_len;
+        assert!(path.is_char_boundary(name_start));
+        Self {
+            path,
+            name_start,
+            metadata,
+            enumeration_error,
+            is_directory_hint,
+        }
+    }
+
     /// An entry for a listed child: `metadata` is its classified metadata
     /// when the listing read it, and a failed read keeps the error and the
     /// listing's directory hint (Swift `materializedEntry`).

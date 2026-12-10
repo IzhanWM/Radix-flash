@@ -51,6 +51,8 @@ fn duplicate_error(error: &ScanError) -> ScanError {
             Some(code) => ScanError::from_errno(code),
             None => ScanError::Io(io::Error::new(error.kind(), error.to_string())),
         },
+        ScanError::CloudOnlyRoot => ScanError::CloudOnlyRoot,
+        ScanError::MissingRootNode => ScanError::MissingRootNode,
     }
 }
 

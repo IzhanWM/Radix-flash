@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::cancel::Cancelled;
 use crate::collation::localized_standard_compare;
 use crate::math::saturating_add;
-use crate::record::{CloneIdentity, FileIdentity, FileNodeRecord, ResourceEvidence};
+use crate::record::{CloneIdentity, DarwinIdentity, FileIdentity, FileNodeRecord};
 use crate::snapshot::ScanSnapshot;
 use crate::sort::sort_by;
 use crate::store::FileTreeStore;
@@ -644,41 +644,8 @@ struct MovedPathPair<'a> {
     after: &'a str,
 }
 
-/// Swift `FileIdentity.DarwinIdentity`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct DarwinIdentity {
-    file_id: u64,
-    volume_token: u64,
-}
-
-fn decode_darwin_identity(data: &[u8]) -> Option<DarwinIdentity> {
-    let (file_id, volume_token) = data.split_at_checked(8)?;
-    Some(DarwinIdentity {
-        file_id: u64::from_le_bytes(file_id.try_into().ok()?),
-        volume_token: u64::from_le_bytes(volume_token.try_into().ok()?),
-    })
-}
-
-/// Swift `FileIdentity.darwinIdentity`: the archived 16-byte resource
-/// identifier (file ID and volume token), or a native identity's preserved token.
 fn darwin_identity(identity: &FileIdentity) -> Option<DarwinIdentity> {
-    match identity {
-        FileIdentity::FileSystem {
-            inode,
-            resource_evidence: Some(ResourceEvidence::VolumeToken(token)),
-            ..
-        } => Some(DarwinIdentity {
-            file_id: *inode,
-            volume_token: *token,
-        }),
-        FileIdentity::FileSystem {
-            inode,
-            resource_evidence: Some(ResourceEvidence::Identifier(data)),
-            ..
-        } => decode_darwin_identity(data).filter(|identity| identity.file_id == *inode),
-        FileIdentity::FileSystem { .. } => None,
-        FileIdentity::ResourceIdentifier { data, .. } => decode_darwin_identity(data),
-    }
+    identity.darwin_identity()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

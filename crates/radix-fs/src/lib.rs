@@ -4,13 +4,16 @@
 //! following symlinks, and resolves children relative to it, so a path
 //! swapped for a symlink mid-scan cannot redirect the walk. Entries come in
 //! batches with the metadata the scan needs, which on macOS one
-//! `getattrlistbulk(2)` call returns (M2 macOS backend) and elsewhere
-//! `readdir` plus `fstatat` provide ([`posix`]).
+//! `getattrlistbulk(2)` call returns (`macos`) and elsewhere `readdir` plus
+//! `fstatat` provide ([`posix`]).
 
 use std::io;
 
 use radix_core::record::{CloneIdentity, FileIdentity, Timestamp};
 
+mod attr;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod posix;
 
 /// A validated child name: non-empty, not `.` or `..`, no `/` or NUL, and
@@ -69,12 +72,41 @@ pub struct EntryMetadata {
     pub finder_package_flag: Option<bool>,
 }
 
+/// What the listing itself said about an entry. Unlike [`EntryMetadata`]
+/// this is present when reading the metadata failed, so the scanner can
+/// still apply its hidden and dataless filters and its directory hint to
+/// failed entries (Swift `parsedEntry` computes these before it looks at
+/// `ATTR_CMN_ERROR`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryHints {
+    /// Whether the entry is a directory, when the listing says.
+    pub is_directory: Option<bool>,
+    /// Hidden by flag (`UF_HIDDEN`) or name.
+    pub is_hidden: bool,
+    /// Flagged `SF_DATALESS`.
+    pub is_dataless: bool,
+}
+
+impl EntryHints {
+    /// The hints implied by successfully read metadata.
+    #[must_use]
+    pub const fn from_metadata(metadata: &EntryMetadata) -> Self {
+        Self {
+            is_directory: Some(metadata.is_directory),
+            is_hidden: metadata.is_hidden,
+            is_dataless: metadata.is_dataless,
+        }
+    }
+}
+
 /// One enumerated child.
 #[derive(Clone, Debug)]
 pub struct DirEntry {
     pub name: ChildName,
     /// The metadata, or the error that prevented reading it.
     pub metadata: Result<EntryMetadata, i32>,
+    /// Listing-level facts, available even when `metadata` is an error.
+    pub hints: EntryHints,
 }
 
 /// One batch from [`Directory::read_batch`].
@@ -112,7 +144,17 @@ pub trait Directory: Send + Sized {
     /// Reads the next batch, or `None` at the end.
     ///
     /// # Errors
-    /// The read error.
+    /// The read error. An error of kind [`io::ErrorKind::Unsupported`] is
+    /// special: it means the backend's fast listing path cannot describe
+    /// this directory (Swift `BulkDirectoryEnumerator.StreamError.unavailable`:
+    /// `getattrlistbulk` failed with `EINVAL`, `ENOTSUP` or `ENOSYS`, a batch
+    /// lacked required attributes, or a name was not representable). The
+    /// caller must discard every batch this directory has returned so far;
+    /// the next call restarts the listing from the beginning through the
+    /// backend's fallback path (`readdir` plus per-entry metadata), exactly as
+    /// Swift discards uncommitted native batches and re-lists through
+    /// Foundation. Backends switch to the fallback silently when nothing has
+    /// been returned yet, so callers only see this error mid-listing.
     fn read_batch(&mut self) -> io::Result<Option<Batch>>;
 
     /// Metadata of one child, without following symlinks.

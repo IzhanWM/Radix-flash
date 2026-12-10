@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 
 use radix_core::record::{FileIdentity, Timestamp};
 
-use crate::{Batch, ChildName, DirEntry, Directory, EntryMetadata, FileSystem, VolumeCapacity};
+use crate::{Batch, ChildName, DirEntry, Directory, EntryHints, EntryMetadata, FileSystem, VolumeCapacity};
 
 /// Entries per batch (one `readdir` pass reads until this many or the end).
 const BATCH_SIZE: usize = 512;
@@ -30,8 +30,9 @@ pub struct PosixDirectory {
     finished: bool,
 }
 
+/// An owned `DIR*`, closed on drop.
 #[derive(Debug)]
-struct DirStream(NonNull<libc::DIR>);
+pub(crate) struct DirStream(pub(crate) NonNull<libc::DIR>);
 
 // SAFETY: the stream is owned by exactly one `PosixDirectory` and only used
 // through `&mut self`, so it is never accessed from two threads at once.
@@ -46,11 +47,11 @@ impl Drop for DirStream {
     }
 }
 
-fn c_string(value: &str) -> io::Result<CString> {
+pub(crate) fn c_string(value: &str) -> io::Result<CString> {
     CString::new(value).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-fn stat_at(dir_fd: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
+pub(crate) fn stat_at(dir_fd: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `name` is NUL-terminated and `status` is a valid out pointer.
     let result = unsafe {
@@ -68,7 +69,7 @@ fn stat_at(dir_fd: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
     Ok(unsafe { status.assume_init() })
 }
 
-fn stat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
+pub(crate) fn stat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `fd` is open and `status` is a valid out pointer.
     let result = unsafe { libc::fstat(fd, status.as_mut_ptr()) };
@@ -85,12 +86,12 @@ fn identity_of(status: &libc::stat) -> FileIdentity {
 }
 
 #[allow(clippy::unnecessary_cast)]
-fn is_directory(status: &libc::stat) -> bool {
+pub(crate) fn is_directory(status: &libc::stat) -> bool {
     status.st_mode & libc::S_IFMT == libc::S_IFDIR
 }
 
 #[allow(clippy::unnecessary_cast)]
-fn is_symlink(status: &libc::stat) -> bool {
+pub(crate) fn is_symlink(status: &libc::stat) -> bool {
     status.st_mode & libc::S_IFMT == libc::S_IFLNK
 }
 
@@ -149,7 +150,7 @@ fn metadata_from_stat(
     }
 }
 
-fn readable_at(dir_fd: libc::c_int, name: &CStr, symlink: bool) -> bool {
+pub(crate) fn readable_at(dir_fd: libc::c_int, name: &CStr, symlink: bool) -> bool {
     if symlink {
         return true;
     }
@@ -157,7 +158,7 @@ fn readable_at(dir_fd: libc::c_int, name: &CStr, symlink: bool) -> bool {
     unsafe { libc::faccessat(dir_fd, name.as_ptr(), libc::R_OK, libc::AT_EACCESS) == 0 }
 }
 
-fn open_directory_at(dir_fd: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
+pub(crate) fn open_directory_at(dir_fd: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     // SAFETY: `name` is NUL-terminated; the returned descriptor is owned below.
     let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
@@ -180,14 +181,22 @@ impl PosixDirectory {
         })
     }
 
-    fn stream(&mut self) -> io::Result<NonNull<libc::DIR>> {
-        if let Some(stream) = &self.stream {
-            return Ok(stream.0);
-        }
-        // `fdopendir` takes ownership of its descriptor, so give it a duplicate
-        // and keep `fd` for descriptor-relative calls.
-        // SAFETY: `self.fd` is open.
-        let duplicate = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    fn stream(&mut self) -> io::Result<&mut DirStream> {
+        let stream = match self.stream.take() {
+            Some(stream) => stream,
+            None => DirStream::open(self.fd.as_raw_fd())?,
+        };
+        Ok(self.stream.insert(stream))
+    }
+}
+
+impl DirStream {
+    /// Opens a stream over a duplicate of `fd`, positioned at the first
+    /// entry. `fdopendir` takes ownership of its descriptor, so the caller
+    /// keeps `fd` for descriptor-relative calls.
+    pub(crate) fn open(fd: libc::c_int) -> io::Result<Self> {
+        // SAFETY: `fd` is an open descriptor; `fcntl` only duplicates it.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if duplicate < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -202,8 +211,77 @@ impl PosixDirectory {
             }
             return Err(error);
         };
-        self.stream = Some(DirStream(pointer));
-        Ok(pointer)
+        // The duplicate shares the file offset, which an earlier reader of
+        // `fd` (such as `getattrlistbulk`) may have advanced.
+        // SAFETY: `pointer` is the live stream just opened.
+        unsafe { libc::rewinddir(pointer.as_ptr()) };
+        Ok(Self(pointer))
+    }
+
+    /// Reads the next entry other than `.` and `..`: its name and whether
+    /// `d_type` says it is a directory. `Ok(None)` at the end.
+    pub(crate) fn next_entry(&mut self) -> io::Result<Option<(std::ffi::CString, Option<bool>)>> {
+        loop {
+            // `readdir` reports errors only through `errno`.
+            set_errno(0);
+            // SAFETY: `self.0` is a live `DIR*` owned by this stream.
+            let entry = unsafe { libc::readdir(self.0.as_ptr()) };
+            if entry.is_null() {
+                let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                return if code == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::from_raw_os_error(code))
+                };
+            }
+            // SAFETY: `entry` points to a valid `dirent` until the next
+            // `readdir`; `d_name` is NUL-terminated. The name is copied out.
+            let (name, kind) = unsafe {
+                (
+                    CStr::from_ptr((*entry).d_name.as_ptr()).to_owned(),
+                    (*entry).d_type,
+                )
+            };
+            if name.as_bytes() == b"." || name.as_bytes() == b".." {
+                continue;
+            }
+            let is_directory = match kind {
+                libc::DT_UNKNOWN => None,
+                libc::DT_DIR => Some(true),
+                _ => Some(false),
+            };
+            return Ok(Some((name, is_directory)));
+        }
+    }
+}
+
+/// One readdir entry with `fstatat` metadata.
+fn entry_at(
+    dir_fd: libc::c_int,
+    raw_name: &CStr,
+    name: ChildName,
+    is_directory_hint: Option<bool>,
+    device: u64,
+) -> DirEntry {
+    match stat_at(dir_fd, raw_name) {
+        Ok(status) => {
+            let readable = readable_at(dir_fd, raw_name, is_symlink(&status));
+            let metadata = metadata_from_stat(&status, Some(name.as_str()), Some(device), readable);
+            DirEntry {
+                name,
+                hints: EntryHints::from_metadata(&metadata),
+                metadata: Ok(metadata),
+            }
+        }
+        Err(error) => DirEntry {
+            hints: EntryHints {
+                is_directory: is_directory_hint,
+                is_hidden: name.is_dot_file(),
+                is_dataless: false,
+            },
+            name,
+            metadata: Err(error.raw_os_error().unwrap_or(libc::EIO)),
+        },
     }
 }
 
@@ -232,48 +310,29 @@ impl Directory for PosixDirectory {
         if self.finished {
             return Ok(None);
         }
-        let stream = self.stream()?;
         let dir_fd = self.fd.as_raw_fd();
+        let device = self.device;
         let mut batch = Batch::default();
         while batch.enumerated_item_count < BATCH_SIZE {
-            // `readdir` reports errors only through `errno`.
-            set_errno(0);
-            // SAFETY: `stream` is a live `DIR*` owned by this directory.
-            let entry = unsafe { libc::readdir(stream.as_ptr()) };
-            if entry.is_null() {
-                let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if code != 0 {
+            let (raw_name, is_directory_hint) = match self.stream()?.next_entry() {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
                     self.finished = true;
-                    return Err(io::Error::from_raw_os_error(code));
+                    break;
                 }
-                self.finished = true;
-                break;
-            }
-            // SAFETY: `entry` points to a valid `dirent` until the next `readdir`;
-            // `d_name` is NUL-terminated.
-            let raw_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let bytes = raw_name.to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
+                Err(error) => {
+                    self.finished = true;
+                    return Err(error);
+                }
+            };
             batch.enumerated_item_count += 1;
-            let Some(name) = ChildName::from_bytes(bytes) else {
+            let Some(name) = ChildName::from_bytes(raw_name.as_bytes()) else {
                 batch.invalid_name_count += 1;
                 continue;
             };
-            let metadata = match stat_at(dir_fd, raw_name) {
-                Ok(status) => {
-                    let readable = readable_at(dir_fd, raw_name, is_symlink(&status));
-                    Ok(metadata_from_stat(
-                        &status,
-                        Some(name.as_str()),
-                        Some(self.device),
-                        readable,
-                    ))
-                }
-                Err(error) => Err(error.raw_os_error().unwrap_or(libc::EIO)),
-            };
-            batch.entries.push(DirEntry { name, metadata });
+            batch
+                .entries
+                .push(entry_at(dir_fd, &raw_name, name, is_directory_hint, device));
         }
         if batch.enumerated_item_count == 0 && self.finished {
             return Ok(None);
@@ -295,7 +354,7 @@ impl Directory for PosixDirectory {
 }
 
 #[cfg(target_os = "linux")]
-fn set_errno(value: libc::c_int) {
+pub(crate) fn set_errno(value: libc::c_int) {
     // SAFETY: `__errno_location` returns this thread's errno slot.
     unsafe {
         *libc::__errno_location() = value;
@@ -303,7 +362,7 @@ fn set_errno(value: libc::c_int) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-fn set_errno(value: libc::c_int) {
+pub(crate) fn set_errno(value: libc::c_int) {
     // SAFETY: `__error` returns this thread's errno slot.
     unsafe {
         *libc::__error() = value;

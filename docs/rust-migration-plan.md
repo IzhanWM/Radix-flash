@@ -1,0 +1,281 @@
+# Radix → Rust migration plan
+
+Status: draft for review · Scope: full rewrite of the macOS app in Rust, shipped as one cutover release.
+
+## Decisions taken
+
+| Question | Decision |
+|---|---|
+| Platforms | **macOS only** (same as today, macOS 14+) |
+| Strategy | **Full rewrite**, one switch-over release. The Swift app stays the shipping product until then |
+| GUI | **egui / eframe** |
+| `.radixscan` compatibility | **Open** (see [Open decisions](#open-decisions)); needed before milestone M3 |
+
+## What we are porting
+
+About 51k lines of Swift app code and 52k lines of tests (about 1,234 Swift Testing cases).
+
+| Area | Swift lines | Nature | Port difficulty |
+|---|---:|---|---|
+| Scan engine and enumeration (`ScanEngine`, `BulkDirectoryEnumerator`, `AtomicDirectorySummary*`, descriptor pool, metadata loader) | ~9k | Darwin syscalls, custom parallel scheduler | **Hardest** |
+| Tree model (`FileTreeStore`, `FileNodeRecord`, `ScanSnapshot`) | ~3.6k | Pure value code, CSR (compressed sparse row) arena | Medium |
+| Archive (`ScanArchive*`) | ~3k | LZFSE + JSON + SHA-256, strict validation | Medium (byte-exact) |
+| Comparison and projection | ~2.5k | Pure | Medium |
+| Incremental rescan, FSEvents, live refresh | ~2.2k | FSEvents + pure planner | Medium-hard |
+| Search, sort, browser | ~1.7k | Pure, but locale-aware collation and folding | Medium |
+| Chart geometry, colours, viewport | ~3.5k | Pure maths | Medium |
+| View models (`AppModel` 3.4k, Trash flow, navigation, sidebar cache, refresh) | ~7.6k | Main-actor/Combine state machines | Medium (redesign) |
+| SwiftUI views and AppKit glue (`Features/*`, `Shared/*`) | ~11k | Rewrite from scratch in egui | Large |
+| OS integration (Trash, permanent delete, Quick Look, Full Disk Access, drag & drop, Sparkle, defaults) | ~2.5k | AppKit / Darwin | Medium, a few sharp edges |
+
+The full maps of each area are summarised in the [Appendix](#appendix-invariants-the-port-must-preserve).
+
+## Target architecture
+
+### Workspace layout
+
+A Cargo workspace at the repo root, next to the Swift sources until cutover:
+
+```
+Cargo.toml                 workspace
+crates/
+  radix-core/              tree store and mutations, node records, saturating size maths,
+                           hard-link/clone dedup, exclusion matcher, path containment,
+                           search/sort/filter, comparison + projection + query,
+                           progress model, incremental planner, navigation and Discard Pile state,
+                           TextOps trait (collation, folding, formatting)
+  radix-fs/                FileSystem trait + backends:
+                             macos  – getattrlistbulk, openat(O_NOFOLLOW|O_RESOLVE_BENEATH),
+                                      clone IDs, getmntinfo, firmlinks, FSEvents history
+                             posix  – openat + fstatat; dev/test backend for Linux, not shipped
+  radix-scan/              scan scheduler, descriptor pool, package classifier,
+                           atomic directory summaries, volume accounting, incremental service
+  radix-archive/           .radixscan read (v3–v5) / write (v5), autosave naming
+  radix-charts/            sunburst + treemap layout, colours, hit-testing, viewport,
+                           spatial keyboard selection; outputs plain shapes, no egui dependency
+  radix-platform/          macOS services via objc2: identity-bound Trash, permanent delete,
+                           reveal/open/Terminal, pasteboard, Quick Look, Full Disk Access probe,
+                           volumes/Smart Locations, NSUserDefaults prefs, Sparkle
+  radix-i18n/              .xcstrings loader + CLDR plural rules
+  radix-app/               eframe app: AppState + controllers, views, menus, shortcuts
+  radix-cli/               dev tool: scan, fingerprint, export, import, compare, bench
+xtask/                     bundle .app, lipo universal binary, codesign, notarize, parity runs
+parity/fixtures/           golden data exported from the Swift app
+```
+
+The Swift app in `Radix/` keeps building and shipping until the cutover release. It is deleted afterwards.
+
+### Key crates
+
+| Need | Crate |
+|---|---|
+| GUI, tables, accessibility | `eframe`, `egui`, `egui_extras` (virtualised tables); AccessKit is built in and exposes a real macOS AX tree |
+| Native menu bar | `muda` |
+| AppKit / Foundation / Quick Look / FSEvents | `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-quick-look-ui`, `objc2-core-services` |
+| Syscalls | `libc` (`getattrlistbulk`, `openat`, `clonefile`, `ATTR_CMNEXT_CLONEID` are all present) |
+| Concurrency | std threads + `crossbeam` channels and deques; an `Arc<AtomicBool>` cancellation token |
+| Archive | `lzfse_rust` (raw LZFSE streams, the same format Apple's `compression_stream` writes), `sha2`, `base64`, `serde_json` with a custom formatter |
+| File dialogs | `rfd` (uses `NSOpenPanel`) |
+| Updates | Sparkle.framework, linked through objc2 (`SPUStandardUpdaterController`) |
+| Tests and benchmarks | `rstest` (table-driven cases replace `@Test(arguments:)`), `proptest`, `criterion`, `cargo-mutants` |
+
+Feasibility checks already done in the cloud environment:
+- An eframe window renders headlessly under Xvfb.
+- An LZFSE round trip works.
+- Code using `objc2-app-kit` and `libc::getattrlistbulk` type-checks for `aarch64-apple-darwin`.
+
+### Swift → Rust mapping
+
+- **Actors and AsyncStream → threads + channels.** The scan engine keeps the Swift design:
+  - one scheduler that owns the LIFO work stack and the key-ordered completion maps;
+  - worker threads for enumeration, leaf batches and summaries;
+  - the same worker-count formula, `clamp(cpu/2, 2, 8)` and so on;
+  - cancellation checks every 64–256 items.
+
+  The UI receives `Progress`, `Warning` and `Finished(Arc<Snapshot>)` messages.
+- **`@MainActor AppModel` + Combine → one `AppState` owned by the eframe app.** `AppModel` is split into the controllers that already exist as seams:
+  - navigation, which is already an immutable value type;
+  - Trash flow, comparison flow, tour, presentation, sidebar cache and folder refresh.
+
+  Background work posts results back over a channel and calls `ctx.request_repaint()`. The Swift "struct of closures" view actions (`WorkspaceActions` and similar) become a `UiAction` enum.
+- **`FileTreeStore` → the same CSR arena, behind an `Arc` and immutable.** Mutations return a new store, as in Swift.
+  - Memory improvement: store only each node's name and parent index, and derive full paths. Today every node carries its full path `String` plus a `URL`.
+  - Fingerprints are computed over the derived paths, so parity is unaffected.
+- **SwiftUI `Canvas` layers → egui `Painter`.**
+  - The base chart is tessellated once per `layoutID` into a cached `egui::Mesh`.
+  - Discard Pile, selection and hover overlays are drawn every frame.
+  - Zoom and pan apply a transform to the cached mesh, then re-tessellate when idle.
+  - Animations reuse the existing curves: 0.16 s cubic ease-out for the viewport, 0.22 s ease-in-out for layout changes.
+- **Locale-sensitive text → a `TextOps` trait.**
+  - The macOS implementation calls Foundation (`localizedStandardCompare`, `stringByFoldingWithOptions`, `NSByteCountFormatter`, `NSDateFormatter`) for exact parity with Swift. Child order depends on this, and child order is part of the tree fingerprint.
+  - An ICU4X implementation lets the portable crates run on Linux.
+- **Localisation.** Keep the three `.xcstrings` catalogs as the source of truth: 725 keys, 8 languages, 181 of them plural. A small Rust loader reads them, maps `%@` / `%lld` placeholders, and applies CLDR plural rules. Translators' workflow does not change.
+
+## How we prove parity
+
+1. **Port the pure test groups as Rust unit tests.**
+   - Groups: tree store, dedup, exclusions, search/sort, comparison, chart geometry, navigation and Discard Pile state, the incremental planner.
+   - This is roughly 20k lines of Swift tests, all with in-memory fixtures.
+2. **Export golden data from the Swift app.**
+   - Add one env-gated Swift test that dumps the existing builders' output into `parity/fixtures/` as JSON: `makeTestSnapshot`, `makeComparisonSnapshot`, `makeArchiveSnapshot`, chart layouts, comparison rows and projections, and sample `.radixscan` files.
+   - Rust tests read these files, so geometry and comparison results must match exactly instead of being re-derived.
+3. **Fingerprint the scan trees.**
+   - Port `ScanResultFingerprint`: FNV-1a 64-bit over length-prefixed big-endian fields.
+   - The Swift `RADIX_BENCH_FULL_SCAN_SCALING_RESULT` line already emits tree, semantic, representation and warning fingerprints. `radix-cli scan --bench-json` emits the same JSON.
+   - `xtask parity` runs both apps over the same inputs and diffs the results:
+     - the adversarial fixture tree from the tests;
+     - `/Applications`, `~/Library` and `/`;
+     - every worker count (port `tools/check-scan-worker-representation.py`).
+4. **Disk-based scan tests.**
+   - Port the `ScanEngineTests` family as Rust integration tests over temp directories.
+   - Clone, firmlink, Finder-bit, dataless and FSEvents cases are behind `#[cfg(target_os = "macos")]`.
+5. **Mutation tests.** The 15 deliberate mutations in `tools/verify-test-audit-mutations.py` become a `cargo-mutants` allowlist that CI expects to be caught.
+6. **Performance.**
+   - Port the `RADIX_BENCH_*` output lines and reuse `tools/benchmark-rejected-probe.py` against the Rust binary.
+   - Release gate: Rust wall time and peak RSS are no worse than Swift on the same Mac.
+7. **UI acceptance.**
+   - The `verify-radix` recipes (scan, disk-map navigation, search and filter, Discard Pile and Trash, snapshot export/import) are the acceptance checklist.
+   - Because egui exposes AccessKit through the macOS AX API, the existing AX harness can drive the Rust app once widgets carry stable AX identifiers.
+
+## Where work can run
+
+| Where | Can do |
+|---|---|
+| **Cloud sessions (Linux)** | Build and test the portable crates (`radix-core`, `radix-charts`, `radix-archive`, `radix-i18n`, and the scan engine on the posix backend). Run the egui app under Xvfb with a stub platform for screenshots. `cargo clippy --target aarch64-apple-darwin` type-checks macOS code but cannot link or run it |
+| **A Mac (dev machine or macOS CI)** | Everything macOS-specific: the getattrlistbulk backend, clones, FSEvents, Trash, Quick Look, parity and benchmark runs, `.app` bundling, signing, notarisation, AX verification |
+
+**CI.** Add `.github/workflows/rust.yml`:
+- a Linux job: fmt, clippy, portable-crate tests, `clippy --target aarch64-apple-darwin`;
+- a macOS job: full tests, `xtask bundle`, parity on fixtures.
+
+The existing Swift `tests.yml` stays until cutover.
+
+## Milestones
+
+Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the size of the Swift code and tests being replaced.
+
+### M0 Foundations (M)
+- Workspace, CI, lint config, `xtask`.
+- **De-risk the macOS shell first.** Build a signed eframe "hello" `.app` with:
+  - a `muda` menu bar;
+  - Sparkle.framework linked and checking a test appcast;
+  - a Quick Look panel opened from the egui window;
+  - a file drag out of the egui window;
+  - the AccessKit tree visible to the AX harness.
+
+  These are the places egui and winit could fight AppKit, so they need proof before UI work starts.
+- Port `ScanResultFingerprint`. Add the Swift golden-data exporter.
+- Exit: a signed hello-world `.app` passes all five probes on a Mac.
+
+### M1 Core model (L)
+- Tree store with `removingSubtrees`, `replacingSubtrees`, `logicalScope` and ancestor repair.
+- Node records, the shared-allocation owner accumulator and deduplicator, saturating maths.
+- Exclusion matcher, path containment.
+- Search, filter and sort; `CancellableSort`.
+- Comparison, projection and query.
+- Navigation state; Discard Pile state, including a 50-level undo.
+- Exit: the ported pure tests pass on Linux and macOS, and golden comparison and tree fixtures match.
+
+### M2 Scan engine (XL)
+- The `radix-fs` macOS backend plus the posix backend.
+- Scheduler, descriptor pool (limit 128, EMFILE eviction), leaf batching (2,048).
+- Package classifier, namespace and hidden filters, exclusions applied during enumeration.
+- Atomic summaries: the probe with its thresholds, and the pool.
+- Mount boundaries and APFS containers, firmlinks.
+- Hard-link and clone correction, volume accounting ("System & Unattributed" when the gap is at least 64 MiB).
+- Progress model (weights, frontier extrapolation, never regresses), warnings, cancellation.
+- Exit: fingerprints match Swift on the fixture suite and on `/Applications` + home at every worker count, and benchmarks are no worse than Swift.
+
+### M3 Archive and autosave (M) — needs the snapshot decision
+- Read v3–v5 and write v5: manifest, compact `nodes.jsonl.lzfse`, `topology.json.lzfse`, warnings, stats, integrity and size caps.
+- Apple-style pretty-printed JSON for the scan-options fingerprint.
+- Autosave naming and the keep-both collision suffix.
+- Exit: Swift → Rust and Rust → Swift imports give identical fingerprints, and the golden options hash `vrZHfBWHKFSVW/Wj90PXwF3ZDHHCphJAdnb1LmzfeT0=` is reproduced.
+
+### M4 Incremental rescan and live refresh (L)
+- FSEvents checkpoint and history replay (10 s timeout).
+- The planner and its full-scan fallback matrix.
+- Relist and subtree-rescan execution and splice.
+- The live watcher (0.6 s latency, 4,096-event buffer), and the folder refresh controller (1 s debounce, 5 s max).
+- Exit: the "incremental equals full scan" tests and the fallback tests pass on macOS.
+
+### M5 Disk maps (L)
+- Port sunburst and treemap geometry, colour resolvers, child grouping, free space and viewport maths, with golden layouts.
+- egui rendering: hover, tooltips, click, double-click and centre-click semantics; arrow-key spatial selection; ⌘-scroll, pinch and drag pan; animations; Discard Pile marks; drag images.
+- Exit: golden layouts match, and a scan of about 1M nodes keeps hover and zoom smooth (60 fps target) on the reference Mac.
+
+### M6 App shell and features (XL)
+- Main window:
+  - sidebar with Smart Locations, Recents and the Discard Pile drop target;
+  - header with breadcrumbs, metric strip, warnings popover and read-only badge;
+  - resizable split (0.56 default, persisted);
+  - virtualised file table;
+  - inspector, including the multi-selection view.
+- Toolbar, all menu shortcuts, search bar and filters, Go to Path with Tab completion.
+- Comparison view: Significant/All modes, kind filters, confidence banner.
+- Discard Pile review, plus Trash and permanent-delete flows behind `TrashSafetyPolicy` and its cloud-storage confirmation.
+- Settings (four tabs), onboarding and the guided tour (practice directory), sidebar scan cache (250k-node LRU), usage stats, read-only mode.
+- Drag in (folders, `.radixscan` files), drag out (with a reconciliation rescan), and opening `.radixscan` files from Finder.
+- Exit: every `verify-radix` recipe passes on the Rust app.
+
+### M7 macOS integration and release engineering (M–L)
+- Quick Look with arrow-key forwarding.
+- Full Disk Access detection and the permission advisor.
+- Sparkle with the same appcast keys.
+- All 8 languages; appearance override; AX labels everywhere.
+- App icon: export `AppIcon.icon` to `.icns` once with Xcode.
+- Universal binary, hardened runtime, notarisation.
+- Read the same `NSUserDefaults` keys so settings, recents (`recentTargets`) and `usageStats` carry over untouched.
+- Exit: a signed, notarised build installs over the Swift build and keeps every setting, recent scan and stat.
+
+### M8 Parity sign-off and cutover (M)
+- A beta through a Sparkle beta channel, side-by-side parity and benchmark runs on several Macs, and a bug bash.
+- Release. Then delete `Radix/`, `RadixCoreTests/`, `Package.swift` and the Xcode project, and retire `tests.yml`.
+
+M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and M4 depend on M2.
+
+**Swift freeze policy (recommended):** from M0 onwards the Swift app takes only critical fixes. Any behaviour change must land in both codebases, or the Rust port chases a moving target.
+
+## Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| egui looks and feels less native than SwiftUI: no native table, sheets or inspector | Accepted with the egui choice. Use the `muda` native menu bar, a macOS-like theme and system fonts, and AccessKit for VoiceOver |
+| AppKit interop inside a winit window: Quick Look panel, file drag-out (`NSDraggingSource`), Sparkle | Prototype all three in M0 before any UI work. Fallback is a small Objective-C helper compiled with `cc` |
+| Child order and search folding must match Foundation exactly (child order feeds the fingerprint) | Call Foundation through `TextOps` on macOS; parity tests run on macOS |
+| The scan engine is complex and concurrent; invariants depend on arrival order (hard-link owner is the lexicographically smallest path; parallel results must equal serial) | Port the invariant tests first (M1 dedup tests), then fingerprint parity at multiple worker counts |
+| A big-bang rewrite delivers no user value until cutover | Freeze Swift. Dogfood the CLI from M2 and internal app builds from M5 |
+| Half the work can only be tested on a Mac | macOS CI job from M0. Keep portable crates free of macOS dependencies so cloud sessions stay productive |
+| **Fork identity.** Bundle ID `com.colinkim.Radix`, the Sparkle feed `tryradix.app/appcast.xml` and its EdDSA key belong to upstream (`colinvkim/Radix`) | Decide early (see below). A drop-in upgrade for existing users needs upstream's signing key and feed. Otherwise use a new bundle ID and feed, and import settings once from the old defaults domain |
+| `.radixscan` byte-exactness: Apple JSON pretty-print layout, ISO-8601 dates without fractions, Double `m` values | Golden files from the Swift exporter plus the pinned options hash |
+
+## Open decisions
+
+1. **`.radixscan` compatibility.** Recommended: read v3–v5 and write v5, so Swift and Rust builds open each other's files during the beta and users keep their autosaved history. Alternatives: import-only, or a new format.
+2. **Distribution identity.** Ship under the upstream bundle ID and Sparkle feed (needs upstream's cooperation and key), or under your own identity.
+3. **Swift freeze policy** during the rewrite (recommended: critical fixes only).
+4. **Minimum macOS and CPU.** Keep macOS 14+ and ship a universal binary (Apple silicon + Intel)?
+5. **Where macOS testing runs.** Your Mac, GitHub-hosted macOS runners, or the `xcode-27` runner that `tests.yml` already uses.
+
+## Appendix: invariants the port must preserve
+
+These come from the Swift test suite; the test names are the ones to port first.
+
+1. Hard links count once; the owner is the lexicographically smallest path regardless of arrival order (`testHardLinkedFilesOnlyCountAllocatedStorageOnce`, `testWinnerAndCorrectionsAreIndependentOfArrivalOrder`).
+2. APFS clones are deduplicated but keep their unique resource-fork allocation (`testAPFSClonedFilesOnlyCountAllocatedStorageOnce`, `testAPFSClonePreservesUniqueResourceForkAllocation`).
+3. Parallel results equal serial results, and bulk results equal Foundation results (`testParallelDirectoryTraversalMatchesSerialTraversal`, `testBulkAndFoundationScannersMatchAdversarialFixture`).
+4. Children are ordered by allocated size descending, then Finder natural order (`testDirectoryChildrenAreOrderedDeterministically`).
+5. Packages are leaves by default and include their nested contents (`testPackagesAreLeafNodesByDefault`).
+6. Auto-summaries apply at ≥5,000 files, average ≤4 KiB, depth ≥2 (depth 1 for `node_modules` / `.pnpm`); probe limits are 40,000 / 5,000 visits (`testAutoSummaryRespectsEnabledFlagAndFileCountThreshold`).
+7. Exclusions: `*` never crosses `/`, `**` works, a trailing `/` means directories only, `.DS_Store` is always excluded, and excluded bytes never roll up.
+8. Symlinks are never followed; a directory swapped mid-scan is refused (`testDirectorySymlinkSwapAfterDiscoveryIsRefused`).
+9. Nested mounts become leaves, firmlinks are traversed, and volume scans add "System & Unattributed" when the gap is at least 64 MiB on non-APFS volumes.
+10. Size arithmetic saturates and never overflows.
+11. Tree edits repair ancestor totals and re-sort children.
+12. Progress never goes backwards and never reaches "finalizing" early.
+13. An incremental rescan equals a full scan, with defined fallbacks for hard links, changed clones, events inside summaries, dropped or mount events, and imported or incomplete baselines.
+14. Archive v5 requires all checksums and byte counts, applies size caps before and after decompression, still imports v3/v4, and rejects an options-fingerprint mismatch.
+15. Comparison matches by relative path; rows never overlap; a new link or clone does not move shared allocation; moves are reported only when file identity is unambiguous; coverage warnings suppress rows.
+16. Deletion safety: firmlink roots are protected (with a fallback list), Trash moves are bound to file identity, permanent delete leaves replaced or changed items alone, and read-only mode blocks everything.
+17. Search is Unicode-normalised and grapheme-safe, applies the same rules in both scopes, and has exact size boundaries (KB = 1000).
+18. Treemap tiles are proportional without overlap, with small siblings aggregated (<120 pt²). The sunburst top level covers 360° with children inside the parent arc and a 2° minimum. Branch colours stay stable when sort order changes.

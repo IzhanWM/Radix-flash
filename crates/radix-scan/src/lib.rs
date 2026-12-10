@@ -15,7 +15,9 @@
 //! - [`warnings`] — `ScanWarningFactory`;
 //! - [`diagnostics`] — `ScanDiagnostics`;
 //! - [`policy`] — scan behavior, volume boundaries, worker limits and the
-//!   engine's pure static helpers.
+//!   engine's pure static helpers;
+//! - [`summary`] — the auto-summary gate and probe, the package and
+//!   auto-summary summarizer, and the scan-scoped summary worker pool.
 //!
 //! Foundation-only inputs (`isPackage`, `fileResourceIdentifier`,
 //! `volumeAvailableCapacityForImportantUsage`, the hardware and power state)
@@ -36,6 +38,7 @@ pub mod package;
 pub mod path_index;
 pub mod path_resolver;
 pub mod policy;
+pub mod summary;
 pub mod warnings;
 
 /// A cancellation check, as in `radix-core`.

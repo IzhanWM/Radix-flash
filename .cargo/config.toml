@@ -1,0 +1,10 @@
+[alias]
+xtask = "run --package xtask --"
+
+# Per-CPU tuning for the two slices of the universal macOS binary.
+# Every Intel Mac supported by macOS 14 has AVX2, BMI2 and FMA (x86-64-v3).
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]

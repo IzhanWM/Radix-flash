@@ -240,6 +240,20 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - `xtask bench` skeleton. Record **Swift baselines on the Intel and Apple silicon reference Macs**.
 - Exit: a signed universal hello-world `.app` passes all five probes on both Macs, and the Swift baselines are recorded.
 
+**Progress:**
+- Done in a cloud session:
+  - Cargo workspace, toolchain pin, per-CPU target flags;
+  - `rust.yml` CI;
+  - `ScanResultFingerprint` port in `radix-core`, checked against an independent reference implementation;
+  - `radix-cli scan --bench-json`, using a placeholder walker until M2;
+  - `cargo xtask bench` and `cargo xtask bundle`;
+  - an eframe/wgpu shell app that reports its build and GPU backend.
+- Still to do, on a Mac:
+  - the menu bar, Sparkle, Quick Look, drag-out and AX probes;
+  - the Swift golden-data exporter;
+  - the first universal bundle run;
+  - Swift baselines on both reference Macs.
+
 ### M1 Core model (L)
 - Tree store with `removingSubtrees`, `replacingSubtrees`, `logicalScope` and ancestor repair.
 - Node records, the shared-allocation owner accumulator and deduplicator, saturating maths.

@@ -1,0 +1,20 @@
+[package]
+name = "radix-app"
+description = "Radix Flash: the macOS disk-space analyzer app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "radix-flash"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+
+[lints]
+workspace = true

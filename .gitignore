@@ -4,3 +4,6 @@ xcuserdata/
 Radix.xcodeproj/xcuserdata/
 Sparkle-*/
 releases/
+
+# Rust
+/target/

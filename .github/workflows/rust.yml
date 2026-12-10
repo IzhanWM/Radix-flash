@@ -1,0 +1,108 @@
+name: Rust
+
+on:
+  pull_request:
+  push:
+    branches: [main, "claude/**"]
+    paths:
+      - "crates/**"
+      - "xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "rustfmt.toml"
+      - ".cargo/**"
+      - ".github/workflows/rust.yml"
+  schedule:
+    # Nightly Intel run (03:17 UTC).
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux:
+    name: Linux (portable crates, macOS lint)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Install GUI build libraries
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev
+          libxi-dev libvulkan-dev libfontconfig1-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Clippy for the Apple silicon slice
+        run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+      - name: Clippy for the Intel slice
+        run: cargo clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings
+
+  macos:
+    name: macOS Apple silicon (tests, universal bundle)
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+      - name: Build universal app bundle
+        run: cargo xtask bundle
+      - name: Check both slices are present
+        run: |
+          archs="$(lipo -archs "target/bundle/Radix Flash.app/Contents/MacOS/radix-flash")"
+          echo "architectures: $archs"
+          case "$archs" in *arm64*) ;; *) echo "missing arm64 slice"; exit 1 ;; esac
+          case "$archs" in *x86_64*) ;; *) echo "missing x86_64 slice"; exit 1 ;; esac
+          codesign --verify --strict "target/bundle/Radix Flash.app"
+      - name: Zip app bundle
+        run: ditto -c -k --keepParent "target/bundle/Radix Flash.app" target/bundle/RadixFlash.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: radix-flash-app
+          path: target/bundle/RadixFlash.zip
+          retention-days: 14
+
+  macos-intel:
+    name: macOS Intel (nightly tests)
+    # GitHub's last Intel image; supported until about August 2027. After that,
+    # move this job to the Intel reference Mac as a self-hosted runner.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (x86-64-v3 build)
+        run: cargo test --workspace

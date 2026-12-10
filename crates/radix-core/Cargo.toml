@@ -1,0 +1,15 @@
+[package]
+name = "radix-core"
+description = "Platform-independent data model and logic for Radix Flash."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-normalization = "0.1"
+
+[lints]
+workspace = true

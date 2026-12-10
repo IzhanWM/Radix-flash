@@ -11,3 +11,22 @@ Build the complete app (required for UI/app changes; `swift test` only covers `R
       -derivedDataPath .build/xcode-derived-data build
 
 For manual UI testing, stop other instances and launch `.build/xcode-derived-data/Build/Products/Debug/Radix.app` directly (never target `Radix` or `com.colinkim.Radix`).
+
+## Rust rewrite (Radix Flash)
+
+The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`. The Swift code is the parity reference (pinned at `6c287da`) and is not modified for the rewrite.
+
+    cargo test --workspace                     # all Rust tests (Linux or macOS)
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+    cargo clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings
+    cargo fmt --all
+    cargo run -p radix-cli --release -- scan PATH [--bench-json]
+    cargo xtask bench --path PATH [--swift-checkout .]   # alternating Swift/Rust benchmark
+    cargo xtask bundle                                   # universal Radix Flash.app (macOS only)
+    cargo run -p radix-app                               # the app (on Linux, under Xvfb)
+
+- `crates/radix-core` must stay free of macOS-only dependencies so it builds and tests on Linux.
+- macOS-only code goes behind `#[cfg(target_os = "macos")]`. On Linux it can be type-checked with the Apple-target clippy commands, but not linked or run.
+- Per-CPU tuning (`x86-64-v3` for Intel, `apple-m1` for Apple silicon) is set in `.cargo/config.toml`; do not override it in code.
+- `radix-cli scan` currently uses a placeholder walker (`engine: "reference-walker"`); its fingerprints are not expected to match Swift until the M2 engine lands.

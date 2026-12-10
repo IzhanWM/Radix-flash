@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/IzhanWM/radix-flash"
+publish = false
+
+[workspace.dependencies]
+radix-core = { path = "crates/radix-core" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+# Defaults: wgpu renderer (Metal on macOS), AccessKit, clipboard, x11/wayland for Linux dev runs.
+eframe = "0.38"
+egui = "0.38"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+cast_possible_truncation = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+# Fast iteration builds that still run the UI and scanner at usable speed.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Release-like build without fat LTO, for quick benchmark iteration.
+[profile.bench-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

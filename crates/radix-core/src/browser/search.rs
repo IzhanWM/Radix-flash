@@ -16,13 +16,14 @@ use std::collections::{HashMap, HashSet};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::browser::query::{FileBrowserQuery, ItemKindFilter, PreparedQuery};
 use crate::browser::results::sorted;
 use crate::browser::sorting::FileNodeTableComparator;
 use crate::cancel::{Cancelled, check_every_256};
 use crate::labels::{display_name, item_kind};
-use crate::path::is_grapheme_boundary;
+use crate::path::{has_character_prefix, is_grapheme_boundary};
 use crate::record::FileNodeRecord;
 use crate::store::FileTreeStore;
 use crate::tree::NodeIndex;
@@ -75,8 +76,8 @@ pub fn node_matches(
     normalized_path_query: &str,
     includes_path: bool,
 ) -> bool {
-    name_kind_haystack(node).contains(normalized_query)
-        || (includes_path && normalize(&node.path).contains(normalized_path_query))
+    contains_characters(&name_kind_haystack(node), normalized_query)
+        || (includes_path && contains_characters(&normalize(&node.path), normalized_path_query))
 }
 
 /// `directory_path` without one trailing `/`.
@@ -110,16 +111,41 @@ struct SearchIndex {
     parent_groups: Vec<ParentGroup>,
 }
 
-/// Incremental substring matcher (Knuth-Morris-Pratt) over normalized bytes.
+/// The characters (extended grapheme clusters) of `text`, as Swift iterates a `String`.
+fn characters(text: &str) -> Vec<&str> {
+    if text.bytes().all(|byte| byte < 0x80 && byte != b'\r') {
+        return (0..text.len()).map(|offset| &text[offset..=offset]).collect();
+    }
+    text.graphemes(true).collect()
+}
+
+/// Swift `String.contains(_:)`: a substring match that starts and ends on
+/// character boundaries of `haystack`.
+fn contains_characters(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(needle) {
+        let start = from + offset;
+        if is_grapheme_boundary(haystack, start) && is_grapheme_boundary(haystack, start + needle.len()) {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Incremental substring matcher (Knuth-Morris-Pratt) over characters.
 #[derive(Debug)]
 struct Kmp {
-    pattern: Vec<u8>,
+    pattern: Vec<Box<str>>,
     failure: Vec<usize>,
 }
 
 impl Kmp {
     fn new(pattern: &str) -> Self {
-        let pattern = pattern.as_bytes().to_vec();
+        let pattern: Vec<Box<str>> = characters(pattern).into_iter().map(Box::from).collect();
         let mut failure = vec![0; pattern.len()];
         let mut prefix = 0;
         for offset in 1..pattern.len() {
@@ -134,14 +160,14 @@ impl Kmp {
         Self { pattern, failure }
     }
 
-    fn advance(&self, state: &mut usize, byte: u8) -> bool {
+    fn advance(&self, state: &mut usize, character: &str) -> bool {
         if self.pattern.is_empty() {
             return false;
         }
-        while *state > 0 && (*state == self.pattern.len() || self.pattern[*state] != byte) {
+        while *state > 0 && (*state == self.pattern.len() || &*self.pattern[*state] != character) {
             *state = self.failure[*state - 1];
         }
-        if self.pattern[*state] == byte {
+        if &*self.pattern[*state] == character {
             *state += 1;
         }
         *state == self.pattern.len()
@@ -179,9 +205,9 @@ impl PathQuery {
         })
     }
 
-    fn advance(&self, state: &mut MatchState, byte: u8) {
-        if !self.whole.advance(&mut state.whole, byte) {
-            self.parent_suffix.advance(&mut state.parent_suffix, byte);
+    fn advance(&self, state: &mut MatchState, character: &str) {
+        if !self.whole.advance(&mut state.whole, character) {
+            self.parent_suffix.advance(&mut state.parent_suffix, character);
         }
     }
 
@@ -194,8 +220,9 @@ impl PathQuery {
             resolved: true,
             ..MatchState::default()
         };
-        for byte in normalize_path_component(path).bytes() {
-            self.advance(&mut state, byte);
+        let normalized = normalize_path_component(path);
+        for character in characters(&normalized) {
+            self.advance(&mut state, character);
             if self.contains_whole_path(state) {
                 break;
             }
@@ -208,12 +235,12 @@ impl PathQuery {
             return state;
         }
         let mut result = state;
-        self.advance(&mut result, b'/');
+        self.advance(&mut result, "/");
         if self.contains_whole_path(result) {
             return result;
         }
-        for byte in component.bytes() {
-            self.advance(&mut result, byte);
+        for character in characters(component) {
+            self.advance(&mut result, character);
             if self.contains_whole_path(result) {
                 break;
             }
@@ -511,7 +538,7 @@ impl FileSearchService {
             }
             if !query.has_text()
                 || (entry.haystack.len() >= query.normalized_text.len()
-                    && entry.haystack.contains(query.normalized_text.as_str()))
+                    && contains_characters(&entry.haystack, &query.normalized_text))
             {
                 matched.push(entry.node_index);
                 continue;
@@ -521,10 +548,9 @@ impl FileSearchService {
                 continue;
             }
             let Some(component) = &entry.normalized_path_component else {
-                if store
-                    .node(entry.node_index)
-                    .is_some_and(|node| normalize(&node.path).contains(query.normalized_path_text.as_str()))
-                {
+                if store.node(entry.node_index).is_some_and(|node| {
+                    contains_characters(&normalize(&node.path), &query.normalized_path_text)
+                }) {
                     matched.push(entry.node_index);
                 }
                 continue;
@@ -544,7 +570,7 @@ impl FileSearchService {
             };
             let matches_path = path_query.contains_whole_path(parent_state)
                 || (path_query.parent_suffix.is_full_match(parent_state.parent_suffix)
-                    && component.starts_with(path_query.component_prefix.as_str()));
+                    && has_character_prefix(component, &path_query.component_prefix));
             if matches_path {
                 matched.push(entry.node_index);
             }
@@ -571,7 +597,9 @@ mod tests {
     fn kmp_finds_substrings_incrementally() {
         let kmp = Kmp::new("aab");
         let mut state = 0;
-        let found = "aaab".bytes().any(|byte| kmp.advance(&mut state, byte));
+        let found = characters("aaab")
+            .into_iter()
+            .any(|character| kmp.advance(&mut state, character));
         assert!(found);
         let empty = Kmp::new("");
         assert!(empty.is_full_match(0));

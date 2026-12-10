@@ -290,6 +290,18 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Per-architecture worker tuning, QoS, allocator choice.
 - Exit: fingerprints match Swift on the fixture suite and on `/Applications` + home at every worker count. Wall time and peak RSS are no worse than Swift **on both reference Macs**, and RSS is at most 50% of Swift.
 
+**Progress:**
+- Done:
+  - `radix-fs`: the traits, the POSIX backend, and the macOS `getattrlistbulk` backend with a per-entry fallback. The kernel calls are type-checked only; the buffer parsing is unit-tested on Linux.
+  - `radix-core::progress`: the progress model.
+  - `radix-scan` foundation: metadata loader with Foundation seams, package classifier, descriptor pool, entry filter, path index and resolvers, warnings, diagnostics, engine policy.
+- In progress: atomic directory summaries (probe, summarizer, parallel summary, pool).
+- Next:
+  - The engine core: scheduler, traversal, leaf batching, mount and firmlink handling, volume accounting, snapshot assembly.
+  - The macOS Foundation providers: `isPackage`, resource identifiers, important-usage capacity, low-power and thermal state.
+  - `radix-cli scan` on the real engine.
+- Must verify on a Mac: the `getattrlistbulk` buffer layout, and whether Foundation's POSIX error texts equal `strerror`.
+
 ### M3 Archive and autosave (M)
 - Read v3–v5 and write v5: manifest, compact `nodes.jsonl.lzfse`, `topology.json.lzfse`, warnings, stats, integrity and size caps.
 - Apple-style pretty-printed JSON for the scan-options fingerprint.

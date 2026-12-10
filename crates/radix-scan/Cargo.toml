@@ -1,0 +1,22 @@
+[package]
+name = "radix-scan"
+description = "Scan engine support for Radix Flash: metadata, package classification, entry filtering, descriptor pool, path index, warnings and scan policy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+radix-core.workspace = true
+radix-fs.workspace = true
+libc.workspace = true
+# Already used by radix-core; needed for Swift `String` equality and
+# Foundation's case-insensitive matching in the path index and resolver.
+caseless = "0.2.2"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.14.0"
+
+[lints]
+workspace = true

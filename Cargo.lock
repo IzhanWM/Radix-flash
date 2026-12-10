@@ -2918,6 +2918,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "radix-scan"
+version = "0.1.0"
+dependencies = [
+ "caseless",
+ "libc",
+ "radix-core",
+ "radix-fs",
+ "unicode-normalization",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

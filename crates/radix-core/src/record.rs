@@ -142,6 +142,51 @@ impl FileIdentity {
         }
     }
 
+    /// The Darwin file ID and volume token, from a volume token or the known
+    /// 16-byte resource-identifier encoding (two little-endian `u64`s).
+    #[must_use]
+    pub fn darwin_identity(&self) -> Option<DarwinIdentity> {
+        match self {
+            Self::FileSystem {
+                inode,
+                resource_evidence: Some(ResourceEvidence::VolumeToken(token)),
+                ..
+            } => Some(DarwinIdentity {
+                file_id: *inode,
+                volume_token: *token,
+            }),
+            Self::FileSystem {
+                inode,
+                resource_evidence: Some(ResourceEvidence::Identifier(data)),
+                ..
+            } => DarwinIdentity::decode(data).filter(|identity| identity.file_id == *inode),
+            Self::FileSystem { .. } => None,
+            Self::ResourceIdentifier { data, .. } => DarwinIdentity::decode(data),
+        }
+    }
+
+    /// The device and inode form of this identity, when it can be derived.
+    #[must_use]
+    pub fn scan_file_system_identity(&self) -> Option<Self> {
+        match self {
+            Self::FileSystem { .. } => Some(self.clone()),
+            Self::ResourceIdentifier {
+                scan_device,
+                birth_time,
+                ..
+            } => {
+                let device = (*scan_device)?;
+                let identity = self.darwin_identity()?;
+                Some(Self::FileSystem {
+                    device,
+                    inode: identity.file_id,
+                    resource_evidence: None,
+                    birth_time: *birth_time,
+                })
+            }
+        }
+    }
+
     /// Whether this is a device and inode identity.
     #[must_use]
     pub const fn is_file_system_identity(&self) -> bool {
@@ -155,6 +200,24 @@ impl FileIdentity {
             Self::FileSystem { device, .. } => Some(*device),
             Self::ResourceIdentifier { .. } => None,
         }
+    }
+}
+
+/// A Darwin file ID with the volume token that scopes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DarwinIdentity {
+    pub file_id: u64,
+    pub volume_token: u64,
+}
+
+impl DarwinIdentity {
+    fn decode(data: &[u8]) -> Option<Self> {
+        let bytes: &[u8; 16] = data.try_into().ok()?;
+        let (file_id, volume_token) = bytes.split_at(8);
+        Some(Self {
+            file_id: u64::from_le_bytes(file_id.try_into().ok()?),
+            volume_token: u64::from_le_bytes(volume_token.try_into().ok()?),
+        })
     }
 }
 

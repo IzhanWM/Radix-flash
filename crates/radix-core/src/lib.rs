@@ -11,6 +11,7 @@ pub mod browser;
 pub mod cancel;
 pub mod cloud;
 pub mod collation;
+pub mod comparison;
 pub mod discard;
 pub mod exclusion;
 pub mod fingerprint;

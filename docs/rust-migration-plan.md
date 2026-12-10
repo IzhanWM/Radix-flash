@@ -276,7 +276,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Done: browser query, whole-scan search, sorting and result shaping (`browser/`, `labels.rs`), using English labels until app localization.
 - Done: `ScanTarget`, `ScanOptions`, `ScanSnapshot` and its updates (`snapshot.rs`), and volume capacity accounting (`volume.rs`). Symlink resolution, mounted-volume lookup and the startup volume's name come from the macOS layer (M2).
 - Done: navigation state (`navigation.rs`) and Discard Pile state with a 50-level undo history (`discard.rs`). The app model that owns them, publishes changes and runs the asynchronous table load arrives with the UI (M6).
-- In progress: comparison, projection and query.
+- Done: comparison, projection and query (`comparison/`), with 48 of the 49 Swift service tests ported, plus 2 adapted browser-model tests. The two halves of a comparison run on scoped threads above 16,384 nodes. Where Swift leaves set iteration order unspecified, identity groups are processed in a fixed order.
+- M1's code is in place. Still to do for the exit criteria: the golden comparison and tree fixtures from the Swift exporter, which needs a Mac.
 
 ### M2 Scan engine (XL)
 - The `radix-fs` macOS backend plus the posix backend.

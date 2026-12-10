@@ -2910,6 +2910,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "radix-fs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "radix-core",
+]
+
+[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

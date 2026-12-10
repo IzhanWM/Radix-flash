@@ -1,0 +1,16 @@
+[package]
+name = "radix-fs"
+description = "File-system access for the Radix Flash scanner: descriptor-relative directory reading with per-entry metadata."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+radix-core.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true

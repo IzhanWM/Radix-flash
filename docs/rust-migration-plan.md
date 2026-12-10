@@ -1,15 +1,22 @@
 # Radix → Rust migration plan
 
-Status: draft for review · Scope: full rewrite of the macOS app in Rust, shipped as one cutover release.
+Status: decisions made, ready to start M0 · Scope: full rewrite of the macOS app in Rust, shipped as one cutover release.
 
 ## Decisions taken
 
 | Question | Decision |
 |---|---|
-| Platforms | **macOS only** (same as today, macOS 14+) |
-| Strategy | **Full rewrite**, one switch-over release. The Swift app stays the shipping product until then |
-| GUI | **egui / eframe** |
-| `.radixscan` compatibility | **Open** (see [Open decisions](#open-decisions)); needed before milestone M3 |
+| Goal | **Performance first, including on Intel Macs** |
+| Platforms | **macOS only**, macOS 14+ |
+| CPU | **Universal binary.** Each slice is tuned for its CPU: `x86-64-v3` (AVX2) for Intel, `apple-m1` for Apple silicon. See [Performance plan](#performance-plan) |
+| Strategy | **Full rewrite**, one switch-over release |
+| GUI | **egui / eframe on the wgpu (Metal) backend** |
+| `.radixscan` | **Read v3–v5, write v5**, byte-compatible with the Swift app. LZFSE goes through Apple's system `libcompression` |
+| Identity | **Own identity**: app name "Radix Flash", bundle ID `io.github.izhanwm.radixflash`, own Sparkle feed and EdDSA key. Settings, recents and stats are imported once from `com.colinkim.Radix` |
+| Swift reference | **Pinned at commit `6c287da`** (current `main`). Upstream changes are not merged during the rewrite unless picked deliberately |
+| macOS testing | **GitHub-hosted runners for correctness**: Apple silicon on every PR, `macos-15-intel` nightly. **Physical Macs, one Intel and one Apple silicon, for performance gates** |
+
+Why each choice was made is under [Decisions and rationale](#decisions-and-rationale).
 
 ## What we are porting
 
@@ -69,12 +76,12 @@ The Swift app in `Radix/` keeps building and shipping until the cutover release.
 
 | Need | Crate |
 |---|---|
-| GUI, tables, accessibility | `eframe`, `egui`, `egui_extras` (virtualised tables); AccessKit is built in and exposes a real macOS AX tree |
+| GUI, tables, accessibility | `eframe` with the `wgpu` renderer (Metal; OpenGL is deprecated on macOS and weaker on Intel integrated GPUs), `egui`, `egui_extras` (virtualised tables); AccessKit is built in and exposes a real macOS AX tree |
 | Native menu bar | `muda` |
 | AppKit / Foundation / Quick Look / FSEvents | `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-quick-look-ui`, `objc2-core-services` |
 | Syscalls | `libc` (`getattrlistbulk`, `openat`, `clonefile`, `ATTR_CMNEXT_CLONEID` are all present) |
 | Concurrency | std threads + `crossbeam` channels and deques; an `Arc<AtomicBool>` cancellation token |
-| Archive | `lzfse_rust` (raw LZFSE streams, the same format Apple's `compression_stream` writes), `sha2`, `base64`, `serde_json` with a custom formatter |
+| Archive | Apple `libcompression` (`compression_stream`, LZFSE) through FFI on macOS: the system codec Swift uses, tuned for both CPUs. `lzfse_rust` (same stream format) only for Linux tests. Plus `sha2`, `base64`, `serde_json` with a custom formatter |
 | File dialogs | `rfd` (uses `NSOpenPanel`) |
 | Updates | Sparkle.framework, linked through objc2 (`SPUStandardUpdaterController`) |
 | Tests and benchmarks | `rstest` (table-driven cases replace `@Test(arguments:)`), `proptest`, `criterion`, `cargo-mutants` |
@@ -111,6 +118,68 @@ Feasibility checks already done in the cloud environment:
   - An ICU4X implementation lets the portable crates run on Linux.
 - **Localisation.** Keep the three `.xcstrings` catalogs as the source of truth: 725 keys, 8 languages, 181 of them plural. A small Rust loader reads them, maps `%@` / `%lld` placeholders, and applies CLDR plural rules. Translators' workflow does not change.
 
+## Performance plan
+
+The bar is that the Rust app is **never slower and never uses more memory than the pinned Swift build, on either reference Mac**. It should beat Swift where the design allows. Intel Macs are the harder target:
+- 2–8 cores; the 2018–2019 MacBook Air has 2 cores.
+- Thermal throttling.
+- Often 8 GB of RAM.
+- Intel integrated GPUs driving Retina screens.
+
+So Intel numbers gate releases, not just Apple silicon numbers.
+
+### Build
+
+- **Two slices, joined with `lipo`:**
+  - `aarch64-apple-darwin` with `-C target-cpu=apple-m1`;
+  - `x86_64-apple-darwin` with `-C target-cpu=x86-64-v3`.
+
+  The Intel flag is safe: every Intel Mac macOS 14 supports has AVX2, BMI2 and FMA. That list is the 2018+ MacBook Air, MacBook Pro and Mac mini, the 2019 iMac, the 2017 iMac Pro and the 2019 Mac Pro. Hackintoshes with older CPUs are unsupported.
+- **Release profile:** `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, split debug info to a `.dSYM` for crash symbolication.
+- **PGO per slice** (`cargo-pgo`), trained on the scan and chart benchmarks. Keep it only if it wins at least 5% on the reference Macs.
+- **Allocator:** benchmark the system allocator against `mimalloc` on both slices during M2, and pick per measured result.
+- `x86_64-apple-darwin` is a Tier 2 Rust target. It builds fine; its tests run on the Intel CI runner and the Intel reference Mac. Don't test the Intel slice under Rosetta: Rosetta's AVX2 support depends on the macOS version.
+
+### Scan engine
+
+- **Scan threads run at user-initiated QoS** (`pthread_set_qos_class_self_np`), so macOS keeps them on performance cores on Apple silicon and prioritises them on Intel.
+- **Worker counts:** keep Swift's formula, including the low-power and thermal halving, but tune the constants separately per architecture using M2 benchmarks. Dual-core Intel machines need fewer, busier workers.
+- **No per-entry heap allocation on the hot path:**
+  - reuse the 64 KiB `getattrlistbulk` buffers;
+  - write names straight into a per-scan string arena;
+  - send files to the scheduler in 2,048-entry batches.
+- **One owner for scheduler state, with message passing between threads.** No shared locks in the enumeration loop.
+
+### Memory
+
+- **Compact tree:**
+  - hot fields as struct-of-arrays: allocated size, parent index, child spans, flags packed into one `u32`;
+  - names as `(offset, len)` into one arena;
+  - full paths derived on demand.
+
+  Swift stores a full path `String`, a `URL` and a name for every node. Target: at most 50% of Swift's peak RSS on the same scan. That headroom matters most on 8 GB Intel Macs.
+- Load and save snapshots with bounded buffers. Nodes are decoded in parallel chunks, as in Swift.
+
+### Rendering
+
+- **wgpu/Metal backend; repaint only on input or animation.** eframe's reactive mode means no continuous redraw and no idle GPU or battery cost.
+- **Build chart meshes on a worker thread.** Sunburst and treemap meshes are built off the UI thread for each `layoutID`, cancelled when superseded, and drawn as cached `egui::Mesh` data. Only the hover, selection and Discard Pile overlays are rebuilt per frame.
+- **Cap segment counts** with the existing grouping (2° for the sunburst, 120 pt² for the treemap). Cull labels and tiles outside the viewport.
+- **Virtualised file table:** only visible rows are formatted.
+- Target: 60 fps hover, zoom and pan on a ~1M-node scan on the **Intel integrated-GPU** reference Mac at Retina resolution.
+
+### Measuring
+
+- **`xtask bench`** runs the pinned Swift build and the Rust build alternately: at least 5 rounds, median, same method as `tools/benchmark-rejected-probe.py`. It writes `records.json`. Workloads:
+  - full scans of the fixture tree, `/Applications`, home and `/`;
+  - incremental rescans;
+  - snapshot export and import;
+  - chart layout;
+  - cold start.
+- **Metrics:** wall time, CPU time, peak RSS, frame time p50/p99.
+- **Reference machines:** one Intel Mac with integrated graphics (2018–2020 MacBook Pro or Mac mini) and one base Apple silicon Mac (M1/M2). Both are needed by M0. CI runners are noisy VMs, so they only track trends, not gates.
+- M0 records the Swift baselines on both machines. Every milestone exit from M2 onwards includes "no regression against Swift on both machines".
+
 ## How we prove parity
 
 1. **Port the pure test groups as Rust unit tests.**
@@ -145,8 +214,10 @@ Feasibility checks already done in the cloud environment:
 | **A Mac (dev machine or macOS CI)** | Everything macOS-specific: the getattrlistbulk backend, clones, FSEvents, Trash, Quick Look, parity and benchmark runs, `.app` bundling, signing, notarisation, AX verification |
 
 **CI.** Add `.github/workflows/rust.yml`:
-- a Linux job: fmt, clippy, portable-crate tests, `clippy --target aarch64-apple-darwin`;
-- a macOS job: full tests, `xtask bundle`, parity on fixtures.
+- **Every PR, Linux:** fmt, clippy, portable-crate tests, and `clippy` for both `aarch64-apple-darwin` and `x86_64-apple-darwin`.
+- **Every PR, macOS Apple silicon (`macos-15`):** full tests, universal `xtask bundle`, parity on fixtures.
+- **Nightly, `macos-15-intel`:** full tests on the Intel slice. GitHub says this is its last Intel image, supported until about August 2027. After that, Intel tests move to the Intel reference Mac as a self-hosted runner.
+- **Performance gates** run on the two physical reference Macs (see [Measuring](#measuring)), not on CI VMs.
 
 The existing Swift `tests.yml` stays until cutover.
 
@@ -164,8 +235,10 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - the AccessKit tree visible to the AX harness.
 
   These are the places egui and winit could fight AppKit, so they need proof before UI work starts.
+- Universal build: both slices tuned per CPU, joined with `lipo`, and launched on both reference Macs.
 - Port `ScanResultFingerprint`. Add the Swift golden-data exporter.
-- Exit: a signed hello-world `.app` passes all five probes on a Mac.
+- `xtask bench` skeleton. Record **Swift baselines on the Intel and Apple silicon reference Macs**.
+- Exit: a signed universal hello-world `.app` passes all five probes on both Macs, and the Swift baselines are recorded.
 
 ### M1 Core model (L)
 - Tree store with `removingSubtrees`, `replacingSubtrees`, `logicalScope` and ancestor repair.
@@ -184,9 +257,10 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Mount boundaries and APFS containers, firmlinks.
 - Hard-link and clone correction, volume accounting ("System & Unattributed" when the gap is at least 64 MiB).
 - Progress model (weights, frontier extrapolation, never regresses), warnings, cancellation.
-- Exit: fingerprints match Swift on the fixture suite and on `/Applications` + home at every worker count, and benchmarks are no worse than Swift.
+- Per-architecture worker tuning, QoS, allocator choice.
+- Exit: fingerprints match Swift on the fixture suite and on `/Applications` + home at every worker count. Wall time and peak RSS are no worse than Swift **on both reference Macs**, and RSS is at most 50% of Swift.
 
-### M3 Archive and autosave (M) — needs the snapshot decision
+### M3 Archive and autosave (M)
 - Read v3–v5 and write v5: manifest, compact `nodes.jsonl.lzfse`, `topology.json.lzfse`, warnings, stats, integrity and size caps.
 - Apple-style pretty-printed JSON for the scan-options fingerprint.
 - Autosave naming and the keep-both collision suffix.
@@ -202,7 +276,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 ### M5 Disk maps (L)
 - Port sunburst and treemap geometry, colour resolvers, child grouping, free space and viewport maths, with golden layouts.
 - egui rendering: hover, tooltips, click, double-click and centre-click semantics; arrow-key spatial selection; ⌘-scroll, pinch and drag pan; animations; Discard Pile marks; drag images.
-- Exit: golden layouts match, and a scan of about 1M nodes keeps hover and zoom smooth (60 fps target) on the reference Mac.
+- Mesh building off the UI thread, cached per `layoutID`; reactive repaint.
+- Exit: golden layouts match, and a scan of about 1M nodes keeps 60 fps hover, zoom and pan on the **Intel integrated-GPU** reference Mac at Retina resolution.
 
 ### M6 App shell and features (XL)
 - Main window:
@@ -221,20 +296,21 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 ### M7 macOS integration and release engineering (M–L)
 - Quick Look with arrow-key forwarding.
 - Full Disk Access detection and the permission advisor.
-- Sparkle with the same appcast keys.
+- Sparkle with **our own** appcast and EdDSA key, hosted on GitHub Pages or GitHub Releases for this repo.
 - All 8 languages; appearance override; AX labels everywhere.
 - App icon: export `AppIcon.icon` to `.icns` once with Xcode.
-- Universal binary, hardened runtime, notarisation.
-- Read the same `NSUserDefaults` keys so settings, recents (`recentTargets`) and `usageStats` carry over untouched.
-- Exit: a signed, notarised build installs over the Swift build and keeps every setting, recent scan and stat.
+- Universal binary (per-CPU slices, PGO if it pays off), hardened runtime, notarisation.
+- Bundle ID `io.github.izhanwm.radixflash`; register the `.radixscan` document type and UTI under it.
+- On first launch, import settings, `recentTargets` and `usageStats` once from the `com.colinkim.Radix` defaults domain, if present.
+- Exit: a signed, notarised build installs next to the Swift app, imports its settings, recents and stats on first launch, and opens its `.radixscan` files.
 
 ### M8 Parity sign-off and cutover (M)
-- A beta through a Sparkle beta channel, side-by-side parity and benchmark runs on several Macs, and a bug bash.
+- A beta through a Sparkle beta channel, side-by-side parity and benchmark runs on several Macs (at least two Intel), and a bug bash.
 - Release. Then delete `Radix/`, `RadixCoreTests/`, `Package.swift` and the Xcode project, and retire `tests.yml`.
 
 M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and M4 depend on M2.
 
-**Swift freeze policy (recommended):** from M0 onwards the Swift app takes only critical fixes. Any behaviour change must land in both codebases, or the Rust port chases a moving target.
+**Swift reference:** the parity oracle is the Swift app at commit `6c287da`. Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
 
 ## Risks and mitigations
 
@@ -244,18 +320,20 @@ M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and 
 | AppKit interop inside a winit window: Quick Look panel, file drag-out (`NSDraggingSource`), Sparkle | Prototype all three in M0 before any UI work. Fallback is a small Objective-C helper compiled with `cc` |
 | Child order and search folding must match Foundation exactly (child order feeds the fingerprint) | Call Foundation through `TextOps` on macOS; parity tests run on macOS |
 | The scan engine is complex and concurrent; invariants depend on arrival order (hard-link owner is the lexicographically smallest path; parallel results must equal serial) | Port the invariant tests first (M1 dedup tests), then fingerprint parity at multiple worker counts |
-| A big-bang rewrite delivers no user value until cutover | Freeze Swift. Dogfood the CLI from M2 and internal app builds from M5 |
+| A big-bang rewrite delivers no user value until cutover | Pin the Swift reference. Dogfood the CLI from M2 and internal app builds from M5 |
 | Half the work can only be tested on a Mac | macOS CI job from M0. Keep portable crates free of macOS dependencies so cloud sessions stay productive |
-| **Fork identity.** Bundle ID `com.colinkim.Radix`, the Sparkle feed `tryradix.app/appcast.xml` and its EdDSA key belong to upstream (`colinvkim/Radix`) | Decide early (see below). A drop-in upgrade for existing users needs upstream's signing key and feed. Otherwise use a new bundle ID and feed, and import settings once from the old defaults domain |
+| **Fork identity.** Bundle ID `com.colinkim.Radix`, the Sparkle feed `tryradix.app/appcast.xml` and its EdDSA key belong to upstream (`colinvkim/Radix`) | Decided: own name, bundle ID and feed, with a one-time settings import. Existing Radix users are not auto-updated to this build |
+| Intel performance: few cores, throttling, 8 GB RAM, integrated GPUs | Intel Mac is a release gate; per-CPU slices; per-architecture worker tuning; compact tree; Metal rendering with cached meshes |
+| Intel CI disappears when GitHub retires `macos-15-intel` (about August 2027) | Intel reference Mac becomes a self-hosted runner |
 | `.radixscan` byte-exactness: Apple JSON pretty-print layout, ISO-8601 dates without fractions, Double `m` values | Golden files from the Swift exporter plus the pinned options hash |
 
-## Open decisions
+## Decisions and rationale
 
-1. **`.radixscan` compatibility.** Recommended: read v3–v5 and write v5, so Swift and Rust builds open each other's files during the beta and users keep their autosaved history. Alternatives: import-only, or a new format.
-2. **Distribution identity.** Ship under the upstream bundle ID and Sparkle feed (needs upstream's cooperation and key), or under your own identity.
-3. **Swift freeze policy** during the rewrite (recommended: critical fixes only).
-4. **Minimum macOS and CPU.** Keep macOS 14+ and ship a universal binary (Apple silicon + Intel)?
-5. **Where macOS testing runs.** Your Mac, GitHub-hosted macOS runners, or the `xcode-27` runner that `tests.yml` already uses.
+1. **`.radixscan`: read v3–v5, write v5.** Users keep their autosaved history, and Swift and Rust builds open each other's files during the beta. Swift golden files also become test data for free. A new format would buy little: LZFSE through Apple's `libcompression` is already fast on both CPUs, and the main cost (JSON node lines) is decoded in parallel. A faster v6 can come later if benchmarks show the archive is a bottleneck.
+2. **Own identity ("Radix Flash", `io.github.izhanwm.radixflash`).** Upstream's bundle ID, update feed and signing key aren't ours to use. A distinct name avoids confusion with the upstream app at tryradix.app. The name and ID are easy to change before M7.
+3. **Pinned Swift reference (`6c287da`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
+4. **macOS 14+, universal binary with per-CPU tuning.** macOS 14 is the newest release that still runs on every 2018+ Intel Mac, so it keeps the most Intel machines. Raising the minimum would drop them. Each slice gets its own CPU flags, so Intel users get AVX2 code and Apple silicon users get M1-tuned code, with no generic lowest-common-denominator build.
+5. **GitHub-hosted runners for correctness, physical Macs for performance.** Hosted runners are cheap and need no upkeep, but their timings are noisy. Performance gates need real hardware, and an Intel Mac with integrated graphics is the machine most likely to expose regressions. **Action needed: name the two reference Macs before M0 ends.**
 
 ## Appendix: invariants the port must preserve
 

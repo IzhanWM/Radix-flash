@@ -275,7 +275,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - 50 of the 52 Swift `FileTreeStore` tests are ported, plus the 5 store-dependent deduplicator tests (`tests/store_part1.rs`, `tests/store_part2.rs`). The two volume-reconciliation tests are in `tests/volume.rs`.
 - Done: browser query, whole-scan search, sorting and result shaping (`browser/`, `labels.rs`), using English labels until app localization.
 - Done: `ScanTarget`, `ScanOptions`, `ScanSnapshot` and its updates (`snapshot.rs`), and volume capacity accounting (`volume.rs`). Symlink resolution, mounted-volume lookup and the startup volume's name come from the macOS layer (M2).
-- Next: comparison, projection and query.
+- Done: navigation state (`navigation.rs`) and Discard Pile state with a 50-level undo history (`discard.rs`). The app model that owns them, publishes changes and runs the asynchronous table load arrives with the UI (M6).
+- In progress: comparison, projection and query.
 
 ### M2 Scan engine (XL)
 - The `radix-fs` macOS backend plus the posix backend.

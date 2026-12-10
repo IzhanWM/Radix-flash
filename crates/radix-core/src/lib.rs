@@ -19,6 +19,7 @@ pub mod labels;
 pub mod math;
 pub mod navigation;
 pub mod path;
+pub mod progress;
 pub mod record;
 pub mod shared_allocation;
 pub mod snapshot;

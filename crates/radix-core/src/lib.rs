@@ -7,13 +7,17 @@
 //! statistics and the scan-result fingerprints used as the parity oracle
 //! against the Swift app. The full `FileTreeStore` port lands in M1.
 
+pub mod cloud;
+pub mod exclusion;
 pub mod fingerprint;
 pub mod math;
+pub mod path;
 pub mod record;
 pub mod stats;
 pub mod text;
 pub mod tree;
 
+pub use exclusion::ScanExclusionMatcher;
 pub use record::{
     ChildTotals, CloneIdentity, DirectorySpec, FileIdentity, FileNodeRecord, RecordSpec, ResourceEvidence,
     ScanWarning, Timestamp, WarningCategory,

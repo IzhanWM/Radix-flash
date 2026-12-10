@@ -263,6 +263,12 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Navigation state; Discard Pile state, including a 50-level undo.
 - Exit: the ported pure tests pass on Linux and macOS, and golden comparison and tree fixtures match.
 
+**Progress:**
+- Done: path containment (`path.rs`), the exclusion matcher (`exclusion.rs`) and `CloudStorageLocation` (`cloud.rs`), with all of their Swift tests ported.
+  - The matcher compares extended grapheme clusters. Case-sensitive matching uses NFC equality; case-insensitive matching uses the full Unicode case fold. When both pattern and name are ASCII, it matches on bytes.
+  - The volume's case policy and the `/private` root rewrite are left to the macOS layer (M2).
+- Next: the shared-allocation owner accumulator and deduplicator, then the tree store.
+
 ### M2 Scan engine (XL)
 - The `radix-fs` macOS backend plus the posix backend.
 - Scheduler, descriptor pool (limit 128, EMFILE eviction), leaf batching (2,048).

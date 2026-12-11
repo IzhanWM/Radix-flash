@@ -84,11 +84,11 @@ use crate::policy::{
     ScanBehavior, ScanConcurrencyPolicy, ScanMountedFileSystem, ScanVolumeBoundaryPolicy, SystemConditions,
     atomic_directory_thresholds, estimated_total_bytes, should_traverse_directory,
 };
+use crate::summary::summarizer::ProfileReporter;
 use crate::summary::{
     AtomicDirectorySummarizer, AtomicDirectorySummaryPool, AtomicSummaryPoolOptions,
     AtomicSummaryWorkerObserver, SharedCancellationCheck,
 };
-use crate::summary::summarizer::ProfileReporter;
 use crate::warnings::make_allocation_overlap_warning;
 use listing::{ListingContext, OpenRequest, directory_entries};
 use scheduler::{AutoSummaryThresholds, ScanContext, Scheduler, message_channel, progress_sink};
@@ -181,7 +181,10 @@ impl<F: FileSystem + 'static> fmt::Debug for ScanEngine<F> {
             .field("conditions", &self.conditions)
             .field("max_open_descriptor_count", &self.max_open_descriptor_count)
             .field("leaf_batch_limit", &self.leaf_batch_limit)
-            .field("summary_progress_emission_interval", &self.summary_progress_emission_interval)
+            .field(
+                "summary_progress_emission_interval",
+                &self.summary_progress_emission_interval,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -320,7 +323,14 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         mut events: impl FnMut(ScanProgressEvent),
         check: impl Fn() -> Result<(), Cancelled> + Send + Sync + 'static,
     ) -> Result<ScanSnapshot, ScanError> {
-        self.perform_scan(target, options, behavior_target, materialization, &mut events, Arc::new(check))
+        self.perform_scan(
+            target,
+            options,
+            behavior_target,
+            materialization,
+            &mut events,
+            Arc::new(check),
+        )
     }
 
     /// The stream form of [`Self::scan_preserving`]: runs the scan on a
@@ -467,7 +477,8 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         metrics.is_finalizing = true;
         events(ScanProgressEvent::Progress(metrics.clone()));
 
-        if let Some(overlapping_bytes) = overlapping_allocated_bytes(&store, metrics.volume_capacity.as_ref()) {
+        if let Some(overlapping_bytes) = overlapping_allocated_bytes(&store, metrics.volume_capacity.as_ref())
+        {
             let warning = make_allocation_overlap_warning(&target.path, overlapping_bytes);
             events(ScanProgressEvent::Warning(warning.clone()));
             warnings.push(warning);
@@ -499,7 +510,9 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
             )
         });
         if let Some(identities) = expanded_identities {
-            snapshot.expanded_directories.insert(target.id.clone(), identities);
+            snapshot
+                .expanded_directories
+                .insert(target.id.clone(), identities);
         }
 
         metrics.is_finalizing = false;
@@ -536,7 +549,11 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         };
         let loader = &self.metadata_loader;
         let preserves_expansion = baseline.and_then(ScanSnapshot::expanded_directory_matcher);
-        let root_metadata = loader.metadata(self.fs.as_ref(), &target.path, target.kind == ScanTargetKind::Volume)?;
+        let root_metadata = loader.metadata(
+            self.fs.as_ref(),
+            &target.path,
+            target.kind == ScanTargetKind::Volume,
+        )?;
         if root_metadata.is_dataless {
             return Err(ScanError::CloudOnlyRoot);
         }
@@ -562,7 +579,8 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         metrics.recalculate_progress(false);
 
         let conditions = &self.conditions;
-        let atomic_summary_worker_limit = ScanConcurrencyPolicy::atomic_summary_worker_limit(options, conditions);
+        let atomic_summary_worker_limit =
+            ScanConcurrencyPolicy::atomic_summary_worker_limit(options, conditions);
         let summary_pool = Arc::new(AtomicDirectorySummaryPool::with_options(
             Arc::clone(&self.fs),
             atomic_summary_worker_limit,
@@ -578,12 +596,14 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
             .with_diagnostics(loader.diagnostics_handle())
             .with_volume_boundary_policy(Arc::clone(&volume_boundary_policy))
             .with_profile_reporter(self.profile_reporter.clone());
-        let traversal_worker_limit = ScanConcurrencyPolicy::directory_traversal_worker_limit(options, conditions);
-        let classification_worker_limit = ScanConcurrencyPolicy::effective_directory_classification_worker_limit(
-            traversal_worker_limit,
-            ScanConcurrencyPolicy::directory_classification_worker_limit(options, conditions),
-            conditions,
-        );
+        let traversal_worker_limit =
+            ScanConcurrencyPolicy::directory_traversal_worker_limit(options, conditions);
+        let classification_worker_limit =
+            ScanConcurrencyPolicy::effective_directory_classification_worker_limit(
+                traversal_worker_limit,
+                ScanConcurrencyPolicy::directory_classification_worker_limit(options, conditions),
+                conditions,
+            );
         let descriptor_pool = ScanDirectoryDescriptorPool::new(self.max_open_descriptor_count);
         let channel = message_channel();
         let sink = progress_sink(&channel.0);

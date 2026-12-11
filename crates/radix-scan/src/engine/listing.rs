@@ -127,12 +127,10 @@ pub(crate) fn directory_entries<F: FileSystem>(
             ctx.descriptor_pool
                 .open_child(name, parent, request.expected_identity, &mut check)?
         }
-        None => ctx.descriptor_pool.open_root(
-            ctx.fs.as_ref(),
-            path,
-            request.expected_identity,
-            &mut check,
-        )?,
+        None => {
+            ctx.descriptor_pool
+                .open_root(ctx.fs.as_ref(), path, request.expected_identity, &mut check)?
+        }
     };
     let directory_lease = opened.into_lease();
 
@@ -355,7 +353,11 @@ fn classified_entries<F: FileSystem>(
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
             .collect()
     });
     let mut entries = Vec::new();
@@ -383,10 +385,12 @@ fn classify_chunk<F: FileSystem>(
             continue;
         }
         let metadata: Option<NodeMetadata> = match &child.metadata {
-            Some(Ok(entry)) => Some(
-                ctx.loader
-                    .prefetched_metadata(ctx.fs.as_ref(), &child.path, entry, false, true),
-            ),
+            Some(Ok(entry)) => {
+                Some(
+                    ctx.loader
+                        .prefetched_metadata(ctx.fs.as_ref(), &child.path, entry, false, true),
+                )
+            }
             Some(Err(_)) => None,
             None => ctx.loader.metadata(ctx.fs.as_ref(), &child.path, false).ok(),
         };
@@ -405,7 +409,9 @@ fn classify_chunk<F: FileSystem>(
         // Without metadata, the URL's directory hint classifies the entry.
         let hint = metadata.is_none().then_some(child.is_directory_hint);
         let name_len = name.len();
-        entries.push(DirectoryEntry::from_child_path(child.path, name_len, metadata, None, hint));
+        entries.push(DirectoryEntry::from_child_path(
+            child.path, name_len, metadata, None, hint,
+        ));
     }
     shared()?;
     Ok(entries)

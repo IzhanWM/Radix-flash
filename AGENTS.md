@@ -29,4 +29,4 @@ The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`.
 - `crates/radix-core` and `crates/radix-charts` must stay free of macOS-only dependencies so they build and test on Linux. `radix-charts` produces plain shapes and must not depend on egui.
 - macOS-only code goes behind `#[cfg(target_os = "macos")]`. On Linux it can be type-checked with the Apple-target clippy commands, but not linked or run.
 - Per-CPU tuning (`x86-64-v3` for Intel, `apple-m1` for Apple silicon) is set in `.cargo/config.toml`; do not override it in code.
-- `radix-cli scan` currently uses a placeholder walker (`engine: "reference-walker"`); its fingerprints are not expected to match Swift until the M2 engine lands.
+- `radix-cli scan` runs the real engine (`radix-scan`, `engine: "radix-scan"`) on the POSIX backend on Linux and the `getattrlistbulk` backend on macOS. Parity with Swift fingerprints is only checked on a Mac (`cargo xtask bench --require-parity`).

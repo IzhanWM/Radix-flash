@@ -66,7 +66,9 @@ mod platform {
                 }
                 let file_system_type = c_field(&entry.f_fstypename);
                 let device_id = if file_system_type == "apfs" {
-                    std::fs::symlink_metadata(&mount_path).ok().map(|metadata| metadata.dev())
+                    std::fs::symlink_metadata(&mount_path)
+                        .ok()
+                        .map(|metadata| metadata.dev())
                 } else {
                     None
                 };
@@ -154,7 +156,9 @@ fn unescape_mountinfo(field: &str) -> String {
     while index < bytes.len() {
         if bytes[index] == b'\\'
             && index + 3 < bytes.len()
-            && bytes[index + 1..index + 4].iter().all(|byte| (b'0'..=b'7').contains(byte))
+            && bytes[index + 1..index + 4]
+                .iter()
+                .all(|byte| (b'0'..=b'7').contains(byte))
         {
             let value = bytes[index + 1..index + 4]
                 .iter()
@@ -222,7 +226,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn default_providers_describe_the_root() {
-        assert!(default_mounted_file_systems().iter().any(|mount| mount.mount_path == "/"));
+        assert!(
+            default_mounted_file_systems()
+                .iter()
+                .any(|mount| mount.mount_path == "/")
+        );
         assert!(default_volume_file_system_type("/").is_some());
         assert!(default_volume_file_system_type("/definitely/not/here").is_none());
     }

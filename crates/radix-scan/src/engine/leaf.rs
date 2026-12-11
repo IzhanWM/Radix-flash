@@ -9,7 +9,9 @@ use radix_core::exclusion::ScanExclusionMatcher;
 use radix_core::math::adding_clamped;
 use radix_core::progress::ScanMetrics;
 use radix_core::record::{FileNodeRecord, RecordSpec, ScanWarning};
-use radix_core::shared_allocation::{AllocationSummary, SharedAllocationClaim, SharedAllocationOwnerAccumulator};
+use radix_core::shared_allocation::{
+    AllocationSummary, SharedAllocationClaim, SharedAllocationOwnerAccumulator,
+};
 use radix_core::snapshot::{ScanOptions, ScanTarget};
 use radix_fs::FileSystem;
 
@@ -35,7 +37,10 @@ pub(crate) struct LeafNodeResult {
 impl LeafNodeResult {
     /// Swift `allocationSummary`.
     pub fn allocation_summary(&self) -> Option<AllocationSummary> {
-        AllocationSummary::new(self.shared_allocation_accumulator.clone(), self.minimum_allocated_size)
+        AllocationSummary::new(
+            self.shared_allocation_accumulator.clone(),
+            self.minimum_allocated_size,
+        )
     }
 }
 
@@ -69,9 +74,10 @@ pub(crate) fn make_leaf_node<F: FileSystem + 'static>(
         && metadata.is_directory
         && !ctx.options.treat_packages_as_directories
     {
-        let expected_root_identity = verifies_directory_identity(path, ctx.summarizer.metadata_loader().firmlinks())
-            .then(|| metadata.file_identity.clone())
-            .flatten();
+        let expected_root_identity =
+            verifies_directory_identity(path, ctx.summarizer.metadata_loader().firmlinks())
+                .then(|| metadata.file_identity.clone())
+                .flatten();
         let summary = ctx.summarizer.summarize(SummarizeRequest {
             path: path.to_owned(),
             include_hidden_files: ctx.options.include_hidden_files,

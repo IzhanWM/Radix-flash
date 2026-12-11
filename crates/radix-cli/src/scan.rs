@@ -44,21 +44,20 @@ impl ScanOutput {
 /// Swift `BenchmarkScenario.makeOptions()` plus the worker overrides.
 #[must_use]
 pub fn scan_options(scenario: &Scenario, workers: WorkerLimits) -> ScanOptions {
-    ScanOptions {
-        include_hidden_files: true,
-        treat_packages_as_directories: scenario.packages_expanded,
-        auto_summarize_directories: scenario.automatic_summarization,
-        exclusion_patterns: scenario
-            .exclusion_profile
-            .patterns()
-            .iter()
-            .map(|pattern| (*pattern).to_owned())
-            .collect(),
-        directory_traversal_worker_limit: workers.directory_traversal,
-        directory_classification_worker_limit: workers.directory_classification,
-        atomic_summary_worker_limit: workers.atomic_summary,
-        ..ScanOptions::default()
-    }
+    let mut options = ScanOptions::default();
+    options.include_hidden_files = true;
+    options.treat_packages_as_directories = scenario.packages_expanded;
+    options.auto_summarize_directories = scenario.automatic_summarization;
+    options.exclusion_patterns = scenario
+        .exclusion_profile
+        .patterns()
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect();
+    options.directory_traversal_worker_limit = workers.directory_traversal;
+    options.directory_classification_worker_limit = workers.directory_classification;
+    options.atomic_summary_worker_limit = workers.atomic_summary;
+    options
 }
 
 /// The target for an already resolved path; a mount root is a volume.
@@ -109,8 +108,6 @@ pub fn scan(target: &ScanTarget, options: &ScanOptions) -> Result<ScanOutput, Sc
 mod tests {
     use std::fs;
 
-    use radix_core::TreeView;
-
     use super::*;
 
     fn default_scenario() -> Scenario {
@@ -127,9 +124,13 @@ mod tests {
         std::os::unix::fs::symlink("small.txt", root.join("link")).unwrap();
 
         let target = scan_target(root.to_str().unwrap());
-        let output = scan(&target, &scan_options(&default_scenario(), WorkerLimits::default())).unwrap();
+        let output = scan(
+            &target,
+            &scan_options(&default_scenario(), WorkerLimits::default()),
+        )
+        .unwrap();
         let tree = &output.snapshot.tree_store;
-        let root_node = tree.node(tree.root());
+        let root_node = tree.root();
 
         assert!(output.warnings().is_empty());
         assert_eq!(tree.node_count(), 5);
@@ -139,11 +140,13 @@ mod tests {
         assert_eq!(output.metrics.files_visited, 2, "symlinks are not visited files");
         assert!(output.progress_events > 0);
 
-        let first_child = tree.node(tree.children(tree.root())[0]);
+        let first_child = tree.children(None)[0];
         assert_eq!(first_child.name, "sub", "largest allocation sorts first");
         let order: Vec<&str> = tree
-            .preorder()
-            .map(|index| tree.node(index).name.as_str())
+            .indexed_node_indices()
+            .iter()
+            .filter_map(|&index| tree.node(index))
+            .map(|node| node.name.as_str())
             .collect();
         assert_eq!(order[1..3], ["sub", "big.bin"]);
     }
@@ -154,9 +157,13 @@ mod tests {
         let file = temp.path().canonicalize().unwrap().join("only.dat");
         fs::write(&file, b"abc").unwrap();
         let target = scan_target(file.to_str().unwrap());
-        let output = scan(&target, &scan_options(&default_scenario(), WorkerLimits::default())).unwrap();
+        let output = scan(
+            &target,
+            &scan_options(&default_scenario(), WorkerLimits::default()),
+        )
+        .unwrap();
         let tree = &output.snapshot.tree_store;
         assert_eq!(tree.node_count(), 1);
-        assert_eq!(tree.node(tree.root()).logical_size, 3);
+        assert_eq!(tree.root().logical_size, 3);
     }
 }

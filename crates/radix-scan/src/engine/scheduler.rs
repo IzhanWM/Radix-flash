@@ -28,9 +28,7 @@ use radix_core::exclusion::ScanExclusionMatcher;
 use radix_core::math::adding_clamped;
 use radix_core::progress::ScanMetrics;
 use radix_core::record::{FileIdentity, FileNodeRecord, RecordSpec, ScanWarning, Timestamp};
-use radix_core::shared_allocation::{
-    AllocationSummary, SharedAllocationOwnerAccumulator, deduplicated_node,
-};
+use radix_core::shared_allocation::{AllocationSummary, SharedAllocationOwnerAccumulator, deduplicated_node};
 use radix_core::snapshot::{ExpandedDirectoryMatcher, ScanOptions, ScanTarget};
 use radix_core::stats::AggregateStatsAccumulator;
 use radix_core::store::{ChildSpan, FileTreeStore};
@@ -302,7 +300,9 @@ fn run_task<F: FileSystem + 'static>(ctx: &ScanContext<'_, F>, task: Task<F::Dir
                 path: &candidate.item.path,
                 child_entries: &candidate.contents.entries,
                 metadata: &candidate.metadata,
-                expected_root_identity: ctx.expected_identity(&candidate.item.path, &candidate.metadata).cloned(),
+                expected_root_identity: ctx
+                    .expected_identity(&candidate.item.path, &candidate.metadata)
+                    .cloned(),
                 include_hidden_files: ctx.options.include_hidden_files,
                 treat_packages_as_directories: ctx.options.treat_packages_as_directories,
                 is_node_dependency_layout: candidate.is_node_dependency_layout,
@@ -317,7 +317,9 @@ fn run_task<F: FileSystem + 'static>(ctx: &ScanContext<'_, F>, task: Task<F::Dir
                 emission_state: &mut emission_state,
                 sink: ctx.sink,
             };
-            let decision = ctx.summarizer.summary_decision_if_needed(&request, &mut progress)?;
+            let decision = ctx
+                .summarizer
+                .summary_decision_if_needed(&request, &mut progress)?;
             Ok(Outcome::Atomic { candidate, decision })
         }
         Task::Leaves(request) => {
@@ -372,9 +374,11 @@ fn run_directory_task<F: FileSystem + 'static>(
     if contents.reused_probe_listing
         && let Some(reporter) = ctx.summarizer.profile_reporter()
     {
-        reporter(crate::summary::ScanAutoSummaryProfileEvent::ReusedDirectoryListing {
-            entry_count: contents.entries.len(),
-        });
+        reporter(
+            crate::summary::ScanAutoSummaryProfileEvent::ReusedDirectoryListing {
+                entry_count: contents.entries.len(),
+            },
+        );
     }
 
     let mut child_directory_count = 0i64;
@@ -389,7 +393,8 @@ fn run_directory_task<F: FileSystem + 'static>(
         total_weight_units += traversal_weight_units(entry);
     }
     let is_node_dependency_layout = is_node_dependency_layout_directory(&info.path);
-    let can_probe = can_probe_for_auto_summary(info.depth, ctx.thresholds.min_depth, is_node_dependency_layout);
+    let can_probe =
+        can_probe_for_auto_summary(info.depth, ctx.thresholds.min_depth, is_node_dependency_layout);
     let preserves_expansion = ctx
         .preserves_expansion
         .is_some_and(|matcher| matcher.matches(&info.path, metadata.file_identity.as_ref()));
@@ -487,7 +492,9 @@ pub(crate) fn message_channel<D: radix_fs::Directory>() -> MessageChannel<D> {
 }
 
 /// A progress sink that forwards pool publications to the scheduler.
-pub(crate) fn progress_sink<D: radix_fs::Directory + 'static>(sender: &mpsc::Sender<Message<D>>) -> ProgressSink {
+pub(crate) fn progress_sink<D: radix_fs::Directory + 'static>(
+    sender: &mpsc::Sender<Message<D>>,
+) -> ProgressSink {
     let sender = sender.clone();
     Arc::new(move |metrics: &ScanMetrics| {
         let _ = sender.send(Message::Progress(Box::new(metrics.clone())));
@@ -555,7 +562,9 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
                 Message::Progress(metrics) => (self.events)(ScanProgressEvent::Progress(*metrics)),
-                Message::Done { lane, worker, result } => self.buffered_results.push_back((lane, worker, result)),
+                Message::Done { lane, worker, result } => {
+                    self.buffered_results.push_back((lane, worker, result))
+                }
             }
         }
     }
@@ -610,7 +619,11 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
     // MARK: Root leaf
 
     /// The scan of a root that is not traversed (a file, symlink or package).
-    pub(crate) fn scan_root_leaf(&mut self, root_path: &str, root_metadata: &NodeMetadata) -> Result<FileTreeStore, ScanError> {
+    pub(crate) fn scan_root_leaf(
+        &mut self,
+        root_path: &str,
+        root_metadata: &NodeMetadata,
+    ) -> Result<FileTreeStore, ScanError> {
         let summarizes_root_package = root_metadata.is_package
             && root_metadata.is_directory
             && !self.ctx.options.treat_packages_as_directories;
@@ -619,11 +632,25 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
             self.metrics.recalculate_progress(false);
             self.update_progress(false);
         }
-        let leaf = make_leaf_node(&self.ctx.leaf(), root_path, root_metadata, true, 1.0, &self.metrics)?;
+        let leaf = make_leaf_node(
+            &self.ctx.leaf(),
+            root_path,
+            root_metadata,
+            true,
+            1.0,
+            &self.metrics,
+        )?;
         if summarizes_root_package {
-            self.metrics.pending_package_summary_count = (self.metrics.pending_package_summary_count - 1).max(0);
+            self.metrics.pending_package_summary_count =
+                (self.metrics.pending_package_summary_count - 1).max(0);
         }
-        apply_leaf_metrics(&mut self.metrics, &leaf.node, 1.0, leaf.summary_visited_item_count, 0);
+        apply_leaf_metrics(
+            &mut self.metrics,
+            &leaf.node,
+            1.0,
+            leaf.summary_visited_item_count,
+            0,
+        );
         let LeafNodeResult {
             node,
             warnings,
@@ -846,11 +873,16 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
     }
 
     /// Swift's pop-time handling of one work item.
-    fn start_item<'scope>(&mut self, scope: &'scope Scope<'scope, '_>, mut item: WorkItem<F::Dir>) -> Result<(), ScanError>
+    fn start_item<'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, '_>,
+        mut item: WorkItem<F::Dir>,
+    ) -> Result<(), ScanError>
     where
         'a: 'scope,
     {
-        item.claims_pending_directory = is_likely_traversable_directory(item.metadata.as_ref(), item.is_directory_hint);
+        item.claims_pending_directory =
+            is_likely_traversable_directory(item.metadata.as_ref(), item.is_directory_hint);
         let shared = self.ctx.check;
         if !self
             .path_index
@@ -989,8 +1021,10 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                 self.metrics.discovered_directory_count += candidate.child_directory_count;
                 self.metrics.pending_directory_count += candidate.child_directory_count;
                 let expansion = if is_atomic_summary_candidate {
-                    self.metrics.pending_auto_summary_represented_item_count =
-                        adding_clamped(self.metrics.pending_auto_summary_represented_item_count, entry_count);
+                    self.metrics.pending_auto_summary_represented_item_count = adding_clamped(
+                        self.metrics.pending_auto_summary_represented_item_count,
+                        entry_count,
+                    );
                     self.metrics.pending_auto_summary_represented_directory_count = adding_clamped(
                         self.metrics.pending_auto_summary_represented_directory_count,
                         candidate.child_directory_count,
@@ -1016,11 +1050,14 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                 self.release_pending_directory(item.claims_pending_directory);
                 self.metrics.recalculate_progress(false);
                 self.update_progress(false);
-                self.completed_by_key[key] = Some(Completed::Leaf(inaccessible_directory_node(&item.path, &metadata)));
+                self.completed_by_key[key] = Some(Completed::Leaf(inaccessible_directory_node(
+                    &item.path, &metadata,
+                )));
                 Ok(None)
             }
             Outcome::Package { key, weight, leaf } => {
-                self.metrics.pending_package_summary_count = (self.metrics.pending_package_summary_count - 1).max(0);
+                self.metrics.pending_package_summary_count =
+                    (self.metrics.pending_package_summary_count - 1).max(0);
                 self.commit_leaf(key, weight, leaf);
                 self.publish_progress();
                 Ok(None)
@@ -1048,7 +1085,8 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
         self.metrics.pending_auto_summary_represented_item_count =
             (self.metrics.pending_auto_summary_represented_item_count - entry_count).max(0);
         self.metrics.pending_auto_summary_represented_directory_count =
-            (self.metrics.pending_auto_summary_represented_directory_count - candidate.child_directory_count).max(0);
+            (self.metrics.pending_auto_summary_represented_directory_count - candidate.child_directory_count)
+                .max(0);
         let AtomicDirectorySummaryDecision {
             summary,
             reusable_directory_listings,
@@ -1107,11 +1145,18 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
     }
 
     /// Swift `recordPreparedOrdinaryLeaf(_:parentKey:...)`.
-    fn record_prepared_leaf(&mut self, item: PreparedLeaf, parent_key: usize, weight: f64) -> Result<(), ScanError> {
+    fn record_prepared_leaf(
+        &mut self,
+        item: PreparedLeaf,
+        parent_key: usize,
+        weight: f64,
+    ) -> Result<(), ScanError> {
         let shared = self.ctx.check;
         if !self
             .path_index
-            .insert(&item.node.id, Some(parent_key), self.next_key, false, &mut || shared())?
+            .insert(&item.node.id, Some(parent_key), self.next_key, false, &mut || {
+                shared()
+            })?
         {
             self.record_duplicate_node(&item.node.path, weight);
             return Ok(());
@@ -1230,7 +1275,10 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
     /// Swift's finalization: bottom-up assembly in reverse key order, the
     /// node index, and the verified store construction.
     #[allow(clippy::cast_precision_loss)]
-    fn assemble(&mut self, expanded_identities: &mut Option<HashSet<FileIdentity>>) -> Result<FileTreeStore, ScanError> {
+    fn assemble(
+        &mut self,
+        expanded_identities: &mut Option<HashSet<FileIdentity>>,
+    ) -> Result<FileTreeStore, ScanError> {
         self.path_index.release_discovery_state();
         self.metrics.current_path = SUMMARIZING_RESULTS.to_owned();
         self.metrics.is_finalizing = true;
@@ -1268,15 +1316,19 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
 
             match completed {
                 Completed::Directory(seed) => {
-                    if let (Some(identities), Some(identity)) = (expanded_identities.as_mut(), &seed.file_identity) {
+                    if let (Some(identities), Some(identity)) =
+                        (expanded_identities.as_mut(), &seed.file_identity)
+                    {
                         identities.insert(identity.clone());
                     }
                     // Duplicate paths were rejected before keys were
                     // assigned, so the children are unique.
                     let mut child_keys = std::mem::take(&mut self.children_keys_by_key[key]);
-                    radix_core::sort::sort_by(&mut child_keys, || shared(), |lhs, rhs| {
-                        display_order(&nodes[next_key - lhs - 1], &nodes[next_key - rhs - 1])
-                    })?;
+                    radix_core::sort::sort_by(
+                        &mut child_keys,
+                        || shared(),
+                        |lhs, rhs| display_order(&nodes[next_key - lhs - 1], &nodes[next_key - rhs - 1]),
+                    )?;
                     self.check()?;
                     let mut allocated_size = 0i64;
                     let mut logical_size = 0i64;
@@ -1293,11 +1345,13 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                         logical_size = adding_clamped(logical_size, child.logical_size);
                         children_are_accessible = children_are_accessible && child.is_accessible;
                         if child.is_directory {
-                            descendant_file_count = adding_clamped(descendant_file_count, child.descendant_file_count);
+                            descendant_file_count =
+                                adding_clamped(descendant_file_count, child.descendant_file_count);
                         } else if !child.is_symbolic_link && !child.is_synthetic {
                             descendant_file_count = adding_clamped(descendant_file_count, 1);
                         }
-                        let child_raw = u32::try_from(child_offset).expect("scan tree exceeds u32::MAX nodes");
+                        let child_raw =
+                            u32::try_from(child_offset).expect("scan tree exceeds u32::MAX nodes");
                         child_indices.push(NodeIndex::from_raw(child_raw));
                         parent_raw_indices[child_offset] = node_raw;
                     }
@@ -1315,7 +1369,9 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                         file_identity: seed.file_identity,
                         link_count: seed.link_count,
                         is_package: seed.is_package,
-                        is_accessible: seed.is_readable && seed.is_listing_complete && children_are_accessible,
+                        is_accessible: seed.is_readable
+                            && seed.is_listing_complete
+                            && children_are_accessible,
                         is_self_accessible: seed.is_readable && seed.is_listing_complete,
                         ..RecordSpec::default()
                     });
@@ -1327,10 +1383,16 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                         start: u32::try_from(child_span_start).expect("scan tree exceeds u32::MAX nodes"),
                         count: u32::try_from(child_count).expect("scan tree exceeds u32::MAX nodes"),
                     });
-                    self.metrics.completed_items = self.metrics.discovered_items.min(self.metrics.completed_items + 1);
+                    self.metrics.completed_items = self
+                        .metrics
+                        .discovered_items
+                        .min(self.metrics.completed_items + 1);
                 }
                 Completed::Leaf(node) => {
-                    let duplicate = duplicate_allocated_size_by_owner.get(&node.id).copied().unwrap_or(0);
+                    let duplicate = duplicate_allocated_size_by_owner
+                        .get(&node.id)
+                        .copied()
+                        .unwrap_or(0);
                     let minimum = self
                         .summarized_allocations
                         .get(&node.id)
@@ -1363,14 +1425,16 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
             finalization_progress_interval,
             &mut || shared(),
             &mut |indexed_items| {
-                self.metrics.finalization_fraction = (next_key + indexed_items) as f64 / finalization_total as f64;
+                self.metrics.finalization_fraction =
+                    (next_key + indexed_items) as f64 / finalization_total as f64;
                 self.metrics.recalculate_progress(false);
                 self.update_progress(true);
             },
         )?;
         drop(path_index);
 
-        let root_index = NodeIndex::from_raw(u32::try_from(nodes.len() - 1).expect("scan tree exceeds u32::MAX nodes"));
+        let root_index =
+            NodeIndex::from_raw(u32::try_from(nodes.len() - 1).expect("scan tree exceeds u32::MAX nodes"));
         self.metrics.completed_items = self.metrics.completed_items.max(self.metrics.discovered_items);
         self.metrics.finalization_fraction = 1.0;
         self.metrics.recalculate_progress(false);

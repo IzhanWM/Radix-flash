@@ -17,7 +17,6 @@ use radix_core::fingerprint::{
     ordered_warning_fingerprint, representation_excluded_path, representation_stats, semantic_fingerprint,
     tree_fingerprint, warning_fingerprint,
 };
-use radix_core::TreeView;
 
 use crate::bench::{BenchmarkRecord, RESULT_PREFIX, RssSampler, cpu_times, current_rss_bytes};
 use crate::scan::WorkerLimits;
@@ -177,12 +176,7 @@ fn scan(
         warnings: i64::try_from(warnings.len()).unwrap_or(i64::MAX),
         warning_fingerprint: warning_fingerprint(warnings),
         warning_order_fingerprint: ordered_warning_fingerprint(warnings),
-        semantic_fingerprint: semantic_fingerprint(
-            &target_path,
-            tree.node(tree.root()),
-            stats.file_count,
-            warnings,
-        ),
+        semantic_fingerprint: semantic_fingerprint(&target_path, tree.root(), stats.file_count, warnings),
         tree_fingerprint: tree_fingerprint(tree),
     })
 }

@@ -79,6 +79,11 @@ pub fn scan(target: &ScanTarget, options: &ScanOptions) -> Result<ScanOutput, Sc
     let engine = ScanEngine::new(Arc::new(radix_fs::macos::MacFileSystem));
     #[cfg(not(target_os = "macos"))]
     let engine = ScanEngine::new(Arc::new(radix_fs::posix::PosixFileSystem));
+    // Foundation's package, resource-identity and capacity answers, and the
+    // Low Power Mode and thermal state, on macOS; "unknown" elsewhere.
+    let engine = engine
+        .with_metadata_loader(radix_platform::scan_metadata_loader())
+        .with_conditions(radix_platform::system_conditions());
 
     let mut metrics = ScanMetrics::default();
     let mut progress_events = 0i64;

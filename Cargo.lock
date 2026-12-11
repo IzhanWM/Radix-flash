@@ -2894,6 +2894,7 @@ dependencies = [
  "libc",
  "radix-core",
  "radix-fs",
+ "radix-platform",
  "radix-scan",
  "serde",
  "serde_json",
@@ -2917,6 +2918,16 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "radix-core",
+]
+
+[[package]]
+name = "radix-platform"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "radix-core",
+ "radix-scan",
 ]
 
 [[package]]

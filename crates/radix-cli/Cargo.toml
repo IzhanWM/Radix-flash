@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 radix-core.workspace = true
 radix-fs.workspace = true
+radix-platform.workspace = true
 radix-scan.workspace = true
 clap.workspace = true
 serde.workspace = true

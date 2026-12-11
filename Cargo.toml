@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 radix-core = { path = "crates/radix-core" }
+radix-platform = { path = "crates/radix-platform" }
 radix-fs = { path = "crates/radix-fs" }
 radix-scan = { path = "crates/radix-scan" }
 clap = { version = "4", features = ["derive"] }

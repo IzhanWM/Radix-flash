@@ -301,7 +301,7 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - `radix-cli scan` runs on the engine. Results are identical across repeated runs and across 1, 3 and 8 workers, for example the same tree fingerprint for `/usr/share` every time.
   - 38 engine scan tests are ported. Package tests use a test package provider instead of Foundation.
 - Next:
-  - The macOS Foundation providers: `isPackage`, resource identifiers, important-usage capacity, low-power and thermal state.
+  - Run the macOS Foundation providers on a Mac. `radix-platform` (objc2) supplies `isPackage`, resource identifiers with creation dates, important-usage capacity, the volume root, Low Power Mode and thermal state. `radix-cli` uses them. They are type-checked for both Mac targets but not run yet.
   - The remaining macOS-only engine tests: firmlinks, APFS clones, resource forks, RAM-disk mounts.
   - Swift parity runs on the reference Macs.
   - The performance work in the plan. A warm `/usr/share` scan currently takes about 0.15 s on Linux, against 0.065 s for the serial placeholder walker; worker start-up and emission costs need profiling.

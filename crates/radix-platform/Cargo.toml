@@ -1,0 +1,20 @@
+[package]
+name = "radix-platform"
+description = "macOS services for Radix Flash (Foundation-backed scan providers, system conditions)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+radix-core.workspace = true
+radix-scan.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSError", "NSData", "NSDate", "NSValue", "NSProcessInfo", "NSObject"] }
+
+[lints]
+workspace = true

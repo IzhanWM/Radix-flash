@@ -3,15 +3,17 @@
 //! folders, and parallel traversal matching serial traversal.
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use radix_core::Cancelled;
 use radix_core::labels::item_kind;
-use radix_core::record::FileNodeRecord;
+use radix_core::record::{FileIdentity, FileNodeRecord};
 use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget};
-use radix_fs::posix::PosixFileSystem;
+use radix_fs::posix::{PosixDirectory, PosixFileSystem};
+use radix_fs::{Batch, ChildName, Directory, EntryMetadata, FileSystem, VolumeCapacity};
 use radix_scan::engine::ScanEngine;
 
 struct TempDir(PathBuf);
@@ -270,33 +272,92 @@ fn empty_subdirectory_is_retained_in_tree() {
     assert_eq!(empty.descendant_file_count, 0);
 }
 
-fn running_as_root() -> bool {
-    // SAFETY: `geteuid` has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+/// A POSIX file system that refuses to open directories named `Locked`
+/// (Swift's injected `NSFileReadNoPermissionError`), so the test behaves the
+/// same as root and as an ordinary user.
+#[derive(Debug, Default)]
+struct DenyLockedFs(PosixFileSystem);
+
+#[derive(Debug)]
+struct DenyLockedDir(PosixDirectory);
+
+fn permission_denied() -> io::Error {
+    io::Error::from_raw_os_error(libc::EACCES)
+}
+
+impl Directory for DenyLockedDir {
+    fn identity(&self) -> io::Result<FileIdentity> {
+        self.0.identity()
+    }
+
+    fn device(&self) -> io::Result<u64> {
+        self.0.device()
+    }
+
+    fn open_child(&self, name: &ChildName, expected_identity: Option<&FileIdentity>) -> io::Result<Self> {
+        if name.as_str() == "Locked" {
+            return Err(permission_denied());
+        }
+        self.0.open_child(name, expected_identity).map(Self)
+    }
+
+    fn read_batch(&mut self) -> io::Result<Option<Batch>> {
+        self.0.read_batch()
+    }
+
+    fn child_metadata(&self, name: &ChildName) -> io::Result<EntryMetadata> {
+        self.0.child_metadata(name)
+    }
+}
+
+impl FileSystem for DenyLockedFs {
+    type Dir = DenyLockedDir;
+
+    fn open_directory(&self, path: &str) -> io::Result<DenyLockedDir> {
+        if path.rsplit('/').next() == Some("Locked") {
+            return Err(permission_denied());
+        }
+        self.0.open_directory(path).map(DenyLockedDir)
+    }
+
+    fn metadata(&self, path: &str) -> io::Result<EntryMetadata> {
+        self.0.metadata(path)
+    }
+
+    fn volume_capacity(&self, path: &str) -> io::Result<VolumeCapacity> {
+        self.0.volume_capacity(path)
+    }
 }
 
 #[test]
 fn unreadable_ordinary_directory_produces_warning_and_continues_scan() {
-    if running_as_root() {
-        eprintln!("skipped: permissions are not enforced for root");
-        return;
-    }
     let root = TempDir::new("unreadable");
-    root.write("readable/kept.txt", 10, 1);
-    let locked = root.dir("locked");
-    root.write("locked/hidden.txt", 10, 2);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let snapshot = scan(root.path(), &ScanOptions::default());
+    root.write("visible.txt", 7, 1);
+    root.write("Locked/secret.txt", 6, 2);
+    let engine = ScanEngine::new(Arc::new(DenyLockedFs::default()));
+    let target = ScanTarget::from_path(root.path().to_str().unwrap(), None, None);
+    let snapshot = engine
+        .scan(&target, &ScanOptions::default(), |_| {}, never)
+        .expect("scan succeeds");
     let top = root_children(&snapshot);
-    assert_eq!(names(&top), ["locked", "readable"]);
-    let locked_node = child_named(&top, "locked");
-    assert!(!locked_node.is_accessible);
+    let locked = child_named(&top, "Locked");
+    let visible = child_named(&top, "visible.txt");
     assert!(
         snapshot
             .scan_warnings
             .iter()
-            .any(|warning| warning.path == locked_node.path)
+            .any(|warning| warning.path == locked.path),
+        "{:?}",
+        snapshot.scan_warnings
     );
+    assert!(locked.is_directory);
+    assert!(!locked.is_package);
+    assert!(!locked.is_accessible);
+    assert_eq!(locked.allocated_size, 0);
+    assert_eq!(locked.logical_size, 0);
+    assert_eq!(locked.descendant_file_count, 0);
+    assert!(!snapshot.tree_store.contains_children(Some(&locked.id)));
+    assert!(visible.is_accessible);
     assert_eq!(snapshot.aggregate_stats().file_count, 1);
 }
 

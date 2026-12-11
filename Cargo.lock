@@ -2935,6 +2935,7 @@ name = "radix-scan"
 version = "0.1.0"
 dependencies = [
  "caseless",
+ "foldhash 0.2.0",
  "libc",
  "radix-core",
  "radix-fs",

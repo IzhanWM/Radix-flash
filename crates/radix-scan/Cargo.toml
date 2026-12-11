@@ -17,6 +17,8 @@ libc.workspace = true
 caseless = "0.2.2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.14.0"
+# Faster hashing for the path index (already in the dependency tree).
+foldhash = "0.2"
 
 [lints]
 workspace = true

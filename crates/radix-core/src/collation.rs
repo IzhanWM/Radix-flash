@@ -47,9 +47,203 @@ pub fn localized_standard_compare(lhs: &str, rhs: &str) -> Ordering {
     if lhs == rhs {
         return Ordering::Equal;
     }
+    if let Some(order) = ascii_compare(lhs.as_bytes(), rhs.as_bytes()) {
+        return order;
+    }
+    icu_compare(lhs, rhs)
+}
+
+/// The order through ICU alone, without the ASCII fast path.
+fn icu_compare(lhs: &str, rhs: &str) -> Ordering {
     secondary()
         .compare(lhs, rhs)
         .then_with(|| tertiary().compare(lhs, rhs))
+        .then_with(|| lhs.encode_utf16().cmp(rhs.encode_utf16()))
+}
+
+/// Whether [`localized_standard_compare`] orders `name` against any other
+/// such name without ICU: printable ASCII with short digit runs, as most
+/// file names are. Sorting such names by comparison is cheaper than
+/// building [`name_sort_key`]s.
+#[must_use]
+pub fn has_fast_order(name: &str) -> bool {
+    has_fast_order_bytes(name.as_bytes())
+}
+
+fn has_fast_order_bytes(name: &[u8]) -> bool {
+    let table = ascii_table();
+    let mut digits = 0;
+    for &byte in name {
+        let Some(&rank) = table.primary.get(usize::from(byte)) else {
+            return false;
+        };
+        if rank == 0 {
+            return false;
+        }
+        if byte.is_ascii_digit() {
+            digits += 1;
+            if digits > MAX_FAST_DIGITS {
+                return false;
+            }
+        } else {
+            digits = 0;
+        }
+    }
+    true
+}
+
+/// Longest digit run the fast path compares; ICU splits very long numbers
+/// into several collation elements, which the fast path does not model.
+const MAX_FAST_DIGITS: usize = 32;
+
+/// Per-byte collation weights of printable ASCII, read from ICU itself.
+struct AsciiTable {
+    /// Primary rank, 1-based; 0 marks bytes the fast path does not handle.
+    /// All digits share the rank of the digit block (numeric ordering).
+    primary: [u8; 128],
+    /// Tertiary rank within a primary group (`a` before `A`).
+    tertiary: [u8; 128],
+}
+
+fn ascii_table() -> &'static AsciiTable {
+    static TABLE: OnceLock<AsciiTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let primary_collator = collator(Strength::Primary);
+        let tertiary_collator = tertiary();
+        // Printable ASCII; digits are represented by "0".
+        let mut chars: Vec<u8> = (0x20u8..0x7F)
+            .filter(|byte| !byte.is_ascii_digit() || *byte == b'0')
+            .collect();
+        // Bytes that are ignorable at primary strength would need ICU.
+        chars.retain(|&byte| {
+            let text = [byte];
+            let text = std::str::from_utf8(&text).expect("ASCII");
+            primary_collator.compare(text, "") != Ordering::Equal
+        });
+        let as_str = |byte: &u8| char::from(*byte).to_string();
+        chars.sort_by(|lhs, rhs| {
+            primary_collator
+                .compare(&as_str(lhs), &as_str(rhs))
+                .then_with(|| tertiary_collator.compare(&as_str(lhs), &as_str(rhs)))
+        });
+        let mut table = AsciiTable {
+            primary: [0; 128],
+            tertiary: [0; 128],
+        };
+        let mut rank = 0u8;
+        let mut tertiary_rank = 0u8;
+        let mut previous: Option<u8> = None;
+        for &byte in &chars {
+            match previous {
+                Some(prev) if primary_collator.compare(&as_str(&prev), &as_str(&byte)) == Ordering::Equal => {
+                    if tertiary_collator.compare(&as_str(&prev), &as_str(&byte)) != Ordering::Equal {
+                        tertiary_rank += 1;
+                    }
+                }
+                _ => {
+                    rank += 1;
+                    tertiary_rank = 0;
+                }
+            }
+            table.primary[usize::from(byte)] = rank;
+            table.tertiary[usize::from(byte)] = tertiary_rank;
+            previous = Some(byte);
+        }
+        for digit in b'1'..=b'9' {
+            table.primary[usize::from(digit)] = table.primary[usize::from(b'0')];
+        }
+        table
+    })
+}
+
+/// [`localized_standard_compare`] for two names that both
+/// [`has_fast_order`], or `None` when either needs ICU.
+///
+/// For printable ASCII the root collation gives each byte one collation
+/// element with a common secondary weight, except that a run of digits is
+/// one number (numeric ordering, leading zeros ignored). So: compare the
+/// primaries token by token (numbers by value), then the first tertiary
+/// difference, then the bytes (UTF-16 order equals byte order for ASCII).
+fn ascii_compare(lhs: &[u8], rhs: &[u8]) -> Option<Ordering> {
+    if !has_fast_order_bytes(lhs) || !has_fast_order_bytes(rhs) {
+        return None;
+    }
+    Some(fast_order(lhs, rhs))
+}
+
+/// [`localized_standard_compare`] for two names already known to
+/// [`has_fast_order`]; checking each name once before a sort saves
+/// checking it in every comparison.
+#[must_use]
+pub fn compare_fast_ordered(lhs: &str, rhs: &str) -> Ordering {
+    debug_assert!(has_fast_order(lhs) && has_fast_order(rhs));
+    fast_order(lhs.as_bytes(), rhs.as_bytes())
+}
+
+fn fast_order(lhs: &[u8], rhs: &[u8]) -> Ordering {
+    let table = ascii_table();
+    let digit_run = |text: &[u8], start: usize| -> (usize, usize) {
+        let mut end = start;
+        while end < text.len() && text[end].is_ascii_digit() {
+            end += 1;
+        }
+        let mut significant = start;
+        while significant + 1 < end && text[significant] == b'0' {
+            significant += 1;
+        }
+        (significant, end)
+    };
+    let (mut i, mut j) = (0, 0);
+    let mut tertiary = Ordering::Equal;
+    while i < lhs.len() && j < rhs.len() {
+        let (a, b) = (lhs[i], rhs[j]);
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let (start_a, end_a) = digit_run(lhs, i);
+            let (start_b, end_b) = digit_run(rhs, j);
+            let order = (end_a - start_a)
+                .cmp(&(end_b - start_b))
+                .then_with(|| lhs[start_a..end_a].cmp(&rhs[start_b..end_b]));
+            if order != Ordering::Equal {
+                return order;
+            }
+            i = end_a;
+            j = end_b;
+            continue;
+        }
+        let (rank_a, rank_b) = (table.primary[usize::from(a)], table.primary[usize::from(b)]);
+        if rank_a != rank_b {
+            return rank_a.cmp(&rank_b);
+        }
+        if tertiary == Ordering::Equal {
+            tertiary = table.tertiary[usize::from(a)].cmp(&table.tertiary[usize::from(b)]);
+        }
+        i += 1;
+        j += 1;
+    }
+    let primary = (i < lhs.len()).cmp(&(j < rhs.len()));
+    primary.then(tertiary).then_with(|| lhs.cmp(rhs))
+}
+
+/// A precomputed Finder-order key for a name: the tertiary-strength ICU
+/// sort key, whose byte order equals collation order at that strength.
+/// Tertiary order refines secondary order, so comparing keys and then the
+/// UTF-16 code units gives exactly [`localized_standard_compare`], with the
+/// collation work done once per name instead of once per comparison.
+#[must_use]
+pub fn name_sort_key(name: &str) -> Box<[u8]> {
+    let mut key = Vec::with_capacity(name.len() * 3 + 8);
+    let Ok(()) = tertiary().write_sort_key_to(name, &mut key);
+    key.into_boxed_slice()
+}
+
+/// [`localized_standard_compare`] for names with their [`name_sort_key`]s.
+#[must_use]
+pub fn compare_with_sort_keys(lhs: &str, lhs_key: &[u8], rhs: &str, rhs_key: &[u8]) -> Ordering {
+    if lhs == rhs {
+        return Ordering::Equal;
+    }
+    lhs_key
+        .cmp(rhs_key)
         .then_with(|| lhs.encode_utf16().cmp(rhs.encode_utf16()))
 }
 
@@ -104,6 +298,148 @@ mod tests {
         assert_eq!(localized_standard_compare("e", "é"), Ordering::Less);
         assert_eq!(localized_standard_compare("é", "f"), Ordering::Less);
         assert_eq!(localized_standard_compare("same", "same"), Ordering::Equal);
+    }
+
+    #[test]
+    fn sort_keys_order_exactly_like_comparison() {
+        let names = [
+            "",
+            "a",
+            "A",
+            "aa",
+            "aA",
+            "AA",
+            "aaa",
+            "AAA",
+            "b",
+            "B",
+            "z",
+            "Z",
+            "file1",
+            "file2",
+            "file10",
+            "file02",
+            "file002",
+            "File10",
+            "v2.9",
+            "v2.10",
+            "1",
+            "01",
+            "10",
+            "9",
+            "e",
+            "é",
+            "É",
+            "e\u{301}",
+            "f",
+            "ß",
+            "ss",
+            "SS",
+            "æ",
+            "ae",
+            "Ångström",
+            "angstrom",
+            "ı",
+            "i",
+            "İ",
+            "ﬁ",
+            "fi",
+            "ｆｕｌｌ",
+            "full",
+            "_a",
+            "-a",
+            ".a",
+            "a.b",
+            "a-b",
+            "a b",
+            "a_b",
+            "#1",
+            "@x",
+            "中文",
+            "日本",
+            "한국",
+            "😀",
+            "😀😀",
+            "a😀",
+            "Ω",
+            "ω",
+            "Ω",
+            "ﾃｽﾄ",
+            "テスト",
+            "Ａ",
+            "x\u{200D}y",
+            "xy",
+            "\u{0}",
+            "tab\tname",
+            "zz9",
+            "zz10",
+        ];
+        let keys: Vec<Box<[u8]>> = names.iter().map(|name| name_sort_key(name)).collect();
+        for (i, lhs) in names.iter().enumerate() {
+            for (j, rhs) in names.iter().enumerate() {
+                assert_eq!(
+                    compare_with_sort_keys(lhs, &keys[i], rhs, &keys[j]),
+                    localized_standard_compare(lhs, rhs),
+                    "{lhs:?} vs {rhs:?}"
+                );
+            }
+        }
+    }
+
+    /// The ASCII fast path against ICU over many random names drawn from
+    /// every printable ASCII byte, weighted towards digits, case pairs and
+    /// common punctuation so that near-ties are frequent.
+    #[test]
+    fn ascii_fast_path_matches_icu() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let common = b"0001123456789aAbBzZ._- ";
+        let name = |next: &mut dyn FnMut() -> u64| -> String {
+            let length = usize::try_from(next() % 7).unwrap();
+            (0..length)
+                .map(|_| {
+                    let pick = next();
+                    if pick.is_multiple_of(3) {
+                        char::from(u8::try_from(0x20 + (pick >> 8) % 95).unwrap())
+                    } else {
+                        char::from(common[usize::try_from((pick >> 8) % common.len() as u64).unwrap()])
+                    }
+                })
+                .collect()
+        };
+        let printable: Vec<String> = (0x20u8..0x7F).map(|byte| char::from(byte).to_string()).collect();
+        for lhs in &printable {
+            for rhs in &printable {
+                assert_eq!(
+                    localized_standard_compare(lhs, rhs),
+                    icu_compare(lhs, rhs),
+                    "{lhs:?} vs {rhs:?}"
+                );
+            }
+        }
+        let mut checked = 0;
+        for _ in 0..60_000 {
+            let lhs = name(&mut next);
+            let rhs = name(&mut next);
+            assert!(has_fast_order(&lhs) && has_fast_order(&rhs));
+            if lhs != rhs {
+                assert_eq!(
+                    localized_standard_compare(&lhs, &rhs),
+                    icu_compare(&lhs, &rhs),
+                    "{lhs:?} vs {rhs:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 50_000);
+        assert!(!has_fast_order("é"));
+        assert!(!has_fast_order("tab\tname"));
+        assert!(!has_fast_order(&"9".repeat(MAX_FAST_DIGITS + 1)));
     }
 
     #[test]

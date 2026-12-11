@@ -13,8 +13,9 @@
 //! for every child. Parent keys are hints: a path that is not directly
 //! inside the hinted parent resolves its own namespace.
 
+use foldhash::{HashMap, HashSet};
+use foldhash::{HashMapExt, HashSetExt};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use radix_core::Cancelled;
 use radix_core::record::FileNodeRecord;
@@ -205,12 +206,12 @@ impl ScanPathIndex {
         progress_interval: usize,
         check: &mut dyn FnMut() -> Result<(), Cancelled>,
         progress: &mut dyn FnMut(usize),
-    ) -> Result<HashMap<String, NodeIndex>, Cancelled> {
+    ) -> Result<std::collections::HashMap<String, NodeIndex>, Cancelled> {
         check()?;
         let mut indexed_items = 0usize;
-        let mut index = HashMap::with_capacity(nodes.len());
+        let mut index = std::collections::HashMap::with_capacity(nodes.len());
         let mut add = |scan_key: usize,
-                       index: &mut HashMap<String, NodeIndex>,
+                       index: &mut std::collections::HashMap<String, NodeIndex>,
                        check: &mut dyn FnMut() -> Result<(), Cancelled>|
          -> Result<(), Cancelled> {
             let offset = nodes.len() - scan_key - 1;

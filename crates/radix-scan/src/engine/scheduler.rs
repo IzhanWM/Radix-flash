@@ -23,7 +23,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::Scope;
 use std::time::Instant;
 
-use radix_core::collation::display_order;
+use radix_core::collation::{compare_fast_ordered, compare_with_sort_keys, has_fast_order, name_sort_key};
 use radix_core::exclusion::ScanExclusionMatcher;
 use radix_core::math::adding_clamped;
 use radix_core::progress::ScanMetrics;
@@ -250,6 +250,12 @@ pub(crate) enum Message<D: radix_fs::Directory> {
 /// A worker's answer.
 pub(crate) type TaskResult<D> = Result<Outcome<D>, ScanError>;
 
+/// Tasks a directory or leaf worker may hold (see [`LaneWorkers`]).
+const QUEUED_TASK_DEPTH: usize = 4;
+
+/// Leaf batches up to this size are prepared on the scheduler thread.
+const INLINE_LEAF_BATCH_LIMIT: usize = 256;
+
 /// A directory to expand, and whether its descendant probe was exhausted.
 type Expansion<D> = Option<(Box<Candidate<D>>, bool)>;
 
@@ -430,28 +436,51 @@ fn run_directory_task<F: FileSystem + 'static>(
     })
 }
 
-/// One lane's workers: their task channels and which of them are idle.
+/// One lane's workers: their task channels and how many tasks each holds.
+///
+/// A worker runs one task at a time, so at most `limit` tasks of a lane run
+/// at once, as in Swift. Directory and leaf workers may also hold one queued
+/// task, so that a worker starts its next task without waiting for the
+/// scheduler to handle the last result: per-task hand-offs between threads
+/// otherwise cost more than listing a small directory.
 struct LaneWorkers<D: radix_fs::Directory> {
     lane: Lane,
     limit: usize,
+    /// Tasks a worker may hold: the running one plus queued ones.
+    depth: usize,
     active: usize,
     senders: Vec<mpsc::SyncSender<Task<D>>>,
-    idle: Vec<usize>,
+    /// Tasks held by each worker, by worker index.
+    held: Vec<usize>,
 }
 
 impl<D: radix_fs::Directory> LaneWorkers<D> {
-    fn new(lane: Lane, limit: usize) -> Self {
+    fn new(lane: Lane, limit: usize, depth: usize) -> Self {
         Self {
             lane,
             limit: limit.max(1),
+            depth: depth.max(1),
             active: 0,
             senders: Vec::new(),
-            idle: Vec::new(),
+            held: Vec::new(),
         }
     }
 
     const fn has_capacity(&self) -> bool {
-        self.active < self.limit
+        self.active < self.limit * self.depth
+    }
+
+    /// The worker to give the next task: an idle one, else a new one while
+    /// under the limit, else the one holding the fewest tasks.
+    fn next_worker(&self) -> Option<usize> {
+        if let Some(idle) = self.held.iter().position(|&held| held == 0) {
+            return Some(idle);
+        }
+        if self.senders.len() < self.limit {
+            return None;
+        }
+        let (worker, _) = self.held.iter().enumerate().min_by_key(|&(_, held)| *held)?;
+        Some(worker)
     }
 }
 
@@ -543,9 +572,9 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
             reusable_probe_listings: HashMap::new(),
             reusable_probe_listing_cost: 0,
             lanes: [
-                LaneWorkers::new(Lane::Directory, ctx.traversal_worker_limit),
-                LaneWorkers::new(Lane::Summary, ctx.package_summary_request_limit),
-                LaneWorkers::new(Lane::Leaf, ctx.traversal_worker_limit),
+                LaneWorkers::new(Lane::Directory, ctx.traversal_worker_limit, QUEUED_TASK_DEPTH),
+                LaneWorkers::new(Lane::Summary, ctx.package_summary_request_limit, 1),
+                LaneWorkers::new(Lane::Leaf, ctx.traversal_worker_limit, QUEUED_TASK_DEPTH),
             ],
         }
     }
@@ -754,6 +783,7 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                     },
                 );
             }
+            self.prepare_small_leaf_batches_inline()?;
             while self.lanes[Lane::Leaf as usize].has_capacity() {
                 let Some(request) = self.pending_leaf_requests.pop() else {
                     break;
@@ -767,7 +797,7 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
             let (lane, worker, result) = self.next_result();
             let lane_workers = &mut self.lanes[lane as usize];
             lane_workers.active -= 1;
-            lane_workers.idle.push(worker);
+            lane_workers.held[worker] -= 1;
             let outcome = result?;
             let expansion = self.handle_outcome(outcome)?;
             if let Some((candidate, probe_fully_exhausted)) = expansion {
@@ -784,12 +814,13 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
     {
         let workers = &mut self.lanes[lane as usize];
         workers.active += 1;
-        let worker = match workers.idle.pop() {
+        let worker = match workers.next_worker() {
             Some(worker) => worker,
             None => {
                 let worker = workers.senders.len();
-                let (task_sender, task_receiver) = mpsc::sync_channel::<Task<F::Dir>>(1);
+                let (task_sender, task_receiver) = mpsc::sync_channel::<Task<F::Dir>>(workers.depth);
                 workers.senders.push(task_sender);
+                workers.held.push(0);
                 let ctx = self.ctx;
                 let results = self.sender.clone();
                 let lane = workers.lane;
@@ -807,7 +838,8 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                 worker
             }
         };
-        // The worker is idle, so its one-slot channel is empty.
+        // The worker holds fewer than `depth` tasks, so its channel has room.
+        workers.held[worker] += 1;
         let _ = workers.senders[worker].send(task);
     }
 
@@ -830,7 +862,7 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
     pub(crate) fn release_workers(&mut self) {
         for lane in &mut self.lanes {
             lane.senders.clear();
-            lane.idle.clear();
+            lane.held.clear();
         }
     }
 
@@ -1262,6 +1294,31 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
         Ok(())
     }
 
+    /// Prepares leaf batches of at most [`INLINE_LEAF_BATCH_LIMIT`] entries on
+    /// the scheduler thread. A worker hop (two thread wake-ups) costs more
+    /// than turning a few listed entries into records, and most directories
+    /// hold few files. Larger batches still go to the leaf lane. The result
+    /// does not depend on where a batch is prepared.
+    fn prepare_small_leaf_batches_inline(&mut self) -> Result<(), ScanError> {
+        let mut index = 0;
+        while index < self.pending_leaf_requests.len() {
+            if self.pending_leaf_requests[index].entries.len() > INLINE_LEAF_BATCH_LIMIT {
+                index += 1;
+                continue;
+            }
+            let request = self.pending_leaf_requests.swap_remove(index);
+            let shared = self.ctx.check;
+            let items = prepare_ordinary_leaves(request.entries, &mut || shared())?;
+            let expansion = self.handle_outcome(Outcome::Leaves {
+                parent_key: request.parent_key,
+                weight: request.weight,
+                items,
+            })?;
+            debug_assert!(expansion.is_none(), "leaf batches never expand");
+        }
+        Ok(())
+    }
+
     fn queue_leaf_request(&mut self, entries: Vec<DirectoryEntry>, parent_key: usize, weight: f64) {
         self.pending_leaf_requests.push(LeafRequest {
             entries,
@@ -1300,6 +1357,7 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
         let mut child_spans: Vec<ChildSpan> = Vec::with_capacity(next_key);
         let mut child_indices: Vec<NodeIndex> = Vec::with_capacity(next_key.saturating_sub(1));
         let mut aggregate_stats = AggregateStatsAccumulator::default();
+        let mut name_keys: Vec<Box<[u8]>> = Vec::new();
 
         for key in (0..next_key).rev() {
             if finalized_items.is_multiple_of(256) {
@@ -1324,11 +1382,7 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                     // Duplicate paths were rejected before keys were
                     // assigned, so the children are unique.
                     let mut child_keys = std::mem::take(&mut self.children_keys_by_key[key]);
-                    radix_core::sort::sort_by(
-                        &mut child_keys,
-                        || shared(),
-                        |lhs, rhs| display_order(&nodes[next_key - lhs - 1], &nodes[next_key - rhs - 1]),
-                    )?;
+                    sort_in_display_order(&mut child_keys, &nodes, next_key, &mut name_keys, || shared())?;
                     self.check()?;
                     let mut allocated_size = 0i64;
                     let mut logical_size = 0i64;
@@ -1472,4 +1526,60 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
             .summary_pool()
             .cancel_and_finish(duplicate_error(error));
     }
+}
+
+/// Sorts sibling scan keys into display order (larger allocation first, then
+/// Finder name order) without collating names on every comparison: a stable
+/// sort by size, then, only within runs of equal size, a sort by precomputed
+/// name keys. Equivalent to sorting by `display_order`, which is a total order
+/// on siblings (names are unique), so stability does not affect the result.
+fn sort_in_display_order(
+    child_keys: &mut Vec<usize>,
+    nodes: &[FileNodeRecord],
+    next_key: usize,
+    name_keys: &mut Vec<Box<[u8]>>,
+    mut check: impl FnMut() -> Result<(), radix_core::Cancelled>,
+) -> Result<(), ScanError> {
+    let node = |key: usize| &nodes[next_key - key - 1];
+    radix_core::sort::sort_by(child_keys, &mut check, |lhs, rhs| {
+        node(*rhs).allocated_size.cmp(&node(*lhs).allocated_size)
+    })?;
+    let mut start = 0;
+    while start < child_keys.len() {
+        let size = node(child_keys[start]).allocated_size;
+        let mut end = start + 1;
+        while end < child_keys.len() && node(child_keys[end]).allocated_size == size {
+            end += 1;
+        }
+        if end - start > 1 {
+            if child_keys[start..end]
+                .iter()
+                .all(|&key| has_fast_order(&node(key).name))
+            {
+                let mut run = child_keys[start..end].to_vec();
+                radix_core::sort::sort_by(&mut run, &mut check, |&lhs, &rhs| {
+                    compare_fast_ordered(&node(lhs).name, &node(rhs).name)
+                })?;
+                child_keys[start..end].copy_from_slice(&run);
+                start = end;
+                continue;
+            }
+            let run = &child_keys[start..end];
+            name_keys.clear();
+            name_keys.extend(run.iter().map(|&key| name_sort_key(&node(key).name)));
+            let mut order: Vec<usize> = (0..run.len()).collect();
+            radix_core::sort::sort_by(&mut order, &mut check, |&lhs, &rhs| {
+                compare_with_sort_keys(
+                    &node(run[lhs]).name,
+                    &name_keys[lhs],
+                    &node(run[rhs]).name,
+                    &name_keys[rhs],
+                )
+            })?;
+            let sorted: Vec<usize> = order.iter().map(|&position| run[position]).collect();
+            child_keys[start..end].copy_from_slice(&sorted);
+        }
+        start = end;
+    }
+    Ok(())
 }

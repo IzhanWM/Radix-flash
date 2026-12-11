@@ -304,7 +304,12 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - Run the macOS Foundation providers on a Mac. `radix-platform` (objc2) supplies `isPackage`, resource identifiers with creation dates, important-usage capacity, the volume root, Low Power Mode and thermal state. `radix-cli` uses them. On the macOS 15 Apple silicon CI runner (commit `0d7b1ff`), all 584 tests pass. That includes the `getattrlistbulk` backend tests (bulk listing agrees with the fallback, mid-listing restart) and the Foundation provider test, and the universal bundle passes `lipo` and `codesign` checks. Not yet run on Intel; that job runs nightly. Swift parity runs still need the reference Macs.
   - The remaining macOS-only engine tests: firmlinks, APFS clones, resource forks, RAM-disk mounts.
   - Swift parity runs on the reference Macs.
-  - The performance work in the plan. A warm `/usr/share` scan currently takes about 0.15 s on Linux, against 0.065 s for the serial placeholder walker; worker start-up and emission costs need profiling.
+  - More of the performance work in the plan. First pass done on Linux (4-CPU VM, warm `/usr/share`, 30,215 nodes, best of 15 in-process runs with `cargo run -p radix-scan --release --example repeat`):
+    - One worker per lane: 0.25 s → 0.14 s. Four workers: 0.14 s → 0.085 s. Default limits: about 0.11 s. The bare backend walk (`radix-fs` example `walk`) takes 0.055 s.
+    - Thread hand-offs were the largest cost. Directory and leaf workers now hold up to 4 tasks (one running), so they start the next task without waiting for the scheduler. A lane still runs at most its worker limit at once. Leaf batches of up to 256 entries are prepared on the scheduler thread.
+    - Finder name order has an ASCII fast path, with byte weights read from ICU at start-up. A randomized test checks it against ICU on 60,000 pairs (6 million checked once). Ties among non-ASCII names use precomputed ICU sort keys. The path index uses `foldhash`. Instructions per scan went from 470M to 273M.
+    - Tree fingerprints are unchanged at 1, 3 and 8 workers.
+    - Still to do: allocation churn (about a third of the remaining instructions are in `malloc`/`free`/`memcpy`), then measurement on the reference Macs, where thread wake-ups and `getattrlistbulk` costs differ.
 - Must verify on a Mac: whether Foundation's POSIX error texts equal `strerror`, and the `getattrlistbulk` layout on Intel. Apple silicon CI now exercises the buffer layout.
 
 ### M3 Archive and autosave (M)

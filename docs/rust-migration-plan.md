@@ -295,11 +295,16 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - `radix-fs`: the traits, the POSIX backend, and the macOS `getattrlistbulk` backend with a per-entry fallback. The kernel calls are type-checked only; the buffer parsing is unit-tested on Linux.
   - `radix-core::progress`: the progress model.
   - `radix-scan` foundation: metadata loader with Foundation seams, package classifier, descriptor pool, entry filter, path index and resolvers, warnings, diagnostics, engine policy.
-- In progress: atomic directory summaries (probe, summarizer, parallel summary, pool).
+- Done:
+  - Atomic directory summaries: probe, summarizer, parallel summary, pool.
+  - The engine core (`radix-scan::engine`): a single scheduler thread with capped worker lanes, 2,048-entry leaf batches, package and auto-summary handling, bottom-up assembly into the compact store, finalization progress, and volume reconciliation.
+  - `radix-cli scan` runs on the engine. Results are identical across repeated runs and across 1, 3 and 8 workers, for example the same tree fingerprint for `/usr/share` every time.
+  - 38 engine scan tests are ported. Package tests use a test package provider instead of Foundation.
 - Next:
-  - The engine core: scheduler, traversal, leaf batching, mount and firmlink handling, volume accounting, snapshot assembly.
   - The macOS Foundation providers: `isPackage`, resource identifiers, important-usage capacity, low-power and thermal state.
-  - `radix-cli scan` on the real engine.
+  - The remaining macOS-only engine tests: firmlinks, APFS clones, resource forks, RAM-disk mounts.
+  - Swift parity runs on the reference Macs.
+  - The performance work in the plan. A warm `/usr/share` scan currently takes about 0.15 s on Linux, against 0.065 s for the serial placeholder walker; worker start-up and emission costs need profiling.
 - Must verify on a Mac: the `getattrlistbulk` buffer layout, and whether Foundation's POSIX error texts equal `strerror`.
 
 ### M3 Archive and autosave (M)

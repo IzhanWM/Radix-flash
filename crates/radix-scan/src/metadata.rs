@@ -623,6 +623,13 @@ impl ScanMetadataLoader {
         self.diagnostics.as_deref()
     }
 
+    /// The shared diagnostics handle, for components that record into the
+    /// same report (the summarizer).
+    #[must_use]
+    pub fn diagnostics_handle(&self) -> Option<Arc<ScanDiagnostics>> {
+        self.diagnostics.clone()
+    }
+
     /// The startup-volume firmlink roots.
     #[must_use]
     pub fn firmlinks(&self) -> &FirmlinkRoots {

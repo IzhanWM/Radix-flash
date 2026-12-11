@@ -323,7 +323,7 @@ impl<F: FileSystem + 'static> AtomicDirectorySummarizer<F> {
                 match foundation_directory_contents(fs.as_ref(), path, request.include_hidden_files, check) {
                     Ok(listing) => Ok(listing.children),
                     Err(crate::ScanError::Cancelled) => Err(Cancelled),
-                    Err(crate::ScanError::Io(_)) => Ok(Vec::new()),
+                    Err(_) => Ok(Vec::new()),
                 }
             };
         let mut stack: Vec<std::vec::IntoIter<FoundationChild>> =

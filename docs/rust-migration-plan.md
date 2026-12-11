@@ -301,11 +301,11 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - `radix-cli scan` runs on the engine. Results are identical across repeated runs and across 1, 3 and 8 workers, for example the same tree fingerprint for `/usr/share` every time.
   - 38 engine scan tests are ported. Package tests use a test package provider instead of Foundation.
 - Next:
-  - Run the macOS Foundation providers on a Mac. `radix-platform` (objc2) supplies `isPackage`, resource identifiers with creation dates, important-usage capacity, the volume root, Low Power Mode and thermal state. `radix-cli` uses them. They are type-checked for both Mac targets but not run yet.
+  - Run the macOS Foundation providers on a Mac. `radix-platform` (objc2) supplies `isPackage`, resource identifiers with creation dates, important-usage capacity, the volume root, Low Power Mode and thermal state. `radix-cli` uses them. On the macOS 15 Apple silicon CI runner (commit `0d7b1ff`), all 584 tests pass. That includes the `getattrlistbulk` backend tests (bulk listing agrees with the fallback, mid-listing restart) and the Foundation provider test, and the universal bundle passes `lipo` and `codesign` checks. Not yet run on Intel; that job runs nightly. Swift parity runs still need the reference Macs.
   - The remaining macOS-only engine tests: firmlinks, APFS clones, resource forks, RAM-disk mounts.
   - Swift parity runs on the reference Macs.
   - The performance work in the plan. A warm `/usr/share` scan currently takes about 0.15 s on Linux, against 0.065 s for the serial placeholder walker; worker start-up and emission costs need profiling.
-- Must verify on a Mac: the `getattrlistbulk` buffer layout, and whether Foundation's POSIX error texts equal `strerror`.
+- Must verify on a Mac: whether Foundation's POSIX error texts equal `strerror`, and the `getattrlistbulk` layout on Intel. Apple silicon CI now exercises the buffer layout.
 
 ### M3 Archive and autosave (M)
 - Read v3–v5 and write v5: manifest, compact `nodes.jsonl.lzfse`, `topology.json.lzfse`, warnings, stats, integrity and size caps.

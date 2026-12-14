@@ -234,12 +234,8 @@ fn apfs_container(name: &str) -> Option<String> {
 
 // MARK: - Firmlinks
 
-/// One line of `/usr/share/firmlinks` (Swift `TrashSafetyPolicy.FirmlinkEntry`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FirmlinkEntry {
-    pub visible_path: String,
-    pub data_relative_path: String,
-}
+use radix_core::firmlinks;
+pub use radix_core::firmlinks::{FirmlinkEntry, parse_firmlink_entries};
 
 /// The startup volume's firmlink roots (the firmlink part of Swift
 /// `TrashSafetyPolicy`).
@@ -248,39 +244,6 @@ pub struct FirmlinkRoots {
     root_paths: HashSet<String>,
     root_names: HashSet<String>,
 }
-
-const FIRMLINK_FILE_PATH: &str = "/usr/share/firmlinks";
-
-const FALLBACK_FIRMLINKS: &[(&str, &str)] = &[
-    ("/AppleInternal", "AppleInternal"),
-    ("/Applications", "Applications"),
-    ("/Library", "Library"),
-    ("/System/Library/Caches", "System/Library/Caches"),
-    ("/System/Library/Assets", "System/Library/Assets"),
-    (
-        "/System/Library/PreinstalledAssets",
-        "System/Library/PreinstalledAssets",
-    ),
-    ("/System/Library/AssetsV2", "System/Library/AssetsV2"),
-    (
-        "/System/Library/PreinstalledAssetsV2",
-        "System/Library/PreinstalledAssetsV2",
-    ),
-    (
-        "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
-        "System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
-    ),
-    ("/System/Library/Speech", "System/Library/Speech"),
-    ("/Users", "Users"),
-    ("/Volumes", "Volumes"),
-    ("/cores", "cores"),
-    ("/opt", "opt"),
-    ("/pkg", "pkg"),
-    ("/private", "private"),
-    ("/usr/local", "usr/local"),
-    ("/usr/libexec/cups", "usr/libexec/cups"),
-    ("/usr/share/snmp", "usr/share/snmp"),
-];
 
 impl FirmlinkRoots {
     /// Roots from parsed entries.
@@ -307,13 +270,7 @@ impl FirmlinkRoots {
     /// Swift's built-in list, used when `/usr/share/firmlinks` is missing or empty.
     #[must_use]
     pub fn fallback_entries() -> Vec<FirmlinkEntry> {
-        FALLBACK_FIRMLINKS
-            .iter()
-            .map(|(visible, data)| FirmlinkEntry {
-                visible_path: (*visible).to_owned(),
-                data_relative_path: (*data).to_owned(),
-            })
-            .collect()
+        firmlinks::fallback_entries()
     }
 
     /// The system's roots: `/usr/share/firmlinks`, else the fallback list,
@@ -322,17 +279,7 @@ impl FirmlinkRoots {
     pub fn system() -> Arc<Self> {
         static SYSTEM: OnceLock<Arc<FirmlinkRoots>> = OnceLock::new();
         SYSTEM
-            .get_or_init(|| {
-                let entries = std::fs::read_to_string(FIRMLINK_FILE_PATH)
-                    .map(|contents| parse_firmlink_entries(&contents))
-                    .unwrap_or_default();
-                let entries = if entries.is_empty() {
-                    Self::fallback_entries()
-                } else {
-                    entries
-                };
-                Arc::new(Self::from_entries(&entries))
-            })
+            .get_or_init(|| Arc::new(Self::from_entries(firmlinks::system_entries())))
             .clone()
     }
 
@@ -348,29 +295,6 @@ impl FirmlinkRoots {
     pub fn is_root_named(&self, path: &str, name: &str) -> bool {
         self.root_names.contains(name) && self.is_root(path)
     }
-}
-
-/// Swift `TrashSafetyPolicy.parseFirmlinkEntries(_:)`.
-#[must_use]
-pub fn parse_firmlink_entries(contents: &str) -> Vec<FirmlinkEntry> {
-    contents
-        .split(['\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'])
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return None;
-            }
-            let mut parts = trimmed.split([' ', '\t']).filter(|part| !part.is_empty());
-            let visible_path = parts.next()?;
-            let data_relative_path = parts
-                .next()
-                .map_or_else(|| visible_path.trim_start_matches('/').to_owned(), str::to_owned);
-            (!data_relative_path.is_empty()).then(|| FirmlinkEntry {
-                visible_path: visible_path.to_owned(),
-                data_relative_path,
-            })
-        })
-        .collect()
 }
 
 /// Swift `ScanEngine.verifiesDirectoryIdentity(at:)`: startup-volume

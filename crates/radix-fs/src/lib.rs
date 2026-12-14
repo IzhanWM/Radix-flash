@@ -120,7 +120,7 @@ pub struct Batch {
 }
 
 /// An open directory.
-pub trait Directory: Send + Sized {
+pub trait Directory: Send + Sync + Sized {
     /// The directory's device and inode.
     ///
     /// # Errors

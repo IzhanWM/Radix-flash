@@ -38,6 +38,11 @@ pub(crate) struct DirStream(pub(crate) NonNull<libc::DIR>);
 // through `&mut self`, so it is never accessed from two threads at once.
 unsafe impl Send for DirStream {}
 
+// SAFETY: as above, the stream is only dereferenced through `&mut self`; no
+// `&self` method of `PosixDirectory` or `MacDirectory` touches it, so shared
+// references (sibling opens under a read lock) never reach the `DIR*`.
+unsafe impl Sync for DirStream {}
+
 impl Drop for DirStream {
     fn drop(&mut self) {
         // SAFETY: the pointer came from `fdopendir` and is closed exactly once.

@@ -118,9 +118,21 @@ fn open_root_rejects_identity_changed_after_enumeration() {
 
 // MARK: - Tracked fake file system
 
-#[derive(Debug, Default)]
+type ChildOpenHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
 struct Tracker {
     state: Mutex<TrackerState>,
+    /// Runs inside every child open, before the descriptor is opened.
+    child_open_hook: Mutex<Option<ChildOpenHook>>,
+}
+
+impl std::fmt::Debug for Tracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tracker")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +197,10 @@ impl Directory for FakeDirectory {
     }
 
     fn open_child(&self, _name: &ChildName, _expected: Option<&FileIdentity>) -> io::Result<Self> {
+        let hook = self.tracker.child_open_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         if self.tracker.take_child_failure() {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
@@ -410,4 +426,83 @@ fn cancellation_check_after_open_closes_the_descriptor() {
     assert!(matches!(result, Err(ScanError::Cancelled)));
     assert_eq!(tracker.open_count(), 0);
     assert_eq!(pool.open_count(), 0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExclusiveOperation {
+    Enumerate,
+    Close,
+}
+
+/// Swift `testSiblingOpensOverlapAndExcludeOtherOperations`: sibling opens
+/// share the parent's lock, while listing or closing the parent waits for
+/// them to finish.
+#[test]
+fn sibling_opens_overlap_and_exclude_other_operations() {
+    use std::sync::mpsc;
+    const WAIT: Duration = Duration::from_secs(2);
+
+    for operation in [ExclusiveOperation::Enumerate, ExclusiveOperation::Close] {
+        let tracker = Arc::new(Tracker::default());
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let (resume, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        *tracker.child_open_hook.lock().unwrap() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }));
+        let fs = FakeFileSystem::new(&tracker);
+        let pool = Arc::new(ScanDirectoryDescriptorPool::new(16));
+        let parent = lease(pool.open_root(&fs, "/virtual/root", None, &mut never));
+
+        let (finished_tx, finished) = mpsc::channel::<()>();
+        for child in ["First", "Second"] {
+            let (pool, parent, finished_tx) = (Arc::clone(&pool), parent.clone(), finished_tx.clone());
+            std::thread::spawn(move || {
+                if let Ok(OpenOutcome::Lease(child)) =
+                    pool.open_child(&name(child), &parent, None, &mut never)
+                {
+                    child.close();
+                }
+                finished_tx.send(()).unwrap();
+            });
+        }
+        // Both siblings are inside their opens at once.
+        entered.recv_timeout(WAIT).expect("the first sibling open starts");
+        entered
+            .recv_timeout(WAIT)
+            .expect("the second sibling open overlaps the first");
+
+        let (started_tx, started) = mpsc::channel::<()>();
+        let (completed_tx, completed) = mpsc::channel::<()>();
+        let exclusive_parent = parent.clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            match operation {
+                ExclusiveOperation::Enumerate => {
+                    exclusive_parent.with_directory(|_| completed_tx.send(()).unwrap());
+                }
+                ExclusiveOperation::Close => {
+                    exclusive_parent.close();
+                    completed_tx.send(()).unwrap();
+                }
+            }
+        });
+        started.recv_timeout(WAIT).unwrap();
+        resume.send(()).unwrap();
+        finished.recv_timeout(WAIT).expect("one sibling finishes");
+        assert!(
+            completed.recv_timeout(Duration::from_millis(50)).is_err(),
+            "{operation:?} must wait for the sibling still opening"
+        );
+        resume.send(()).unwrap();
+        finished.recv_timeout(WAIT).expect("the other sibling finishes");
+        completed
+            .recv_timeout(WAIT)
+            .expect("the exclusive operation runs");
+        assert_eq!(parent.is_open(), operation == ExclusiveOperation::Enumerate);
+        parent.close();
+        assert_eq!(tracker.close_calls(), 3, "{operation:?}");
+        assert_eq!(tracker.open_count(), 0, "{operation:?}");
+    }
 }

@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use radix_core::Cancelled;
 use radix_core::record::FileIdentity;
@@ -39,19 +40,26 @@ impl<D: Directory> OpenOutcome<D> {
     }
 }
 
+/// A lease's directory behind a read-write lock (Swift `pthread_rwlock_t`):
+/// sibling opens relative to it share the read lock and run concurrently,
+/// while listing it and closing it take the write lock.
 struct LeaseInner<D: Directory> {
     id: u64,
-    directory: Mutex<Option<D>>,
+    directory: RwLock<Option<D>>,
     pool: Arc<Shared<D>>,
 }
 
 impl<D: Directory> LeaseInner<D> {
-    fn lock(&self) -> MutexGuard<'_, Option<D>> {
-        self.directory.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, Option<D>> {
+        self.directory.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Option<D>> {
+        self.directory.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn close(&self) {
-        let directory = self.lock().take();
+        let directory = self.write().take();
         if let Some(directory) = directory {
             self.pool.release(directory, self.id);
         }
@@ -92,13 +100,27 @@ impl<D: Directory> Lease<D> {
     /// Whether the directory is still open.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.inner.lock().is_some()
+        self.inner.read().is_some()
     }
 
     /// Runs `body` with the open directory, or returns `None` once closed.
-    /// The lease stays locked meanwhile, so eviction waits for `body`.
+    /// The lease is locked exclusively meanwhile, so eviction and sibling
+    /// opens wait for `body`.
     pub fn with_directory<R>(&self, body: impl FnOnce(&mut D) -> R) -> Option<R> {
-        self.inner.lock().as_mut().map(body)
+        self.inner.write().as_mut().map(body)
+    }
+
+    /// Swift `Lease.openChild(named:using:)`: opens a child under the shared
+    /// lock, so siblings open concurrently; `None` once closed.
+    fn open_child(
+        &self,
+        name: &ChildName,
+        expected_identity: Option<&FileIdentity>,
+    ) -> Option<io::Result<D>> {
+        self.inner
+            .read()
+            .as_ref()
+            .map(|directory| directory.open_child(name, expected_identity))
     }
 
     /// Closes the directory and returns its slot to the pool.
@@ -261,7 +283,7 @@ impl<D: Directory> ScanDirectoryDescriptorPool<D> {
         if !self.reserve() {
             return Ok(OpenOutcome::Fallback);
         }
-        let open = || parent.with_directory(|directory| directory.open_child(name, expected_identity));
+        let open = || parent.open_child(name, expected_identity);
         let Some(mut result) = open() else {
             self.shared.release_reservation();
             return Ok(OpenOutcome::Fallback);
@@ -318,7 +340,7 @@ impl<D: Directory> ScanDirectoryDescriptorPool<D> {
         state.next_id += 1;
         let inner = Arc::new(LeaseInner {
             id,
-            directory: Mutex::new(Some(directory)),
+            directory: RwLock::new(Some(directory)),
             pool: Arc::clone(&self.shared),
         });
         state.active.insert(id, Arc::downgrade(&inner));

@@ -15,6 +15,7 @@ pub mod comparison;
 pub mod discard;
 pub mod exclusion;
 pub mod fingerprint;
+pub mod firmlinks;
 pub mod labels;
 pub mod math;
 pub mod navigation;

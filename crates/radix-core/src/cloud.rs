@@ -41,19 +41,21 @@ fn is_equal_or_descendant(path: &str, root: &str) -> bool {
     path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether `path` is inside a cloud root of the current user or of any `/Users/<name>` home.
-pub fn contains(path: &str) -> bool {
+/// Swift `normalizedPath(for:)`: the standardized path, with a path under
+/// `/System/Volumes/Data/` seen through its firmlink (`/Users/...`), so
+/// Data-volume paths match the cloud roots.
+fn normalized_path(path: &str) -> String {
     let path = standardized_path(path);
-    managed_roots_for_current_user()
-        .iter()
-        .chain(generic_user_roots(&path).iter())
-        .any(|root| is_equal_or_descendant(&path, root))
+    if !path.starts_with("/System/Volumes/Data/") {
+        return path;
+    }
+    crate::firmlinks::alternate_startup_volume_path(&path).unwrap_or(path)
 }
 
 /// Classifies a scan target. `cloud_root_exists` is only asked about roots
 /// below `path`, and only when `path` is not itself in a cloud root.
 pub fn impact(path: &str, mut cloud_root_exists: impl FnMut(&str) -> bool) -> Option<CloudStorageImpact> {
-    let path = standardized_path(path);
+    let path = normalized_path(path);
     let mut roots = managed_roots_for_current_user();
     for root in generic_user_roots(&path) {
         if !roots.contains(&root) {
@@ -73,15 +75,42 @@ pub fn impact(path: &str, mut cloud_root_exists: impl FnMut(&str) -> bool) -> Op
 mod tests {
     use super::*;
 
+    fn stored_in_cloud(path: &str) -> bool {
+        impact(path, |_| false) == Some(CloudStorageImpact::StoredInCloud)
+    }
+
     #[test]
     fn recognizes_managed_roots_without_near_prefix_matches() {
-        assert!(contains("/Users/alex/Library/CloudStorage/Dropbox/file.bin"));
-        assert!(contains(
+        assert!(stored_in_cloud(
+            "/Users/alex/Library/CloudStorage/Dropbox/file.bin"
+        ));
+        assert!(stored_in_cloud(
             "/Users/blair/Library/Mobile Documents/com~apple~CloudDocs/file.bin"
         ));
-        assert!(!contains("/Users/alex/Library/CloudStorageBackup/file.bin"));
-        assert!(!contains("/Users/alex/Library/Mobile Documents Backup/file.bin"));
-        assert!(!contains("/Library/CloudStorage/file.bin"));
+        assert!(!stored_in_cloud(
+            "/Users/alex/Library/CloudStorageBackup/file.bin"
+        ));
+        assert!(!stored_in_cloud(
+            "/Users/alex/Library/Mobile Documents Backup/file.bin"
+        ));
+        assert!(!stored_in_cloud("/Library/CloudStorage/file.bin"));
+    }
+
+    #[test]
+    fn recognizes_cloud_roots_through_the_data_volume() {
+        // Swift `testMovingResidentCloudFileToTrashRequiresSecondConfirmation`
+        // runs with both `/Users` and `/System/Volumes/Data/Users`.
+        assert!(stored_in_cloud(
+            "/System/Volumes/Data/Users/alex/Library/CloudStorage/Dropbox/file.bin"
+        ));
+        assert!(!stored_in_cloud(
+            "/System/Volumes/Data/Users/alex/Library/CloudStorageBackup/file.bin"
+        ));
+        assert_eq!(
+            impact("/System/Volumes/Data/Users/alex/Library", |root| root
+                == "/Users/alex/Library/CloudStorage"),
+            Some(CloudStorageImpact::ContainsCloudStorage)
+        );
     }
 
     #[test]

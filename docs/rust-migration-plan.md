@@ -355,7 +355,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Done: treemap arrow-key selection (`spatial.rs`), with the Swift tests plus entry and tie-break cases.
 - Done: tooltip placement (`tooltip.rs`), with the Swift tests.
 - Done: `RadixFormatters` (`radix_core::format`). On macOS, `radix_platform::install_formatting()` installs Foundation's `ByteCountFormatter`, `DateFormatter` and percent `NumberFormatter` with Swift's settings; a macOS test compares them with Swift's own output. Elsewhere an `en_US` approximation with UTC dates is used.
-- Next: Discard Pile overlays and the chart models, including the sunburst's angular arrow-key selection and tooltip content.
+- Done: Discard Pile and Moving-to-Trash chart marks (`overlay.rs`): roles, visual roots, containing ancestors, aggregate segments, the per-layout cache and the presentation's layout ID. All 13 Swift tests are ported; those that go through a chart model use the layout functions and the same cache.
+- Next: the chart models (treemap and sunburst), including the sunburst's angular arrow-key selection and tooltip content.
 
 ### M6 App shell and features (XL)
 - Main window:

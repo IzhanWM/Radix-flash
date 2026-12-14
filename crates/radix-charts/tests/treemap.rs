@@ -14,6 +14,7 @@ use radix_charts::treemap::{
     DEFAULT_MINIMUM_TILE_AREA, TreemapHitTestIndex, TreemapSegment, display_rect, rect_in, segments,
     stroke_rect,
 };
+use radix_charts::viewport::ChartViewportTransform;
 use radix_core::cancel::Cancelled;
 use radix_core::store::FileTreeStore;
 
@@ -223,6 +224,27 @@ fn renderer_maps_segment_into_offset_content_frame() {
     assert_eq!(
         display_rect(&segment, content_frame),
         Rect::new(100.75, 130.75, 398.5, 158.5)
+    );
+}
+
+#[test]
+fn transformed_pointer_hits_rendered_segment() {
+    let parent = make_treemap_segment("parent", Rect::new(0.25, 0.25, 0.5, 0.5), 0, "/root");
+    let child = make_treemap_segment("child", Rect::new(0.4, 0.4, 0.2, 0.2), 1, &parent.id);
+    let base_frame = Rect::new(20.0, 30.0, 400.0, 200.0);
+    let transform = ChartViewportTransform::new(2.0, Size::new(-50.0, 20.0));
+    let content_frame = transform.frame(base_frame);
+    let rendered = display_rect(&child, content_frame);
+    let pointer = Point::new(mid_x(rendered), mid_y(rendered));
+    let (point, size) = transform.local_chart_point(pointer, base_frame).unwrap();
+
+    assert!(base_frame.contains(pointer));
+    let child_id = child.id.clone();
+    assert_eq!(
+        hit_index(vec![parent, child])
+            .segment_at(point, size)
+            .map(|s| s.id.clone()),
+        Some(child_id)
     );
 }
 

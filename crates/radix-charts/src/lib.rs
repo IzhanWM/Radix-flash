@@ -13,3 +13,4 @@ pub mod grouping;
 pub mod source;
 pub mod sunburst;
 pub mod treemap;
+pub mod viewport;

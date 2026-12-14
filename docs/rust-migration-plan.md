@@ -351,7 +351,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 
 **Progress:**
 - Done, in parallel with M1: `radix-charts` with treemap and sunburst layout, renderer geometry, hit testing, child grouping, both palettes, colour branches and the free-space overlay. Sunburst arcs come out as `ScreenArc`s with a tessellated outline for the mesh builder.
-- Next: viewport and transform maths, spatial keyboard selection, tooltip content and placement, Discard Pile overlays, and the chart models.
+- Done: viewport zoom/pan transform and its ease-out motion (`viewport.rs`), with all 15 Swift tests and the transformed-pointer treemap hit test.
+- Next: spatial keyboard selection, tooltip content and placement, Discard Pile overlays, and the chart models.
 
 ### M6 App shell and features (XL)
 - Main window:

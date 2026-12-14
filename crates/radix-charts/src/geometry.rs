@@ -73,6 +73,30 @@ impl Rect {
         self.y + self.height
     }
 
+    #[must_use]
+    pub fn mid_x(&self) -> f64 {
+        self.x + self.width / 2.0
+    }
+
+    #[must_use]
+    pub fn mid_y(&self) -> f64 {
+        self.y + self.height / 2.0
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        Size::new(self.width, self.height)
+    }
+
+    /// `CGRect.contains(_: CGRect)`: `other` lies entirely inside.
+    #[must_use]
+    pub fn contains_rect(&self, other: Self) -> bool {
+        other.min_x() >= self.min_x()
+            && other.min_y() >= self.min_y()
+            && other.max_x() <= self.max_x()
+            && other.max_y() <= self.max_y()
+    }
+
     /// `CGRect.insetBy(dx:dy:)`; a rectangle inset past empty becomes `null`
     /// in Core Graphics, represented here by a zero size at the centre.
     #[must_use]

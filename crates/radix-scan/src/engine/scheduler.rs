@@ -1229,6 +1229,7 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
         let leaf_weight = item.weight / total_weight_units;
         let skips_descendant_probe = item.skips_descendant_auto_summary_probe || probe_fully_exhausted;
         let mut current_chunk: Option<(usize, Vec<DirectoryEntry>)> = None;
+        let entry_count = entries.len();
         for (offset, entry) in entries.into_iter().enumerate() {
             if offset.is_multiple_of(256) {
                 self.check()?;
@@ -1247,7 +1248,9 @@ impl<'a, 'e, F: FileSystem + 'static> Scheduler<'a, 'e, F> {
                         if let Some((_, chunk)) = current_chunk.take() {
                             self.queue_leaf_request(chunk, key, leaf_weight);
                         }
-                        let capacity = batch_limit.min(256);
+                        // At most the entries left in this chunk's range;
+                        // most directories hold only a few files.
+                        let capacity = ((chunk_start + batch_limit).min(entry_count) - offset).min(256);
                         let mut chunk = Vec::with_capacity(capacity);
                         chunk.push(entry);
                         current_chunk = Some((chunk_start, chunk));

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, mpsc};
 
 use radix_core::FileNodeRecord;
-use radix_core::store::{ChildSpan, FileTreeStore};
+use radix_core::store::{ChildSpan, FileTreeStore, NodeIdIndex};
 use radix_core::tree::NodeIndex;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -73,7 +73,7 @@ const fn raw(offset: usize) -> u32 {
 struct CompactNodes {
     topology: CompactTopology,
     nodes: Vec<FileNodeRecord>,
-    index_by_node_id: HashMap<String, NodeIndex>,
+    index_by_node_id: NodeIdIndex,
 }
 
 impl CompactNodes {
@@ -81,7 +81,7 @@ impl CompactNodes {
         Self {
             topology,
             nodes: Vec::with_capacity(capacity),
-            index_by_node_id: HashMap::with_capacity(capacity),
+            index_by_node_id: NodeIdIndex::with_capacity_and_hasher(capacity, Default::default()),
         }
     }
 

@@ -19,6 +19,7 @@ use std::borrow::Cow;
 
 use radix_core::Cancelled;
 use radix_core::record::FileNodeRecord;
+use radix_core::store::NodeIdIndex;
 use radix_core::tree::NodeIndex;
 use unicode_normalization::UnicodeNormalization;
 
@@ -206,12 +207,13 @@ impl ScanPathIndex {
         progress_interval: usize,
         check: &mut dyn FnMut() -> Result<(), Cancelled>,
         progress: &mut dyn FnMut(usize),
-    ) -> Result<std::collections::HashMap<String, NodeIndex>, Cancelled> {
+    ) -> Result<NodeIdIndex, Cancelled> {
         check()?;
         let mut indexed_items = 0usize;
-        let mut index = std::collections::HashMap::with_capacity(nodes.len());
+        let mut index =
+            NodeIdIndex::with_capacity_and_hasher(nodes.len(), foldhash::fast::RandomState::default());
         let mut add = |scan_key: usize,
-                       index: &mut std::collections::HashMap<String, NodeIndex>,
+                       index: &mut NodeIdIndex,
                        check: &mut dyn FnMut() -> Result<(), Cancelled>|
          -> Result<(), Cancelled> {
             let offset = nodes.len() - scan_key - 1;

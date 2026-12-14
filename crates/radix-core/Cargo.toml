@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 caseless = "0.2.2"
+# Fast hashing for the node-id index (pure Rust, builds everywhere).
+foldhash = "0.2"
 icu_collator = "2.4.1"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.14.0"

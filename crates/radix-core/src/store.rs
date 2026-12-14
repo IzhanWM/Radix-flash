@@ -14,6 +14,11 @@
 //! and shared allocation (hard links, clones) is rebalanced once per change.
 
 use std::collections::{HashMap, HashSet};
+
+/// Node id → index. Hashed with `foldhash`: ids are paths, and the
+/// standard library's SipHash costs more than building the rest of a
+/// scan's tree index.
+pub type NodeIdIndex = HashMap<String, NodeIndex, foldhash::fast::RandomState>;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -143,7 +148,7 @@ pub struct PreparedNodeSet {
 #[derive(Debug)]
 struct Topology {
     root: NodeIndex,
-    index_by_id: HashMap<String, NodeIndex>,
+    index_by_id: NodeIdIndex,
     parents: Vec<u32>,
     spans: Vec<ChildSpan>,
     child_indices: Vec<NodeIndex>,
@@ -151,8 +156,9 @@ struct Topology {
 }
 
 impl Topology {
-    fn index_by_id(nodes: &[FileNodeRecord]) -> HashMap<String, NodeIndex> {
-        let mut index_by_id = HashMap::with_capacity(nodes.len());
+    fn index_by_id(nodes: &[FileNodeRecord]) -> NodeIdIndex {
+        let mut index_by_id =
+            NodeIdIndex::with_capacity_and_hasher(nodes.len(), foldhash::fast::RandomState::default());
         for (offset, node) in nodes.iter().enumerate() {
             let previous = index_by_id.insert(node.id.clone(), index_from(offset));
             assert!(
@@ -167,7 +173,7 @@ impl Topology {
     fn from_lists(
         root: NodeIndex,
         nodes: &[FileNodeRecord],
-        index_by_id: Option<HashMap<String, NodeIndex>>,
+        index_by_id: Option<NodeIdIndex>,
         child_lists: &[Vec<NodeIndex>],
         parents: &[Option<NodeIndex>],
         order: Vec<NodeIndex>,
@@ -214,7 +220,7 @@ impl Topology {
     fn from_csr(
         root: NodeIndex,
         nodes: &[FileNodeRecord],
-        index_by_id: Option<HashMap<String, NodeIndex>>,
+        index_by_id: Option<NodeIdIndex>,
         parents: Vec<u32>,
         spans: Vec<ChildSpan>,
         child_indices: Vec<NodeIndex>,
@@ -564,7 +570,7 @@ impl FileTreeStore {
             || dropped_child
             || sanitized_parent_count != input_parent_count;
 
-        let index_by_id: HashMap<String, NodeIndex> = ordered_ids
+        let index_by_id: NodeIdIndex = ordered_ids
             .iter()
             .enumerate()
             .map(|(offset, id)| (id.clone(), index_from(offset)))
@@ -645,7 +651,7 @@ impl FileTreeStore {
     pub fn from_verified_spans(
         root: NodeIndex,
         nodes: Vec<FileNodeRecord>,
-        index_by_id: Option<HashMap<String, NodeIndex>>,
+        index_by_id: Option<NodeIdIndex>,
         parents: Vec<u32>,
         spans: Vec<ChildSpan>,
         child_indices: Vec<NodeIndex>,
@@ -673,7 +679,7 @@ impl FileTreeStore {
     fn verified_spans(
         root: NodeIndex,
         nodes: Vec<FileNodeRecord>,
-        index_by_id: Option<HashMap<String, NodeIndex>>,
+        index_by_id: Option<NodeIdIndex>,
         parents: Vec<u32>,
         spans: Vec<ChildSpan>,
         child_indices: Vec<NodeIndex>,
@@ -700,7 +706,7 @@ impl FileTreeStore {
     pub fn from_imported(
         root: NodeIndex,
         mut nodes: Vec<FileNodeRecord>,
-        index_by_id: HashMap<String, NodeIndex>,
+        index_by_id: NodeIdIndex,
         parents: Vec<u32>,
         spans: Vec<ChildSpan>,
         child_indices: Vec<NodeIndex>,
@@ -748,7 +754,8 @@ impl FileTreeStore {
         }
         let check: Check<'_> = &mut check;
         let mut nodes = vec![root.clone()];
-        let mut index_by_id = HashMap::from([(root.id.clone(), index_from(0))]);
+        let mut index_by_id = NodeIdIndex::default();
+        index_by_id.insert(root.id.clone(), index_from(0));
         let mut parents = vec![NO_PARENT];
         let mut order = vec![index_from(0)];
         let mut accumulator = AggregateStatsAccumulator::default();
@@ -1102,7 +1109,7 @@ fn apply_allocated_size_replacements(
 #[allow(clippy::too_many_arguments)]
 fn finalized_compacted_store(
     mut nodes: Vec<FileNodeRecord>,
-    index_by_id: Option<HashMap<String, NodeIndex>>,
+    index_by_id: Option<NodeIdIndex>,
     parents: Vec<u32>,
     mut order: Vec<NodeIndex>,
     affected: &[NodeIndex],
@@ -2087,7 +2094,8 @@ impl FileTreeStore {
         let retained = count - removed_count;
         let mut old_to_new = vec![NO_PARENT; count];
         let mut nodes = Vec::with_capacity(retained);
-        let mut index_by_id = HashMap::with_capacity(retained);
+        let mut index_by_id =
+            NodeIdIndex::with_capacity_and_hasher(retained, foldhash::fast::RandomState::default());
         for old in (0..count).filter(|&old| !removed[old]) {
             every_256(old, check)?;
             let new_index = index_from(nodes.len());
@@ -2285,7 +2293,8 @@ impl FileTreeStore {
 
         let final_count = self.nodes.len() - removed_count + replacement_count;
         let mut nodes = Vec::with_capacity(final_count);
-        let mut index_by_id = HashMap::with_capacity(final_count);
+        let mut index_by_id =
+            NodeIdIndex::with_capacity_and_hasher(final_count, foldhash::fast::RandomState::default());
         let mut parents = Vec::with_capacity(final_count);
         let mut order = Vec::with_capacity(final_count);
         let mut affected = Vec::new();

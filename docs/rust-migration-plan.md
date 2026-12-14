@@ -309,7 +309,9 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
     - Thread hand-offs were the largest cost. Directory and leaf workers now hold up to 4 tasks (one running), so they start the next task without waiting for the scheduler. A lane still runs at most its worker limit at once. Leaf batches of up to 256 entries are prepared on the scheduler thread.
     - Finder name order has an ASCII fast path, with byte weights read from ICU at start-up. A randomized test checks it against ICU on 60,000 pairs (6 million checked once). Ties among non-ASCII names use precomputed ICU sort keys. The path index uses `foldhash`. Instructions per scan went from 470M to 273M.
     - Tree fingerprints are unchanged at 1, 3 and 8 workers.
-    - Still to do: allocation churn (about a third of the remaining instructions are in `malloc`/`free`/`memcpy`), then measurement on the reference Macs, where thread wake-ups and `getattrlistbulk` costs differ.
+    - Second pass: leaf batches reserve only the entries left in their range (118 MB less allocation per scan), and the store's node-id index (`NodeIdIndex`) uses `foldhash`. Four workers: about 0.072 s.
+    - What remains is mostly serial assembly after the traversal: sorting, deduplication and the id index. It cannot move earlier, because hard-link deduplication changes sizes at the end. On Linux the per-entry `fdopendir` buffer (32 KB) is glibc's; macOS uses `getattrlistbulk` instead.
+    - Still to do: measurement on the reference Macs, where thread wake-ups and `getattrlistbulk` costs differ.
 - Must verify on a Mac: whether Foundation's POSIX error texts equal `strerror`, and the `getattrlistbulk` layout on Intel. Apple silicon CI now exercises the buffer layout.
 
 ### M3 Archive and autosave (M)

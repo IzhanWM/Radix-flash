@@ -2906,6 +2906,7 @@ name = "radix-core"
 version = "0.1.0"
 dependencies = [
  "caseless",
+ "foldhash 0.2.0",
  "icu_collator",
  "unicode-normalization",
  "unicode-segmentation",

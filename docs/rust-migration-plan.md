@@ -302,7 +302,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - 38 engine scan tests are ported. Package tests use a test package provider instead of Foundation.
 - Next:
   - Run the macOS Foundation providers on a Mac. `radix-platform` (objc2) supplies `isPackage`, resource identifiers with creation dates, important-usage capacity, the volume root, Low Power Mode and thermal state. `radix-cli` uses them. On the macOS 15 Apple silicon CI runner (commit `0d7b1ff`), all 584 tests pass. That includes the `getattrlistbulk` backend tests (bulk listing agrees with the fallback, mid-listing restart) and the Foundation provider test, and the universal bundle passes `lipo` and `codesign` checks. Not yet run on Intel; that job runs nightly. Swift parity runs still need the reference Macs.
-  - The remaining macOS-only engine tests: firmlinks, APFS clones, resource forks, RAM-disk mounts.
+  - macOS-only engine tests are ported in `radix-platform` and pass on the Apple silicon and Intel CI runners: APFS clones (shared storage counted once, unique resource forks, modified clones, deterministic owner under parallel traversal, opaque packages), the `/usr/libexec/cups` firmlink, and RAM-disk mounts (a foreign HFS+ volume and a same-container APFS volume become leaves with one boundary warning). The RAM-disk tests run when `RADIX_MOUNT_TESTS=1`, which both macOS CI jobs set.
+  - Warning texts checked against Foundation on both runners. For the scanner's `NSPOSIXErrorDomain` errors, `localizedDescription` is "The operation couldn’t be completed. " followed by Darwin's `strerror` text, for every code from 1 to 106. Rust warnings had only the `strerror` part; they now match.
   - Swift parity runs on the reference Macs.
   - More of the performance work in the plan. First pass done on Linux (4-CPU VM, warm `/usr/share`, 30,215 nodes, best of 15 in-process runs with `cargo run -p radix-scan --release --example repeat`):
     - One worker per lane: 0.25 s → 0.14 s. Four workers: 0.14 s → 0.085 s. Default limits: about 0.11 s. The bare backend walk (`radix-fs` example `walk`) takes 0.055 s.
@@ -312,7 +313,7 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
     - Second pass: leaf batches reserve only the entries left in their range (118 MB less allocation per scan), and the store's node-id index (`NodeIdIndex`) uses `foldhash`. Four workers: about 0.072 s.
     - What remains is mostly serial assembly after the traversal: sorting, deduplication and the id index. It cannot move earlier, because hard-link deduplication changes sizes at the end. On Linux the per-entry `fdopendir` buffer (32 KB) is glibc's; macOS uses `getattrlistbulk` instead.
     - Still to do: measurement on the reference Macs, where thread wake-ups and `getattrlistbulk` costs differ.
-- Must verify on a Mac: whether Foundation's POSIX error texts equal `strerror`, and the `getattrlistbulk` layout on Intel. Apple silicon CI now exercises the buffer layout.
+- Verified on CI Macs: Foundation's POSIX error texts (see above), and the `getattrlistbulk` layout on both Apple silicon and Intel (the `radix-fs` bulk-versus-fallback tests pass on both).
 
 ### M3 Archive and autosave (M)
 - Read v3–v5 and write v5: manifest, compact `nodes.jsonl.lzfse`, `topology.json.lzfse`, warnings, stats, integrity and size caps.

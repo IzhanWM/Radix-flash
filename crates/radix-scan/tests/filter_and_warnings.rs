@@ -171,11 +171,17 @@ fn listed_entries_carry_metadata_or_their_error() {
 fn warnings_use_darwin_messages_and_permission_categories() {
     let denied = warnings::make_warning("/scan/locked", &io::Error::from_raw_os_error(libc::EACCES));
     assert_eq!(denied.path, "/scan/locked");
-    assert_eq!(denied.message, "Permission denied");
+    assert_eq!(
+        denied.message,
+        "The operation couldn\u{2019}t be completed. Permission denied"
+    );
     assert_eq!(denied.category, WarningCategory::PermissionDenied);
     assert!(denied.affects_coverage);
     let not_permitted = warnings::make_errno_warning("/scan/x", libc::EPERM);
-    assert_eq!(not_permitted.message, "Operation not permitted");
+    assert_eq!(
+        not_permitted.message,
+        "The operation couldn\u{2019}t be completed. Operation not permitted"
+    );
     assert_eq!(not_permitted.category, WarningCategory::PermissionDenied);
     for (code, message) in [
         (libc::ENOENT, "No such file or directory"),
@@ -187,7 +193,11 @@ fn warnings_use_darwin_messages_and_permission_categories() {
         (libc::EIO, "Input/output error"),
     ] {
         let warning = warnings::make_errno_warning("/p", code);
-        assert_eq!(warning.message, message);
+        assert_eq!(
+            warning.message,
+            format!("{}{message}", warnings::FOUNDATION_POSIX_PREFIX)
+        );
+        assert_eq!(warnings::darwin_strerror(code), message);
         assert_eq!(warning.category, WarningCategory::FileSystem);
     }
     let other = warnings::make_warning("/p", &io::Error::other("custom failure"));

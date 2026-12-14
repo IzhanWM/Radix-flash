@@ -115,7 +115,10 @@ fn missing_child_device_stops_when_root_device_is_known() {
     assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
     let warning = warnings::make_warning("/unverified", &error);
     assert_eq!(warning.category, WarningCategory::FileSystem);
-    assert_eq!(warning.message, "Cross-device link");
+    assert_eq!(
+        warning.message,
+        "The operation couldn\u{2019}t be completed. Cross-device link"
+    );
 }
 
 #[test]

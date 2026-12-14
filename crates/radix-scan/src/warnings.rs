@@ -1,10 +1,12 @@
 //! Port of `ScanWarningFactory.swift`.
 //!
 //! The scanner's errors are POSIX codes. Swift wraps them in `NSError`s of
-//! `NSPOSIXErrorDomain`, whose `localizedDescription` is the Darwin
-//! `strerror` text, so warnings use Darwin's English messages for every
-//! code, whatever the host. Codes that Darwin does not define fall back to
-//! the host's message.
+//! `NSPOSIXErrorDomain` (with only `NSURLErrorKey` in the user info), whose
+//! `localizedDescription` is "The operation couldn’t be completed. " and then
+//! the Darwin `strerror` text. Warnings use that English text for every
+//! code, whatever the host. Codes that Darwin does not define use the host's
+//! message after the same prefix. A macOS test in `radix-platform` checks
+//! both halves against Foundation and `strerror_r` for every Darwin code.
 
 use std::io;
 
@@ -85,9 +87,13 @@ const DARWIN_MESSAGES: &[(i32, &str)] = &[
     (libc::EOPNOTSUPP, "Operation not supported on socket"),
 ];
 
-/// The English message Swift shows for a POSIX error code.
+/// What Foundation puts before the `strerror` text in an
+/// `NSPOSIXErrorDomain` error's `localizedDescription` (U+2019 apostrophe).
+pub const FOUNDATION_POSIX_PREFIX: &str = "The operation couldn\u{2019}t be completed. ";
+
+/// Darwin's `strerror` text for a POSIX error code, on any host.
 #[must_use]
-pub fn posix_error_message(code: i32) -> String {
+pub fn darwin_strerror(code: i32) -> String {
     DARWIN_MESSAGES
         .iter()
         .find(|(known, _)| *known == code)
@@ -103,6 +109,13 @@ pub fn posix_error_message(code: i32) -> String {
             },
             |(_, message)| (*message).to_owned(),
         )
+}
+
+/// The English message Swift shows for a POSIX error code: Foundation's
+/// `localizedDescription` of the scanner's `NSPOSIXErrorDomain` error.
+#[must_use]
+pub fn posix_error_message(code: i32) -> String {
+    format!("{FOUNDATION_POSIX_PREFIX}{}", darwin_strerror(code))
 }
 
 /// Swift `makeWarning(for:error:)`: permission errors (`EACCES`, `EPERM`)

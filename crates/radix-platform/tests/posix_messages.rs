@@ -3,7 +3,7 @@
 //! Swift's scanner throws `NSError(domain: NSPOSIXErrorDomain, code:,
 //! userInfo: [NSURLErrorKey: url])` and shows its `localizedDescription`.
 //! `radix_scan::warnings::posix_error_message` must give the same text for
-//! every Darwin error code, and that text should be Darwin's `strerror`.
+//! every Darwin error code, and `darwin_strerror` must equal `strerror`.
 #![cfg(target_os = "macos")]
 
 use std::ffi::CStr;
@@ -11,7 +11,7 @@ use std::ffi::CStr;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
 use objc2_foundation::{NSDictionary, NSError, NSPOSIXErrorDomain, NSString, NSURL, NSURLErrorKey};
-use radix_scan::warnings::posix_error_message;
+use radix_scan::warnings::{darwin_strerror, posix_error_message};
 
 /// Darwin's last error code (`ELAST` in `sys/errno.h`).
 const DARWIN_LAST_ERROR: i32 = 106;
@@ -47,7 +47,7 @@ fn foundation_description(code: i32) -> String {
 fn posix_messages_match_strerror() {
     let mismatches: Vec<String> = (1..=DARWIN_LAST_ERROR)
         .filter_map(|code| {
-            let (ours, darwin) = (posix_error_message(code), strerror(code));
+            let (ours, darwin) = (darwin_strerror(code), strerror(code));
             (ours != darwin).then(|| format!("{code}: ours {ours:?}, strerror {darwin:?}"))
         })
         .collect();

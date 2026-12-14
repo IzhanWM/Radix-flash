@@ -2884,6 +2884,7 @@ name = "radix-charts"
 version = "0.1.0"
 dependencies = [
  "radix-core",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 radix-core.workspace = true
+# Swift `String.count` (grapheme clusters) for label widths.
+unicode-segmentation = "1.14.0"
 
 [lints]
 workspace = true

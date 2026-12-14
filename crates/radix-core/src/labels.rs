@@ -15,6 +15,22 @@ pub fn display_name(node: &FileNodeRecord) -> &str {
     &node.name
 }
 
+/// Swift `FileNodeRecord.systemImageName`: the SF Symbol for the item.
+#[must_use]
+pub const fn system_image_name(node: &FileNodeRecord) -> &'static str {
+    if node.is_synthetic {
+        "internaldrive.fill"
+    } else if node.is_symbolic_link {
+        "arrowshape.turn.up.right.circle.fill"
+    } else if node.is_package {
+        "shippingbox.fill"
+    } else if node.is_directory {
+        "folder.fill"
+    } else {
+        "doc.fill"
+    }
+}
+
 /// The Kind column label.
 #[must_use]
 pub const fn item_kind(node: &FileNodeRecord) -> &'static str {

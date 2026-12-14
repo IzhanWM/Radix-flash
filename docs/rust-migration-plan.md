@@ -354,7 +354,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Done: viewport zoom/pan transform and its ease-out motion (`viewport.rs`), with all 15 Swift tests and the transformed-pointer treemap hit test.
 - Done: treemap arrow-key selection (`spatial.rs`), with the Swift tests plus entry and tie-break cases.
 - Done: tooltip placement (`tooltip.rs`), with the Swift tests.
-- Next: Discard Pile overlays and the chart models. The models include the sunburst's angular arrow-key selection and tooltip content, which needs the app's size, percentage and date formatters (`RadixFormatters`).
+- Done: `RadixFormatters` (`radix_core::format`). On macOS, `radix_platform::install_formatting()` installs Foundation's `ByteCountFormatter`, `DateFormatter` and percent `NumberFormatter` with Swift's settings; a macOS test compares them with Swift's own output. Elsewhere an `en_US` approximation with UTC dates is used.
+- Next: Discard Pile overlays and the chart models, including the sunburst's angular arrow-key selection and tooltip content.
 
 ### M6 App shell and features (XL)
 - Main window:

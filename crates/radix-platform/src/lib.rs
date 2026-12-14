@@ -9,6 +9,7 @@
 //! | Available capacity including purgeable space | `NSURLVolumeAvailableCapacityForImportantUsageKey` | [`radix_scan::metadata::ImportantUsageCapacityProvider`] |
 //! | The volume root of a path | `NSURLVolumeURLKey` | [`volume_root`] |
 //! | Low Power Mode and thermal state | `NSProcessInfo` | [`radix_scan::policy::SystemConditions`] |
+//! | Sizes, dates and percentages in the user's locale | `ByteCountFormatter`, `DateFormatter`, `NumberFormatter` | [`radix_core::format`] via [`install_formatting`] |
 //!
 //! Elsewhere every answer is "unknown", which the scanner treats exactly as
 //! Swift treats a Foundation error, so [`scan_metadata_loader`] and
@@ -21,7 +22,26 @@ use radix_scan::package::PackageClassifier;
 use radix_scan::policy::SystemConditions;
 
 #[cfg(target_os = "macos")]
+mod formatting;
+#[cfg(target_os = "macos")]
 mod foundation;
+
+#[cfg(target_os = "macos")]
+pub use formatting::FoundationFormatting;
+
+/// Installs Foundation's formatting for [`radix_core::format`] on macOS
+/// (elsewhere its English fallback stays). Call once at start-up, before
+/// any text is formatted; `false` if formatting was already in use.
+pub fn install_formatting() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        radix_core::format::install(Box::new(FoundationFormatting))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
 
 /// A metadata loader wired to the platform's Foundation providers.
 #[must_use]

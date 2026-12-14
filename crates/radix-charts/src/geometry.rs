@@ -97,6 +97,36 @@ impl Rect {
             && other.max_y() <= self.max_y()
     }
 
+    /// `CGRect.standardized`: the same rectangle with a non-negative size.
+    #[must_use]
+    pub fn standardized(&self) -> Self {
+        let (x, width) = if self.width < 0.0 {
+            (self.x + self.width, -self.width)
+        } else {
+            (self.x, self.width)
+        };
+        let (y, height) = if self.height < 0.0 {
+            (self.y + self.height, -self.height)
+        } else {
+            (self.y, self.height)
+        };
+        Self::new(x, y, width, height)
+    }
+
+    /// `CGRect.intersects(_:)`: the rectangles share area (touching edges and
+    /// empty rectangles do not count).
+    #[must_use]
+    pub fn intersects(&self, other: Self) -> bool {
+        let (lhs, rhs) = (self.standardized(), other.standardized());
+        if lhs.width == 0.0 || lhs.height == 0.0 || rhs.width == 0.0 || rhs.height == 0.0 {
+            return false;
+        }
+        lhs.min_x() < rhs.max_x()
+            && rhs.min_x() < lhs.max_x()
+            && lhs.min_y() < rhs.max_y()
+            && rhs.min_y() < lhs.max_y()
+    }
+
     /// `CGRect.insetBy(dx:dy:)`; a rectangle inset past empty becomes `null`
     /// in Core Graphics, represented here by a zero size at the centre.
     #[must_use]

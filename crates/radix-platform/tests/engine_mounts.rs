@@ -10,7 +10,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use radix_core::Cancelled;
 use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget};
@@ -26,23 +27,46 @@ fn mount_tests_enabled() -> bool {
     enabled
 }
 
-/// Runs a command and returns its standard output, or why it failed.
+/// How long one `hdiutil`/`diskutil` command may take, as in Swift.
+const COMMAND_TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs a command and returns its standard output, or why it failed. A
+/// command still running after [`COMMAND_TIME_LIMIT`] is killed.
 fn run(program: &str, arguments: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+    let command = format!("{program} {}", arguments.join(" "));
+    eprintln!("running: {command}");
+    let mut child = Command::new(program)
         .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
+    let started = Instant::now();
+    while child.try_wait().map_err(|error| error.to_string())?.is_none() {
+        if started.elapsed() > COMMAND_TIME_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{command} did not exit within {COMMAND_TIME_LIMIT:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(format!(
-            "{program} {} exited with {}: {}",
-            arguments.join(" "),
+            "{command} exited with {}: {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+/// Swift's `Test.cancel` when a fixture cannot be built: the runner may not
+/// allow RAM disks or APFS containers.
+fn skip_without_fixture(error: &str) {
+    eprintln!("skipped: the RAM-disk fixture could not be built: {error}");
 }
 
 /// A RAM disk device, detached (with everything mounted from it) on drop.
@@ -102,13 +126,21 @@ fn never() -> Result<(), Cancelled> {
     Ok(())
 }
 
+/// Scans `root` on another thread and fails the test if the scan takes
+/// more than two minutes, so a hang fails clearly instead of stalling CI.
 fn scan(root: &Path) -> ScanSnapshot {
-    let engine = ScanEngine::new(Arc::new(MacFileSystem))
-        .with_metadata_loader(radix_platform::scan_metadata_loader())
-        .with_conditions(radix_platform::system_conditions());
-    let target = ScanTarget::from_path(root.to_str().unwrap(), None, None);
-    engine
-        .scan(&target, &ScanOptions::default(), |_| {}, never)
+    let root = root.to_str().unwrap().to_owned();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let engine = ScanEngine::new(Arc::new(MacFileSystem))
+            .with_metadata_loader(radix_platform::scan_metadata_loader())
+            .with_conditions(radix_platform::system_conditions());
+        let target = ScanTarget::from_path(&root, None, None);
+        let _ = sender.send(engine.scan(&target, &ScanOptions::default(), |_| {}, never));
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the scan finishes within two minutes")
         .expect("scan succeeds")
 }
 
@@ -148,13 +180,19 @@ fn mounted_volume_inside_scanned_folder_becomes_leaf() {
     let root = TempDir::new("foreign");
     let mount_point = root.0.join("Mounted");
     fs::create_dir(&mount_point).unwrap();
-    let disk = RamDisk::attach(4096).expect("a RAM disk");
-    run("/sbin/newfs_hfs", &[&disk.0]).expect("an HFS+ volume");
-    run(
-        "/usr/sbin/diskutil",
-        &["mount", "-mountPoint", mount_point.to_str().unwrap(), &disk.0],
-    )
-    .expect("the volume mounts");
+    let fixture = (|| {
+        let disk = RamDisk::attach(4096)?;
+        run("/sbin/newfs_hfs", &[&disk.0])?;
+        run(
+            "/usr/sbin/diskutil",
+            &["mount", "-mountPoint", mount_point.to_str().unwrap(), &disk.0],
+        )?;
+        Ok::<_, String>(disk)
+    })();
+    let _disk = match fixture {
+        Ok(disk) => disk,
+        Err(error) => return skip_without_fixture(&error),
+    };
     fs::write(mount_point.join("foreign.bin"), vec![0x5A; 64 * 1024]).unwrap();
 
     let snapshot = scan(&root.0);
@@ -166,41 +204,41 @@ fn same_container_mount_inside_scanned_folder_becomes_leaf() {
     if !mount_tests_enabled() {
         return;
     }
-    let disk = RamDisk::attach(1_056_768).expect("a RAM disk");
-    let container =
-        operation_disk(&run("/usr/sbin/diskutil", &["apfs", "createContainer", &disk.0]).unwrap()).unwrap();
-    let name = format!(
-        "RadixBoundary-{:08x}",
-        radix_core::snapshot::new_snapshot_id() % 0x1_0000_0000
-    );
-    let inner_name = format!("{name}-Inner");
-    let add_volume = |volume: &str| {
-        operation_disk(
-            &run(
+    let fixture = (|| {
+        let disk = RamDisk::attach(1_056_768)?;
+        let container = operation_disk(&run("/usr/sbin/diskutil", &["apfs", "createContainer", &disk.0])?)?;
+        let name = format!(
+            "RadixBoundary-{:08x}",
+            radix_core::snapshot::new_snapshot_id() % 0x1_0000_0000
+        );
+        let add_volume = |volume: &str| {
+            operation_disk(&run(
                 "/usr/sbin/diskutil",
                 &["apfs", "addVolume", &container, "APFS", volume, "-nomount"],
-            )
-            .unwrap(),
-        )
-        .unwrap()
+            )?)
+        };
+        let outer = add_volume(&name)?;
+        let inner = add_volume(&format!("{name}-Inner"))?;
+        run("/usr/sbin/diskutil", &["mount", "nobrowse", &outer])?;
+        let scanned = PathBuf::from(format!("/Volumes/{name}/Scanned"));
+        let inner_mount = scanned.join("Mounted");
+        fs::create_dir_all(&inner_mount).map_err(|error| error.to_string())?;
+        run(
+            "/usr/sbin/diskutil",
+            &[
+                "mount",
+                "nobrowse",
+                "-mountPoint",
+                inner_mount.to_str().unwrap(),
+                &inner,
+            ],
+        )?;
+        Ok::<_, String>((disk, scanned, inner_mount))
+    })();
+    let (_disk, scanned, inner_mount) = match fixture {
+        Ok(fixture) => fixture,
+        Err(error) => return skip_without_fixture(&error),
     };
-    let outer = add_volume(&name);
-    let inner = add_volume(&inner_name);
-    run("/usr/sbin/diskutil", &["mount", "nobrowse", &outer]).expect("the outer volume mounts");
-    let scanned = PathBuf::from(format!("/Volumes/{name}/Scanned"));
-    let inner_mount = scanned.join("Mounted");
-    fs::create_dir_all(&inner_mount).unwrap();
-    run(
-        "/usr/sbin/diskutil",
-        &[
-            "mount",
-            "nobrowse",
-            "-mountPoint",
-            inner_mount.to_str().unwrap(),
-            &inner,
-        ],
-    )
-    .expect("the inner volume mounts");
     fs::write(inner_mount.join("inner.bin"), vec![0x5A; 64 * 1024]).unwrap();
 
     let snapshot = scan(&scanned);

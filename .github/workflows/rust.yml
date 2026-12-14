@@ -73,6 +73,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
+        env:
+          # Also mount RAM disks for the volume-boundary tests.
+          RADIX_MOUNT_TESTS: "1"
       - name: Build universal app bundle
         run: cargo xtask bundle
       - name: Check both slices are present

@@ -357,7 +357,8 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Done: `RadixFormatters` (`radix_core::format`). On macOS, `radix_platform::install_formatting()` installs Foundation's `ByteCountFormatter`, `DateFormatter` and percent `NumberFormatter` with Swift's settings; a macOS test compares them with Swift's own output. Elsewhere an `en_US` approximation with UTC dates is used.
 - Done: Discard Pile and Moving-to-Trash chart marks (`overlay.rs`): roles, visual roots, containing ancestors, aggregate segments, the per-layout cache and the presentation's layout ID. All 13 Swift tests are ported; those that go through a chart model use the layout functions and the same cache.
 - Done: the treemap chart model's synchronous core (`treemap_model.rs`): the prepared layout (paint, size labels, lookups, hit index), hover, layout versions, arrow-key candidates (entry among the shallowest tiles; free space and items moving to the Trash skipped) and cached Discard Pile marks. The Swift layout and arrow-key tests are ported. Loading layouts off the UI thread and dropping stale results is left to the app shell (M6), which owns the threads; Swift's request-coordinator tests move there.
-- Next: the sunburst chart model, including its angular arrow-key selection, and tooltip content.
+- Done: the sunburst chart model's synchronous core (`sunburst_model.rs`): colours, hit testing, hover, ring-based arrow keys (left and right wrap around the ring, up and down move to the segment at the same angle, equal angles ordered by ID), selection highlights with their cache, the keyboard selection point and Discard Pile marks. The Swift selection, hover and highlight tests are ported.
+- Next: tooltip content (now that `radix_core::format` exists), then the async layout loader and readiness state with the app shell.
 
 ### M6 App shell and features (XL)
 - Main window:

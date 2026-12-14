@@ -14,6 +14,7 @@ pub mod overlay;
 pub mod source;
 pub mod spatial;
 pub mod sunburst;
+pub mod sunburst_model;
 pub mod tooltip;
 pub mod treemap;
 pub mod treemap_model;

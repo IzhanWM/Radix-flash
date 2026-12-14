@@ -547,3 +547,127 @@ mod tests {
         );
     }
 }
+
+/// On a Mac, runs a Swift script with Foundation's `JSONEncoder` and
+/// compares its bytes with this writer's: pretty-printed layout (empty and
+/// nested collections, sorted keys, escapes) and `Double` text around the
+/// exponent thresholds. Skipped when no Swift toolchain is installed.
+#[cfg(all(test, target_os = "macos"))]
+mod foundation_parity {
+    use super::*;
+
+    /// Doubles as bit patterns, so Swift and Rust encode identical values.
+    const DOUBLES: [f64; 24] = [
+        0.1 + 0.2,
+        9_007_199_254_740_992.0,
+        9_007_199_254_740_994.0,
+        18_014_398_509_481_984.0,
+        1e15,
+        1e16,
+        1e17,
+        1e21,
+        1e22,
+        123_456_789.123,
+        0.0001,
+        0.000_099_99,
+        0.00001,
+        5e-324,
+        f64::MAX,
+        -0.0,
+        1.5,
+        100.0,
+        4096.0,
+        1_700_000_000.25,
+        -2.5e-8,
+        2.0e-4,
+        999_999_999_999_999.9,
+        1.0 / 3.0,
+    ];
+
+    const SCRIPT: &str = r#"
+import Foundation
+struct Sample: Encodable {
+    let b: [String]
+    let A: [String]
+    let d: [String: Int]
+    let e: [[String]]
+    let f: [String: [String]]
+    let key10: Int
+    let key9: Bool
+    let s: String
+}
+let pretty = JSONEncoder()
+pretty.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+let sample = Sample(
+    b: [], A: ["x"], d: [:], e: [[]], f: ["k": []], key10: 1, key9: true,
+    s: "a/b\"c\\d\n\t\u{1}\u{7f}é"
+)
+print(String(decoding: try! pretty.encode(sample), as: UTF8.self))
+print("===")
+let compact = JSONEncoder()
+compact.outputFormatting = [.withoutEscapingSlashes]
+for bits in CommandLine.arguments.dropFirst() {
+    let value = Double(bitPattern: UInt64(bits)!)
+    print(String(decoding: try! compact.encode([value]), as: UTF8.self))
+}
+"#;
+
+    fn run_swift() -> Option<String> {
+        let dir = std::env::temp_dir().join(format!("radix-json-parity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let script = dir.join("parity.swift");
+        std::fs::write(&script, SCRIPT).ok()?;
+        let mut command = std::process::Command::new("/usr/bin/xcrun");
+        command.arg("swift").arg(&script);
+        command.args(DOUBLES.iter().map(|value| value.to_bits().to_string()));
+        let output = command.output();
+        let _ = std::fs::remove_dir_all(&dir);
+        match output {
+            Ok(output) if output.status.success() => Some(String::from_utf8(output.stdout).ok()?),
+            Ok(output) => {
+                eprintln!(
+                    "skipped: the Swift script failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                None
+            }
+            Err(error) => {
+                eprintln!("skipped: no Swift toolchain ({error})");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn writer_matches_foundation_json_encoder() {
+        let Some(output) = run_swift() else {
+            return;
+        };
+        let (pretty, doubles) = output.split_once("\n===\n").expect("separator");
+
+        let sample = ObjectBuilder::new()
+            .field("b", Json::Array(vec![]))
+            .field("A", Json::Array(vec![Json::from("x")]))
+            .field("d", Json::Object(vec![]))
+            .field("e", Json::Array(vec![Json::Array(vec![])]))
+            .field("f", ObjectBuilder::new().field("k", Json::Array(vec![])).build())
+            .field("key10", 1_i64)
+            .field("key9", true)
+            .field("s", "a/b\"c\\d\n\t\u{1}\u{7f}é")
+            .build();
+        let ours = String::from_utf8(sample.to_bytes(Layout::PrettySorted)).unwrap();
+        assert_eq!(ours, pretty, "pretty-printed layout");
+
+        let mismatches: Vec<String> = DOUBLES
+            .iter()
+            .zip(doubles.lines())
+            .filter_map(|(value, line)| {
+                let foundation = line.strip_prefix('[')?.strip_suffix(']')?;
+                let ours = swift_double_text(*value)?;
+                (ours != foundation).then(|| format!("{value:e}: ours {ours}, Foundation {foundation}"))
+            })
+            .collect();
+        assert_eq!(doubles.lines().count(), DOUBLES.len());
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}

@@ -21,3 +21,7 @@ workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 lzfse_rust = "0.2.1"
+
+# On macOS, tests cross-check libcompression against the portable codec.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+lzfse_rust = "0.2.1"

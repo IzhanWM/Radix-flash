@@ -1,4 +1,4 @@
-//! Port of `ScanExclusionMatcher` (Swift reference `6c287da`).
+//! Port of `ScanExclusionMatcher` (Swift reference `ab8568d`).
 //!
 //! Patterns without `/` match a node's basename; patterns with `/` match its
 //! path relative to the scan root. `*` matches any run (in path patterns it

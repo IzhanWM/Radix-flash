@@ -16,7 +16,8 @@ pub use model::{
 };
 pub use paths::relative_path;
 pub use projection::{
-    ScanComparisonChangeTree, ScanComparisonChangeTreeNode, ScanComparisonChangeTreeProjection,
+    ScanComparisonChangeTree, ScanComparisonChangeTreeNode, ScanComparisonChangeTreeNodeId,
+    ScanComparisonChangeTreeProjection,
 };
 pub use query::{
     ScanComparisonRowComparator, ScanComparisonRowField, ScanComparisonRowQuery, ScanComparisonSearchIndex,

@@ -16,16 +16,14 @@ pub mod models;
 mod node_io;
 pub mod section;
 pub mod service;
-mod topology;
 
 pub use error::ScanArchiveError;
 pub use models::{
     FORMAT_IDENTIFIER, ScanArchiveCloneIdentity, ScanArchiveCompactNode, ScanArchiveCreatedBy,
     ScanArchiveDocument, ScanArchiveFileIdentity, ScanArchiveFileIdentityKind, ScanArchiveHeader,
-    ScanArchiveIntegrity, ScanArchiveIntegrityDomain, ScanArchiveNode, ScanArchiveResolvedTopology,
-    ScanArchiveSectionByteCounts, ScanArchiveSectionEncoding, ScanArchiveSectionEncodings,
-    ScanArchiveSections, ScanArchiveSnapshotSummary, ScanArchiveStats, ScanArchiveTarget,
-    ScanArchiveTopology, ScanArchiveWarning, scan_options_fingerprint,
+    ScanArchiveIntegrity, ScanArchiveIntegrityDomain, ScanArchiveNode, ScanArchiveSectionByteCounts,
+    ScanArchiveSectionEncoding, ScanArchiveSectionEncodings, ScanArchiveSections, ScanArchiveSnapshotSummary,
+    ScanArchiveStats, ScanArchiveTarget, ScanArchiveTopology, ScanArchiveWarning, scan_options_fingerprint,
 };
 pub use section::{ScanArchiveSectionReader, ScanArchiveSectionWriter, SectionStreamError};
 pub use service::{

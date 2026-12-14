@@ -1,5 +1,5 @@
 //! Port of `SharedAllocationOwnerAccumulator` and `SharedAllocationDeduplicator`
-//! (Swift reference `6c287da`).
+//! (Swift reference `ab8568d`).
 //!
 //! Hard links share every fork, so all links of one inode are charged to a
 //! single path: the lexicographically smallest one, with the owner node ID as

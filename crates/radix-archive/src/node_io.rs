@@ -34,13 +34,6 @@ const MAXIMUM_CONCURRENT_DECODES: usize = 8;
 const FLUSH_BYTE_COUNT: usize = 1_024 * 1_024;
 const NO_PARENT: u32 = u32::MAX;
 
-/// Legacy (v3) nodes keyed by ID, with their file order.
-#[derive(Debug)]
-pub(crate) struct NodePayload {
-    pub nodes_by_id: HashMap<String, FileNodeRecord>,
-    pub ordered_node_ids: Vec<String>,
-}
-
 /// A node section to read.
 pub(crate) struct NodeSection<'a> {
     pub path: &'a Path,
@@ -70,23 +63,44 @@ const fn raw(offset: usize) -> u32 {
     offset as u32
 }
 
-struct CompactNodes {
+/// Swift `ScanArchiveTreeBuilder`: appends nodes in ordinal order against
+/// the prepared topology, checking the root path, containment under the
+/// root, directory-only children and duplicate IDs.
+struct TreeBuilder<'a> {
     topology: CompactTopology,
+    root_id: &'a str,
     nodes: Vec<FileNodeRecord>,
     index_by_node_id: NodeIdIndex,
 }
 
-impl CompactNodes {
-    fn new(topology: CompactTopology, capacity: usize) -> Self {
+impl<'a> TreeBuilder<'a> {
+    fn new(topology: CompactTopology, root_id: &'a str) -> Self {
+        let capacity = topology.child_spans.len();
         Self {
             topology,
+            root_id,
             nodes: Vec::with_capacity(capacity),
             index_by_node_id: NodeIdIndex::with_capacity_and_hasher(capacity, Default::default()),
         }
     }
 
-    fn append(&mut self, node: FileNodeRecord) -> Result<(), ScanArchiveError> {
+    fn append(&mut self, node: FileNodeRecord, is_known_contained: bool) -> Result<(), ScanArchiveError> {
         let ordinal = self.nodes.len();
+        if ordinal == self.topology.root_ordinal {
+            if !swift_eq(&node.path, self.root_id) {
+                return Err(ScanArchiveError::Topology(
+                    "root path does not match target path".to_owned(),
+                ));
+            }
+        } else if !node.is_synthetic
+            && !is_known_contained
+            && !radix_core::path::is_safe_subpath(&node.id, self.root_id)
+        {
+            return Err(ScanArchiveError::Topology(format!(
+                "node {} path is outside target",
+                node.id
+            )));
+        }
         if self.topology.child_spans[ordinal].count > 0 && !node.is_directory {
             return Err(ScanArchiveError::Topology(format!(
                 "non-directory node ordinal {ordinal} has children"
@@ -101,6 +115,31 @@ impl CompactNodes {
         }
         self.nodes.push(node);
         Ok(())
+    }
+
+    /// A compact (v4/v5) record at its resolved location.
+    fn append_compact(
+        &mut self,
+        record: &ScanArchiveCompactNode,
+        location: &NodeLocation,
+        parent_is_known_contained: bool,
+    ) -> Result<(), ScanArchiveError> {
+        let has_validated_relative_location = self.nodes.len() != self.topology.root_ordinal
+            && record.explicit_id.is_none()
+            && record.explicit_path.is_none()
+            && record.relative_path.is_some();
+        let resolved_name = if record.payload.name.is_empty() {
+            record.relative_path.as_deref()
+        } else {
+            None
+        };
+        let node = record.payload.model_node(
+            Some(&location.id),
+            Some(&location.path),
+            resolved_name,
+            has_validated_relative_location,
+        )?;
+        self.append(node, has_validated_relative_location && parent_is_known_contained)
     }
 
     fn into_tree_store(self) -> FileTreeStore {
@@ -290,29 +329,6 @@ pub(crate) fn write_topology(
     }
     writer.append("}}", op)?;
     writer.finish(op)
-}
-
-/// Reads version-3 full-path node records.
-pub(crate) fn read_legacy_nodes(
-    section: &NodeSection<'_>,
-    op: &mut Operation<'_>,
-) -> Result<NodePayload, ScanArchiveError> {
-    let records: Vec<ScanArchiveNode> = read_node_records(section, op)?;
-    let mut nodes_by_id = HashMap::with_capacity(records.len());
-    let mut ordered_node_ids = Vec::with_capacity(records.len());
-    for (index, record) in records.iter().enumerate() {
-        op.check_every_256(index)?;
-        let node = record.model_node(None, None, None, false)?;
-        if nodes_by_id.contains_key(&node.id) {
-            return Err(ScanArchiveError::Nodes(format!("duplicate node ID {}", node.id)));
-        }
-        ordered_node_ids.push(node.id.clone());
-        nodes_by_id.insert(node.id.clone(), node);
-    }
-    Ok(NodePayload {
-        nodes_by_id,
-        ordered_node_ids,
-    })
 }
 
 fn ordinal_in_range(ordinal: i64, count: usize) -> Option<usize> {
@@ -561,56 +577,10 @@ fn compact_node_location(
     })
 }
 
-fn model_compact_node(
-    record: &ScanArchiveCompactNode,
-    location: &NodeLocation,
-    ordinal: usize,
-    root_ordinal: usize,
-    expected_target_path: &str,
-    parent_is_known_contained: bool,
-) -> Result<FileNodeRecord, ScanArchiveError> {
-    let has_validated_relative_location = ordinal != root_ordinal
-        && record.explicit_id.is_none()
-        && record.explicit_path.is_none()
-        && record.relative_path.is_some();
-    let resolved_name = if record.payload.name.is_empty() {
-        record.relative_path.as_deref()
-    } else {
-        None
-    };
-    let node = record.payload.model_node(
-        Some(&location.id),
-        Some(&location.path),
-        resolved_name,
-        has_validated_relative_location,
-    )?;
-    if ordinal == root_ordinal && !swift_eq(&node.path, expected_target_path) {
-        return Err(ScanArchiveError::Topology(
-            "root path does not match target path".to_owned(),
-        ));
-    }
-    let containment_already_validated = has_validated_relative_location && parent_is_known_contained;
-    if !node.is_synthetic
-        && !containment_already_validated
-        && !radix_core::path::is_safe_subpath(&node.id, expected_target_path)
-    {
-        return Err(ScanArchiveError::Topology(format!(
-            "node {} path is outside target",
-            node.id
-        )));
-    }
-    Ok(node)
-}
-
-struct CompactContext<'a> {
-    expected_root_id: &'a str,
-    expected_target_path: &'a str,
-}
-
 fn materialize_compact_tree_store(
     records: &[ScanArchiveCompactNode],
     topology: CompactTopology,
-    context: &CompactContext<'_>,
+    expected_root_id: &str,
     op: &mut Operation<'_>,
 ) -> Result<FileTreeStore, ScanArchiveError> {
     let root_ordinal = topology.root_ordinal;
@@ -627,12 +597,12 @@ fn materialize_compact_tree_store(
             &records[ordinal],
             ordinal,
             root_ordinal,
-            context.expected_root_id,
+            expected_root_id,
             parent,
         )?);
     }
 
-    let mut compact_nodes = CompactNodes::new(topology, records.len());
+    let mut builder = TreeBuilder::new(topology, expected_root_id);
     for (ordinal, record) in records.iter().enumerate() {
         op.check_every_256(ordinal)?;
         let Some(location) = &locations[ordinal] else {
@@ -640,14 +610,7 @@ fn materialize_compact_tree_store(
                 "node ordinal {ordinal} is not reachable"
             )));
         };
-        compact_nodes.append(model_compact_node(
-            record,
-            location,
-            ordinal,
-            root_ordinal,
-            context.expected_target_path,
-            false,
-        )?)?;
+        builder.append_compact(record, location, false)?;
         let completed = ordinal + 1;
         if should_report_progress(completed) || completed == records.len() {
             op.report(ScanArchiveProgress::counted(
@@ -658,7 +621,7 @@ fn materialize_compact_tree_store(
             ));
         }
     }
-    Ok(compact_nodes.into_tree_store())
+    Ok(builder.into_tree_store())
 }
 
 fn node_count_mismatch(expected: usize, actual: usize) -> ScanArchiveError {
@@ -667,49 +630,65 @@ fn node_count_mismatch(expected: usize, actual: usize) -> ScanArchiveError {
     ))
 }
 
-/// Reads a version-4/5 node section against its ordinal topology.
-pub(crate) fn read_compact_tree_store(
+/// Swift `readTreeStore(from:manifest:encoding:topology:progressReporter:)`:
+/// reads a node section against its ordinal topology. Version-3 full-path
+/// records stream through the same tree builder as version-4/5 records.
+pub(crate) fn read_tree_store(
     section: &NodeSection<'_>,
+    format_version: i64,
     archived_topology: &ScanArchiveTopology,
     expected_root_id: &str,
-    expected_target_path: &str,
     op: &mut Operation<'_>,
 ) -> Result<FileTreeStore, ScanArchiveError> {
     let expected_node_count = section.expected_node_count;
-    let context = CompactContext {
-        expected_root_id,
-        expected_target_path,
-    };
     let preparation_started_at = op.profile_start();
     let topology = prepare_compact_topology(archived_topology, expected_node_count, op)?;
     op.finish_profile(Phase::PrepareTopology, preparation_started_at);
+
+    if format_version == 3 {
+        let started_at = op.profile_start();
+        let mut builder = TreeBuilder::new(topology, expected_root_id);
+        read_node_batches(section, op, &mut |batch: Vec<ScanArchiveNode>, op| {
+            for record in batch {
+                op.check_every_256(builder.nodes.len())?;
+                if builder.nodes.len() == builder.topology.root_ordinal
+                    && !swift_eq(&record.id, expected_root_id)
+                {
+                    return Err(ScanArchiveError::Topology(
+                        "root ID does not match manifest".to_owned(),
+                    ));
+                }
+                builder.append(record.model_node(None, None, None, false)?, false)?;
+            }
+            Ok(())
+        })?;
+        op.finish_profile(Phase::ReadAndMaterializeNodes, started_at);
+        return Ok(builder.into_tree_store());
+    }
 
     if !topology.parents_precede_children {
         let reading_started_at = op.profile_start();
         let records: Vec<ScanArchiveCompactNode> = read_node_records(section, op)?;
         op.finish_profile(Phase::ReadAndMaterializeNodes, reading_started_at);
-        if records.len() != expected_node_count {
-            return Err(node_count_mismatch(expected_node_count, records.len()));
-        }
         let finalization_started_at = op.profile_start();
-        let store = materialize_compact_tree_store(&records, topology, &context, op)?;
+        let store = materialize_compact_tree_store(&records, topology, expected_root_id, op)?;
         op.finish_profile(Phase::FinalizeTreeStore, finalization_started_at);
         return Ok(store);
     }
 
-    let mut compact_nodes = CompactNodes::new(topology, expected_node_count);
+    let mut builder = TreeBuilder::new(topology, expected_root_id);
     let mut explicit_path_by_ordinal: HashMap<usize, String> = HashMap::new();
     let reading_started_at = op.profile_start();
     read_node_batches(section, op, &mut |batch: Vec<ScanArchiveCompactNode>, op| {
         for record in batch {
-            let ordinal = compact_nodes.nodes.len();
+            let ordinal = builder.nodes.len();
             op.check_every_256(ordinal)?;
-            let root_ordinal = compact_nodes.topology.root_ordinal;
+            let root_ordinal = builder.topology.root_ordinal;
             let (parent, parent_is_known_contained) = if ordinal == root_ordinal {
                 (None, false)
             } else {
-                let parent_ordinal = compact_nodes.topology.parent_raw_indices[ordinal] as usize;
-                let Some(parent_node) = compact_nodes.nodes.get(parent_ordinal) else {
+                let parent_ordinal = builder.topology.parent_raw_indices[ordinal] as usize;
+                let Some(parent_node) = builder.nodes.get(parent_ordinal) else {
                     return Err(ScanArchiveError::Topology(format!(
                         "node ordinal {ordinal} has an unresolved parent"
                     )));
@@ -728,27 +707,14 @@ pub(crate) fn read_compact_tree_store(
             if location.path != location.id {
                 explicit_path_by_ordinal.insert(ordinal, location.path.clone());
             }
-            compact_nodes.append(model_compact_node(
-                &record,
-                &location,
-                ordinal,
-                root_ordinal,
-                expected_target_path,
-                parent_is_known_contained,
-            )?)?;
+            builder.append_compact(&record, &location, parent_is_known_contained)?;
         }
         Ok(())
     })?;
     op.finish_profile(Phase::ReadAndMaterializeNodes, reading_started_at);
 
-    if compact_nodes.nodes.len() != expected_node_count {
-        return Err(node_count_mismatch(
-            expected_node_count,
-            compact_nodes.nodes.len(),
-        ));
-    }
     let finalization_started_at = op.profile_start();
-    let store = compact_nodes.into_tree_store();
+    let store = builder.into_tree_store();
     op.finish_profile(Phase::FinalizeTreeStore, finalization_started_at);
     Ok(store)
 }
@@ -961,6 +927,9 @@ fn read_node_batches<R: DeserializeOwned + Send>(
     ));
     if section::checksum_text(hasher) != section.expected_checksum {
         return Err(ScanArchiveError::Integrity("nodes checksum mismatch".to_owned()));
+    }
+    if state.decoded_node_count != expected_node_count {
+        return Err(node_count_mismatch(expected_node_count, state.decoded_node_count));
     }
     Ok(())
 }

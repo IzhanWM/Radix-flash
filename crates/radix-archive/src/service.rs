@@ -16,7 +16,6 @@ use radix_core::snapshot::{
     self, ImportedSnapshotContext, ImportedSnapshotLiveActionCapability, ScanArchivePathMode, ScanSnapshot,
     ScanSnapshotSource, SnapshotSpec,
 };
-use radix_core::store::FileTreeStore;
 use radix_core::{ScanWarning, Timestamp, WarningCategory};
 use serde::de::DeserializeOwned;
 
@@ -30,7 +29,6 @@ use crate::models::{
 };
 use crate::node_io;
 use crate::section::{self, ScanArchiveSectionReader, SectionFailure, io_description};
-use crate::topology;
 
 /// The package extension, without the dot.
 pub const FILE_EXTENSION: &str = "radixscan";
@@ -985,34 +983,18 @@ impl ScanArchiveService {
 
         // Validated against `u32::MAX` above.
         let expected_node_count = usize::try_from(manifest.snapshot.node_count).unwrap_or(usize::MAX);
-        let (compact_tree_store, legacy_node_payload) = if manifest.format_version >= 4 {
-            let store = node_io::read_compact_tree_store(
-                &node_io::NodeSection {
-                    path: &nodes_path,
-                    expected_checksum: &manifest.integrity.nodes,
-                    expected_node_count,
-                    encoding: encodings.nodes,
-                },
-                &archived_topology,
-                &manifest.snapshot.root_id,
-                &manifest.snapshot.target.path,
-                &mut op,
-            )?;
-            (Some(store), None)
-        } else {
-            let started_at = op.profile_start();
-            let payload = node_io::read_legacy_nodes(
-                &node_io::NodeSection {
-                    path: &nodes_path,
-                    expected_checksum: &manifest.integrity.nodes,
-                    expected_node_count,
-                    encoding: encodings.nodes,
-                },
-                &mut op,
-            )?;
-            op.finish_profile(ScanArchiveImportProfilePhase::ReadAndMaterializeNodes, started_at);
-            (None, Some(payload))
-        };
+        let tree_store = node_io::read_tree_store(
+            &node_io::NodeSection {
+                path: &nodes_path,
+                expected_checksum: &manifest.integrity.nodes,
+                expected_node_count,
+                encoding: encodings.nodes,
+            },
+            manifest.format_version,
+            &archived_topology,
+            &manifest.snapshot.root_id,
+            &mut op,
+        )?;
 
         let finalization_started_at = op.profile_start();
         op.report(ScanArchiveProgress::new(
@@ -1043,31 +1025,6 @@ impl ScanArchiveService {
                 warnings.len()
             )));
         }
-        let tree_store = match (compact_tree_store, legacy_node_payload) {
-            (Some(store), _) => store,
-            (None, Some(payload)) => {
-                let resolved = archived_topology.resolved_topology(&payload.ordered_node_ids)?;
-                if payload.nodes_by_id.len() != expected_node_count {
-                    return Err(ScanArchiveError::Nodes(format!(
-                        "node count in manifest: {}, actual count: {}",
-                        manifest.snapshot.node_count,
-                        payload.nodes_by_id.len()
-                    )));
-                }
-                topology::validate_topology(
-                    &resolved,
-                    &payload.nodes_by_id,
-                    &manifest.snapshot.root_id,
-                    &manifest.snapshot.target.path,
-                    &mut op,
-                )?;
-                let child_ids_by_id = resolved.child_ids_by_id.into_iter().collect();
-                FileTreeStore::from_maps(&resolved.root_id, payload.nodes_by_id, &child_ids_by_id, None)
-            }
-            (None, None) => {
-                return Err(ScanArchiveError::Nodes("node payload was not decoded".to_owned()));
-            }
-        };
         let mut imported_warnings = warnings
             .iter()
             .map(ScanArchiveWarning::model_warning)

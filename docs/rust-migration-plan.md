@@ -13,7 +13,7 @@ Status: decisions made, ready to start M0 · Scope: full rewrite of the macOS ap
 | GUI | **egui / eframe on the wgpu (Metal) backend** |
 | `.radixscan` | **Read v3–v5, write v5**, byte-compatible with the Swift app. LZFSE goes through Apple's system `libcompression` |
 | Identity | **Own identity**: app name "Radix Flash", bundle ID `io.github.izhanwm.radixflash`, own Sparkle feed and EdDSA key. Settings, recents and stats are imported once from `com.colinkim.Radix` |
-| Swift reference | **Pinned at commit `6c287da`** (current `main`). Upstream changes are not merged during the rewrite unless picked deliberately |
+| Swift reference | **Pinned at commit `ab8568d`** (upstream `main`, 2026-12-14; first pin `6c287da`). Upstream changes are not merged during the rewrite unless picked deliberately |
 | macOS testing | **GitHub-hosted runners for correctness**: Apple silicon on every PR, `macos-15-intel` nightly. **Physical Macs, one Intel and one Apple silicon, for performance gates** |
 
 Why each choice was made is under [Decisions and rationale](#decisions-and-rationale).
@@ -303,6 +303,13 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Next:
   - Run the macOS Foundation providers on a Mac. `radix-platform` (objc2) supplies `isPackage`, resource identifiers with creation dates, important-usage capacity, the volume root, Low Power Mode and thermal state. `radix-cli` uses them. On the macOS 15 Apple silicon CI runner (commit `0d7b1ff`), all 584 tests pass. That includes the `getattrlistbulk` backend tests (bulk listing agrees with the fallback, mid-listing restart) and the Foundation provider test, and the universal bundle passes `lipo` and `codesign` checks. Not yet run on Intel; that job runs nightly. Swift parity runs still need the reference Macs.
   - macOS-only engine tests are ported in `radix-platform` and pass on the Apple silicon and Intel CI runners: APFS clones (shared storage counted once, unique resource forks, modified clones, deterministic owner under parallel traversal, opaque packages), the `/usr/libexec/cups` firmlink, and RAM-disk mounts (a foreign HFS+ volume and a same-container APFS volume become leaves with one boundary warning). The RAM-disk tests run when `RADIX_MOUNT_TESTS=1`, which both macOS CI jobs set.
+  - Swift reference moved from `6c287da` to `ab8568d` (1,180 upstream commits; 40 files changed). Ported what touches existing Rust code:
+    - Descriptor-pool leases use a read-write lock, so sibling directories open concurrently.
+    - Legacy v3 archives load through the same ordinal tree builder as v4/v5. Malformed topology and missing node records are rejected for both, and an empty child list keeps a summarized folder's totals.
+    - Comparison row and change-tree IDs no longer collide (names containing `->`, a folder named `root`).
+    - The row query skips filtering when nothing filters.
+    - The cloud-storage check sees `/System/Volumes/Data` paths through their firmlink; firmlinks now live in `radix_core::firmlinks`.
+    - Not ported yet, because the code they touch isn't ported yet: app models (browser search scheduling, drag, sidebar, preferences), the discard overlay cache, incremental rescans, and localization. Each picks up the `ab8568d` behavior when it is ported.
   - Warning texts checked against Foundation on both runners. For the scanner's `NSPOSIXErrorDomain` errors, `localizedDescription` is "The operation couldn’t be completed. " followed by Darwin's `strerror` text, for every code from 1 to 106. Rust warnings had only the `strerror` part; they now match.
   - Swift parity runs on the reference Macs.
   - More of the performance work in the plan. First pass done on Linux (4-CPU VM, warm `/usr/share`, 30,215 nodes, best of 15 in-process runs with `cargo run -p radix-scan --release --example repeat`):
@@ -377,7 +384,7 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 
 M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and M4 depend on M2.
 
-**Swift reference:** the parity oracle is the Swift app at commit `6c287da`. Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
+**Swift reference:** the parity oracle is the Swift app at commit `ab8568d` (moved from `6c287da` on 2026-12-14; see below). Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
 
 ## Risks and mitigations
 
@@ -399,7 +406,7 @@ M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and 
 
 1. **`.radixscan`: read v3–v5, write v5.** Users keep their autosaved history, and Swift and Rust builds open each other's files during the beta. Swift golden files also become test data for free. A new format would buy little: LZFSE through Apple's `libcompression` is already fast on both CPUs, and the main cost (JSON node lines) is decoded in parallel. A faster v6 can come later if benchmarks show the archive is a bottleneck.
 2. **Own identity ("Radix Flash", `io.github.izhanwm.radixflash`).** Upstream's bundle ID, update feed and signing key aren't ours to use. A distinct name avoids confusion with the upstream app at tryradix.app. The name and ID are easy to change before M7.
-3. **Pinned Swift reference (`6c287da`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
+3. **Pinned Swift reference (now `ab8568d`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
 4. **macOS 14+, universal binary with per-CPU tuning.** macOS 14 is the newest release that still runs on every 2018+ Intel Mac, so it keeps the most Intel machines. Raising the minimum would drop them. Each slice gets its own CPU flags, so Intel users get AVX2 code and Apple silicon users get M1-tuned code, with no generic lowest-common-denominator build.
 5. **GitHub-hosted runners for correctness, physical Macs for performance.** Hosted runners are cheap and need no upkeep, but their timings are noisy. Performance gates need real hardware, and an Intel Mac with integrated graphics is the machine most likely to expose regressions. **Action needed: name the two reference Macs before M0 ends.**
 

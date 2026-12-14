@@ -513,6 +513,17 @@ fn rewrite_archive_as_legacy_version_three(snapshot: &ScanSnapshot, archive: &Pa
     });
 }
 
+/// Swift `makeUncompressedArchive(snapshot:legacy:)`: a version-4 export,
+/// rewritten as version 3 when `legacy`.
+fn make_uncompressed_archive(snapshot: &ScanSnapshot, legacy: bool) -> (TempDir, PathBuf) {
+    let (dir, path) = make_temporary_archive_path();
+    export(snapshot, &path, &version_four_options(None));
+    if legacy {
+        rewrite_archive_as_legacy_version_three(snapshot, &path);
+    }
+    (dir, path)
+}
+
 /// Swift `encodeArchiveJSON` for a topology (any valid JSON layout).
 fn encode_topology(topology: &ScanArchiveTopology, path: &Path) {
     let children: Map<String, Value> = topology
@@ -1731,16 +1742,50 @@ fn import_rejects_malformed_topology() {
         ("self cycle", topology(0, &[("0", &[0])]), "references itself"),
         ("unreachable", topology(0, &[]), "not reachable"),
     ];
-    for (name, topology, expected) in cases {
-        let (_dir, path) = make_temporary_archive_path();
-        export(&snapshot, &path, &version_four_options(None));
+    for legacy in [false, true] {
+        for (name, topology, expected) in &cases {
+            let (_dir, path) = make_uncompressed_archive(&snapshot, legacy);
+            encode_topology(topology, &path.join("topology.json"));
+
+            let detail = expect_error!(import(&path), Topology);
+            assert!(
+                detail.contains(expected),
+                "Expected {expected} for {name} (legacy: {legacy}), got {detail}."
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_child_list_preserves_summarized_folder_totals() {
+    for legacy in [false, true] {
+        let root = make_test_summarized_directory_node("/scan", "scan", 4096, 7);
+        let snapshot = make_test_snapshot(None, &root, FileTreeStore::with_root(root.clone()), Vec::new());
+        let (_dir, path) = make_uncompressed_archive(&snapshot, legacy);
+        let topology = ScanArchiveTopology {
+            root_ordinal: 0,
+            child_ordinals_by_ordinal: [("0".to_owned(), Vec::new())].into_iter().collect(),
+        };
         encode_topology(&topology, &path.join("topology.json"));
 
-        let detail = expect_error!(import(&path), Topology);
-        assert!(
-            detail.contains(expected),
-            "Expected {expected} for {name}, got {detail}."
-        );
+        let imported = import(&path).unwrap().snapshot;
+        assert_eq!(imported.root().allocated_size, 4096, "legacy: {legacy}");
+        assert_eq!(imported.aggregate_stats().file_count, 7, "legacy: {legacy}");
+    }
+}
+
+#[test]
+fn import_rejects_missing_node_records() {
+    for legacy in [false, true] {
+        let (_dir, path) = make_uncompressed_archive(&make_archive_snapshot(), legacy);
+        let nodes_path = path.join("nodes.jsonl");
+        let data = std::fs::read(&nodes_path).unwrap();
+        let first_record: Vec<u8> = data.iter().copied().take_while(|&byte| byte != b'\n').collect();
+        std::fs::write(&nodes_path, &first_record).unwrap();
+        rewrite_manifest_node_checksum(&checksum(&first_record), &path);
+
+        let detail = expect_error!(import(&path), Nodes);
+        assert!(detail.contains("node count"), "legacy: {legacy}: {detail}");
     }
 }
 

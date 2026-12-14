@@ -261,10 +261,10 @@ impl ScanComparisonRow {
     ) -> Self {
         let relative_path = relative_path.into();
         let display_node = after_node.as_ref().or(before_node.as_ref());
-        let id = match &moved_from_relative_path {
-            Some(moved_from) => format!("{}:{moved_from}->{relative_path}", kind.raw_value()),
-            None => format!("{}:{relative_path}", kind.raw_value()),
-        };
+        // Unique per kind: a destination path has at most one row of each
+        // kind (Swift dropped the `from->to` form, which names with `->`
+        // could make ambiguous).
+        let id = format!("{}:{relative_path}", kind.raw_value());
         let name = display_node.map_or_else(|| last_path_component(&relative_path), |node| node.name.clone());
         let is_directory = display_node.is_some_and(|node| node.is_directory);
         let item_kind = display_node.map_or("Item", item_kind).to_owned();

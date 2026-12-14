@@ -753,13 +753,7 @@ fn moved_path_pairs<'a>(
             after: added_occurrence.first_relative_path,
         });
     }
-    sort_by(&mut pairs, check, |lhs, rhs| {
-        if localized_standard_compare(lhs.after, rhs.after) == Ordering::Less {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        }
-    })?;
+    // Rows are sorted later, so the pairs need no order (Swift dropped this sort).
     Ok(pairs)
 }
 

@@ -1018,6 +1018,77 @@ fn multiple_hard_link_groups_keep_sparse_ancestor_adjustments_balanced() {
 }
 
 #[test]
+fn moved_files_with_arrows_in_their_names_remain_individually_searchable() {
+    let snapshot = |names: &[&str]| {
+        let files: Vec<FileNodeRecord> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                file_with_identity(
+                    &format!("/root/{name}"),
+                    name,
+                    64,
+                    native_identity(1, u64::try_from(index).unwrap() + 1, None),
+                )
+            })
+            .collect();
+        clone_snapshot(&files)
+    };
+    let comparison = compare(&snapshot(&["a", "a->b"]), &snapshot(&["b->c", "c"]));
+    let rows = &comparison.rows;
+    assert_eq!(row_kinds(&comparison), [Moved, Moved]);
+    assert_eq!(rows.iter().map(|row| &row.id).collect::<HashSet<_>>().len(), 2);
+    let index = ScanComparisonSearchIndex::new(rows, never).unwrap();
+    let results = ScanComparisonRowQuery::new("b->c", Vec::new())
+        .applying(rows, Some(&index), never)
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|row| row.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        ["b->c"]
+    );
+}
+
+#[test]
+fn grouped_changes_inside_folder_named_root_have_distinct_selection() {
+    let children: Vec<FileNodeRecord> = ["one", "two"]
+        .iter()
+        .map(|name| file(&format!("/root/root/{name}"), name, 64))
+        .collect();
+    let make = |files: &[FileNodeRecord], siblings: &[FileNodeRecord]| {
+        let folder = directory("/root/root", "root", files);
+        let mut top = vec![folder];
+        top.extend_from_slice(siblings);
+        let root = directory("/root", "root", &top);
+        snapshot(store(&root, &[("/root", &top), ("/root/root", files)]))
+    };
+    let comparison = compare(
+        &make(&[], &[]),
+        &make(&children, &[file("/root/other", "other", 64)]),
+    );
+    let projection = comparison
+        .change_tree
+        .significant_projection_with(&kinds(&[Added]), 0.95, 1, never)
+        .unwrap();
+    let outer = projection.roots.iter().find(|node| node.is_remainder).unwrap();
+    let inner = projection.roots[0]
+        .children
+        .iter()
+        .flatten()
+        .find(|node| node.is_remainder)
+        .unwrap();
+    assert_ne!(inner.id, outer.id);
+    assert_eq!(
+        projection
+            .node_with_id(&outer.id)
+            .map(|node| node.relative_path.as_str()),
+        Some("")
+    );
+}
+
+#[test]
 fn unambiguous_file_identity_move_is_reported_at_destination() {
     let identity = native_identity(1, 900, None);
     let make = |name: &str| {
@@ -2044,9 +2115,19 @@ fn search_index_stops_when_cancellation_is_requested() {
 fn row_query_stops_filtering_when_cancellation_is_requested() {
     let rows = make_comparison_rows(600);
     let probe = CancellationProbe::new(3);
-    let query = ScanComparisonRowQuery::new("", Vec::new());
+    let query = ScanComparisonRowQuery::new("file", Vec::new());
 
     assert!(query.applying(&rows, None, || probe.check()).is_err());
+
+    // With nothing to filter, the rows come back as they are, and a
+    // cancelled check still stops the query.
+    let unfiltered = ScanComparisonRowQuery::new("", Vec::new());
+    assert_eq!(unfiltered.applying(&rows, None, never).unwrap(), rows);
+    assert!(
+        unfiltered
+            .applying(&rows, None, || Err(radix_core::Cancelled))
+            .is_err()
+    );
 }
 
 #[test]

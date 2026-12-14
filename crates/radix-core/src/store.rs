@@ -1,4 +1,4 @@
-//! Port of `FileTreeStore` (Swift reference `6c287da`).
+//! Port of `FileTreeStore` (Swift reference `ab8568d`).
 //!
 //! A store is an immutable scan tree in a compact arena: node records in one
 //! array, children as spans into one child-index array, parent links, a

@@ -1164,75 +1164,10 @@ impl<'de> Deserialize<'de> for ScanArchiveTopology {
     }
 }
 
-/// Topology with node IDs instead of ordinals (legacy v3 import).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScanArchiveResolvedTopology {
-    pub root_id: String,
-    pub child_ids_by_id: Vec<(String, Vec<String>)>,
-}
-
 /// `Int(key)` that also round-trips through `String(_:)`.
 pub(crate) fn canonical_ordinal(key: &str) -> Option<i64> {
     let value: i64 = key.parse().ok()?;
     (value.to_string() == key).then_some(value)
-}
-
-fn ordinal_index(ordinal: i64, count: usize) -> Option<usize> {
-    usize::try_from(ordinal).ok().filter(|&index| index < count)
-}
-
-impl ScanArchiveTopology {
-    /// Swift `resolvedTopology(orderedNodeIDs:)`.
-    ///
-    /// # Errors
-    /// [`ScanArchiveError::Topology`] for invalid or out-of-range ordinals.
-    pub fn resolved_topology(
-        &self,
-        ordered_node_ids: &[String],
-    ) -> Result<ScanArchiveResolvedTopology, ScanArchiveError> {
-        let count = ordered_node_ids.len();
-        let Some(root) = ordinal_index(self.root_ordinal, count) else {
-            return Err(ScanArchiveError::Topology(format!(
-                "root ordinal {} is out of range",
-                self.root_ordinal
-            )));
-        };
-        let mut child_ids_by_id: Vec<(String, Vec<String>)> =
-            Vec::with_capacity(self.child_ordinals_by_ordinal.len());
-        let mut positions: HashMap<&str, usize> = HashMap::new();
-        for (parent_key, child_ordinals) in &self.child_ordinals_by_ordinal {
-            let Some(parent_ordinal) = canonical_ordinal(parent_key) else {
-                return Err(ScanArchiveError::Topology(format!(
-                    "parent ordinal {parent_key} is invalid"
-                )));
-            };
-            let Some(parent) = ordinal_index(parent_ordinal, count) else {
-                return Err(ScanArchiveError::Topology(format!(
-                    "parent ordinal {parent_ordinal} is out of range"
-                )));
-            };
-            let mut child_ids = Vec::with_capacity(child_ordinals.len());
-            for &child_ordinal in child_ordinals {
-                let Some(child) = ordinal_index(child_ordinal, count) else {
-                    return Err(ScanArchiveError::Topology(format!(
-                        "child ordinal {child_ordinal} is out of range"
-                    )));
-                };
-                child_ids.push(ordered_node_ids[child].clone());
-            }
-            let parent_id = ordered_node_ids[parent].as_str();
-            if let Some(&position) = positions.get(parent_id) {
-                child_ids_by_id[position].1 = child_ids;
-            } else {
-                positions.insert(parent_id, child_ids_by_id.len());
-                child_ids_by_id.push((parent_id.to_owned(), child_ids));
-            }
-        }
-        Ok(ScanArchiveResolvedTopology {
-            root_id: ordered_node_ids[root].clone(),
-            child_ids_by_id,
-        })
-    }
 }
 
 /// `ScanArchiveWarningV1`.

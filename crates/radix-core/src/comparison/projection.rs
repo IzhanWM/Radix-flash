@@ -2,7 +2,7 @@
 //! `ScanComparisonProjection.swift`).
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::cancel::{Cancelled, check_every_256};
 use crate::collation::localized_standard_compare;
@@ -330,9 +330,21 @@ fn select_for_coverage<'a>(
 /// A small recursive projection intended for the Significant UI. Hidden
 /// siblings are represented by one synthetic remainder instead of retaining
 /// thousands of invisible descendants.
+/// Swift `ScanComparisonChangeTreeNode.ID`: a path, or the remainder group
+/// of a parent for a set of change kinds. Typed, so a folder named `root`
+/// or `other` can never share an ID with a remainder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScanComparisonChangeTreeNodeId {
+    Path(String),
+    Remainder {
+        parent_path: Option<String>,
+        change_kinds: BTreeSet<ScanComparisonChangeKind>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanComparisonChangeTreeNode {
-    pub id: String,
+    pub id: ScanComparisonChangeTreeNodeId,
     pub relative_path: String,
     pub name: String,
     pub increased_allocated_size: i64,
@@ -360,7 +372,7 @@ impl ScanComparisonChangeTreeNode {
         let increased_allocated_size = aggregate.increased_allocated_size_for(change_kinds);
         let reclaimed_allocated_size = aggregate.reclaimed_allocated_size_for(change_kinds);
         Self {
-            id: aggregate.id.clone(),
+            id: ScanComparisonChangeTreeNodeId::Path(aggregate.id.clone()),
             relative_path: aggregate.relative_path.clone(),
             name: aggregate.name.clone(),
             increased_allocated_size,
@@ -423,11 +435,11 @@ impl ScanComparisonChangeTreeNode {
                 moved_count += node.moved_count;
             }
         }
-        let mut raw_values: Vec<&str> = change_kinds.iter().map(|kind| kind.raw_value()).collect();
-        raw_values.sort_unstable();
-        let filter_id = raw_values.join(",");
         Ok(Self {
-            id: format!("other:{}:{filter_id}", parent_path.unwrap_or("root")),
+            id: ScanComparisonChangeTreeNodeId::Remainder {
+                parent_path: parent_path.map(str::to_owned),
+                change_kinds: change_kinds.iter().copied().collect(),
+            },
             relative_path: parent_path.unwrap_or("").to_owned(),
             name: "Other smaller changes".to_owned(),
             increased_allocated_size,
@@ -456,8 +468,8 @@ impl ScanComparisonChangeTreeNode {
 
     /// This node or the first descendant (preorder) with `id`.
     #[must_use]
-    pub fn node_with_id(&self, id: &str) -> Option<&Self> {
-        if self.id == id {
+    pub fn node_with_id(&self, id: &ScanComparisonChangeTreeNodeId) -> Option<&Self> {
+        if &self.id == id {
             return Some(self);
         }
         self.children
@@ -492,7 +504,7 @@ impl ScanComparisonChangeTreeProjection {
 
     /// The first node (preorder over roots) with `id`.
     #[must_use]
-    pub fn node_with_id(&self, id: &str) -> Option<&ScanComparisonChangeTreeNode> {
+    pub fn node_with_id(&self, id: &ScanComparisonChangeTreeNodeId) -> Option<&ScanComparisonChangeTreeNode> {
         self.roots.iter().find_map(|root| root.node_with_id(id))
     }
 }

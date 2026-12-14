@@ -234,16 +234,27 @@ impl ScanComparisonRowQuery {
     ) -> Result<Vec<ScanComparisonRow>, Cancelled> {
         check()?;
         let query = normalize(self.search_text.trim());
+        let prefix = self.path_prefix.as_deref().unwrap_or("");
+        // Swift's fast path: nothing to filter, so only the sort remains.
+        if query.is_empty()
+            && prefix.is_empty()
+            && self.change_kinds.len() == ScanComparisonChangeKind::ALL_CASES.len()
+        {
+            if self.sort_order.is_empty() {
+                return Ok(rows.to_vec());
+            }
+            return ScanComparisonRowComparator::sorted(rows.to_vec(), &self.sort_order, &mut check);
+        }
+        let descendant_prefix = format!("{prefix}/");
         let mut filtered_rows = Vec::with_capacity(rows.len());
         for (offset, row) in rows.iter().enumerate() {
             check_every_256(offset, &mut check)?;
             if !self.change_kinds.contains(&row.kind) {
                 continue;
             }
-            if let Some(path_prefix) = self.path_prefix.as_deref()
-                && !path_prefix.is_empty()
-                && row.relative_path != path_prefix
-                && !has_character_prefix(&row.relative_path, &format!("{path_prefix}/"))
+            if !prefix.is_empty()
+                && row.relative_path != prefix
+                && !has_character_prefix(&row.relative_path, &descendant_prefix)
             {
                 continue;
             }

@@ -11,6 +11,7 @@ pub mod color;
 pub mod geometry;
 pub mod grouping;
 pub mod source;
+pub mod spatial;
 pub mod sunburst;
 pub mod treemap;
 pub mod viewport;

@@ -8,8 +8,12 @@ use radix_core::format;
 use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::{ScanOptions, ScanSnapshot};
 
-use crate::chart_view::{ChartKind, ChartView};
+use crate::chart_view::{ChartAction, ChartKind, ChartView};
 use crate::file_table::{FileTable, TableAction};
+use crate::inspector::{Inspector, InspectorAction};
+
+/// Swift `WorkspaceSplitView`'s default share for the disk map.
+const WORKSPACE_TOP_FRACTION: f32 = 0.56;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
 
 /// A finished scan being explored.
@@ -34,6 +38,7 @@ pub struct RadixApp {
     loaded: Option<Loaded>,
     chart: ChartView,
     table: FileTable,
+    inspector: Inspector,
     status: Option<String>,
     renderer: String,
     show_about: bool,
@@ -65,6 +70,7 @@ impl RadixApp {
             loaded: None,
             chart: ChartView::new(creation.egui_ctx.clone()),
             table: FileTable::new(creation.egui_ctx.clone()),
+            inspector: Inspector::default(),
             status: None,
             renderer,
             show_about: false,
@@ -232,55 +238,75 @@ impl eframe::App for RadixApp {
             ui.add_space(2.0);
         });
 
-        let table = &mut self.table;
-        egui::Panel::right("table")
+        egui::Panel::right("inspector")
             .resizable(true)
-            .default_size(560.0)
-            .min_size(360.0)
+            .default_size(330.0)
+            .size_range(300.0..=380.0)
             .show(ui, |ui| {
-                let action = table.show(
-                    ui,
-                    &loaded.snapshot,
-                    &loaded.focus_id,
-                    loaded.selected_id.as_deref(),
-                );
-                match action {
-                    Some(TableAction::Select(id)) => loaded.selected_id = Some(id),
-                    Some(TableAction::Focus(id)) => {
-                        loaded.focus_id = id;
-                        loaded.selected_id = None;
-                    }
-                    Some(TableAction::Reveal(id)) => {
-                        if let Some(parent) = loaded.snapshot.tree_store.parent_id(&id) {
-                            loaded.focus_id = parent.to_owned();
-                        }
+                match self
+                    .inspector
+                    .show(ui, &loaded.snapshot, loaded.selected_id.as_deref())
+                {
+                    Some(InspectorAction::Select(id)) => loaded.selected_id = Some(id),
+                    Some(InspectorAction::SelectAndFocus(id)) => {
+                        loaded.focus_id.clone_from(&id);
                         loaded.selected_id = Some(id);
                     }
                     None => {}
                 }
             });
 
+        let table = &mut self.table;
+        let chart = &mut self.chart;
         egui::CentralPanel::default().show(ui, |ui| {
-            let action = self.chart.show(
+            // Swift `WorkspaceSplitView`: the chart takes the top 56 %.
+            let table_height = ui.available_height() * (1.0 - WORKSPACE_TOP_FRACTION);
+            egui::Panel::bottom("table")
+                .resizable(true)
+                .default_size(table_height)
+                .min_size(160.0)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    let action = table.show(
+                        ui,
+                        &loaded.snapshot,
+                        &loaded.focus_id,
+                        loaded.selected_id.as_deref(),
+                    );
+                    match action {
+                        Some(TableAction::Select(id)) => loaded.selected_id = Some(id),
+                        Some(TableAction::Focus(id)) => {
+                            loaded.focus_id = id;
+                            loaded.selected_id = None;
+                        }
+                        Some(TableAction::Reveal(id)) => {
+                            if let Some(parent) = loaded.snapshot.tree_store.parent_id(&id) {
+                                loaded.focus_id = parent.to_owned();
+                            }
+                            loaded.selected_id = Some(id);
+                        }
+                        None => {}
+                    }
+                });
+            let action = chart.show(
                 ui,
                 &loaded.snapshot,
                 &loaded.focus_id,
                 loaded.selected_id.as_deref(),
             );
-            if let Some(action) = action {
-                match action {
-                    crate::chart_view::ChartAction::Select(id) => loaded.selected_id = Some(id),
-                    crate::chart_view::ChartAction::Focus(id) => {
-                        loaded.focus_id = id;
+            match action {
+                Some(ChartAction::Select(id)) => loaded.selected_id = Some(id),
+                Some(ChartAction::Focus(id)) => {
+                    loaded.focus_id = id;
+                    loaded.selected_id = None;
+                }
+                Some(ChartAction::FocusParent) => {
+                    if let Some(parent) = loaded.snapshot.tree_store.parent_id(&loaded.focus_id) {
+                        loaded.focus_id = parent.to_owned();
                         loaded.selected_id = None;
                     }
-                    crate::chart_view::ChartAction::FocusParent => {
-                        if let Some(parent) = loaded.snapshot.tree_store.parent_id(&loaded.focus_id) {
-                            loaded.focus_id = parent.to_owned();
-                            loaded.selected_id = None;
-                        }
-                    }
                 }
+                None => {}
             }
         });
         self.about(&ctx);

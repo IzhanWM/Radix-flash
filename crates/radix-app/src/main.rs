@@ -7,6 +7,7 @@
 mod app;
 mod build_info;
 mod chart_view;
+mod discard_pile;
 mod file_table;
 mod inspector;
 mod prefs;

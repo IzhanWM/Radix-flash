@@ -16,6 +16,18 @@ const LARGEST_CHILDREN: usize = 3;
 pub enum InspectorAction {
     Select(String),
     SelectAndFocus(String),
+    AddToPile(String),
+    RemoveFromPile(String),
+    ReviewPile,
+}
+
+/// The selected item's relation to the Discard Pile.
+#[derive(Clone, Debug, Default)]
+pub struct PileStatus {
+    /// The marked item covering the selection (itself or an ancestor).
+    pub membership: Option<FileNodeRecord>,
+    /// Why the selection cannot be marked, if it cannot.
+    pub refusal: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +74,7 @@ impl Inspector {
         ui: &mut egui::Ui,
         snapshot: &ScanSnapshot,
         selected_id: Option<&str>,
+        pile: &PileStatus,
     ) -> Option<InspectorAction> {
         let Some(node) = selected_id.and_then(|id| snapshot.tree_store.node_by_id(id)) else {
             ui.add_space(ui.available_height() / 3.0);
@@ -77,7 +90,7 @@ impl Inspector {
         };
         let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            action = self.contents(ui, snapshot, node);
+            action = self.contents(ui, snapshot, node, pile);
         });
         action
     }
@@ -87,6 +100,7 @@ impl Inspector {
         ui: &mut egui::Ui,
         snapshot: &ScanSnapshot,
         node: &FileNodeRecord,
+        pile: &PileStatus,
     ) -> Option<InspectorAction> {
         let store = &snapshot.tree_store;
         let mut action = None;
@@ -235,6 +249,37 @@ impl Inspector {
                 });
             }
         }
+
+        // Swift `InspectorDiscardPileSection`, `InspectorAvailabilityNotice`
+        // and the action bar.
+        section(ui, "Discard Pile", |ui| match &pile.membership {
+            Some(root) if root.id == node.id => {
+                ui.label(egui::RichText::new("In Discard Pile").strong());
+                if ui.button("Remove from Discard Pile").clicked() {
+                    action = Some(InspectorAction::RemoveFromPile(node.id.clone()));
+                }
+            }
+            Some(root) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} is in the Discard Pile, so this item is included with it.",
+                        root.name
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if ui.button("Review Discard Pile").clicked() {
+                    action = Some(InspectorAction::ReviewPile);
+                }
+            }
+            None => {
+                if let Some(refusal) = pile.refusal {
+                    ui.label(egui::RichText::new(refusal).small().weak());
+                } else if ui.button("Add to Discard Pile").on_hover_text("⇧⌘L").clicked() {
+                    action = Some(InspectorAction::AddToPile(node.id.clone()));
+                }
+            }
+        });
 
         if !node.is_synthetic {
             section(ui, "Details", |ui| {

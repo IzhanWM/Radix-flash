@@ -10,7 +10,7 @@ use eframe::egui;
 use radix_charts::loader::{ChartLayoutError, ChartLayoutLoader};
 use radix_core::browser::{
     FileBrowserQuery, FileNodeTableComparator, FileSearchService, ItemKindFilter, SortField, SortOrder,
-    filtered_and_sorted_current_contents,
+    filtered_and_sorted_current_contents, visible_nodes,
 };
 use radix_core::format;
 use radix_core::labels::item_kind;
@@ -34,6 +34,7 @@ pub enum TableAction {
     Focus(String),
     /// Show an item from the search results in its folder.
     Reveal(String),
+    AddToPile(String),
 }
 
 /// What the rows were computed for.
@@ -44,6 +45,8 @@ struct RowsKey {
     query: FileBrowserQuery,
     scope: SearchScope,
     sort: Vec<FileNodeTableComparator>,
+    /// Discard Pile items, hidden from the rows (sorted).
+    hidden: Vec<String>,
 }
 
 pub struct FileTable {
@@ -133,7 +136,15 @@ impl FileTable {
     }
 
     /// Recomputes the rows when the folder, query, scope or sort changed.
-    fn update_rows(&mut self, ui: &egui::Ui, snapshot: &Arc<ScanSnapshot>, focus_id: &str) {
+    fn update_rows(
+        &mut self,
+        ui: &egui::Ui,
+        snapshot: &Arc<ScanSnapshot>,
+        focus_id: &str,
+        hidden_ids: &HashSet<String>,
+    ) {
+        let mut hidden: Vec<String> = hidden_ids.iter().cloned().collect();
+        hidden.sort_unstable();
         let key = RowsKey {
             snapshot_id: snapshot.id,
             focus_id: focus_id.to_owned(),
@@ -144,6 +155,7 @@ impl FileTable {
                 SearchScope::CurrentFolder
             },
             sort: self.sort.clone(),
+            hidden,
         };
 
         if let Some(outcome) = self.search.poll()
@@ -167,6 +179,9 @@ impl FileTable {
                 .into_iter()
                 .cloned()
                 .collect();
+            // Swift hides Discard Pile items from the folder view.
+            let children = visible_nodes(children, hidden_ids, Some(&snapshot.tree_store), || Ok(()))
+                .unwrap_or_default();
             if let Ok(rows) = filtered_and_sorted_current_contents(
                 children,
                 &key.query,
@@ -204,6 +219,7 @@ impl FileTable {
         let service = Arc::clone(&self.search_service);
         let query = key.query.clone();
         let sort = key.sort.clone();
+        let hidden_ids = hidden_ids.clone();
         self.search.start(move |check| {
             let mut service = service
                 .lock()
@@ -213,7 +229,7 @@ impl FileTable {
                 &snapshot.tree_store,
                 &query,
                 &sort,
-                &HashSet::new(),
+                &hidden_ids,
                 check,
             )?)
         });
@@ -240,9 +256,10 @@ impl FileTable {
         snapshot: &Arc<ScanSnapshot>,
         focus_id: &str,
         selected_id: Option<&str>,
+        hidden_ids: &HashSet<String>,
     ) -> Option<TableAction> {
         self.search_bar(ui);
-        self.update_rows(ui, snapshot, focus_id);
+        self.update_rows(ui, snapshot, focus_id, hidden_ids);
         let is_search = self.query.is_active() && self.scope == SearchScope::EntireScan;
         if self.searching.is_some() || self.pending_search.is_some() {
             ui.horizontal(|ui| {
@@ -340,6 +357,12 @@ impl FileTable {
                     } else if response.clicked() {
                         action = Some(TableAction::Select(node.id.clone()));
                     }
+                    response.context_menu(|ui| {
+                        if ui.button("Add to Discard Pile").clicked() {
+                            action = Some(TableAction::AddToPile(node.id.clone()));
+                            ui.close();
+                        }
+                    });
                 });
             });
         if let Some(field) = clicked_header {

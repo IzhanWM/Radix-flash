@@ -10,6 +10,7 @@ use eframe::egui;
 use radix_charts::color::ColorComponents;
 use radix_charts::geometry::{Point, Rect, Size};
 use radix_charts::loader::{ChartLayoutError, ChartLayoutLoader, ChartLayoutPipeline};
+use radix_charts::overlay::DiscardPileVisualizationOverlayRole;
 use radix_charts::source::{DiskMapTreeReading, DiskMapTreeStore};
 use radix_charts::sunburst::{self, SunburstSegment};
 use radix_charts::sunburst_model::{SunburstChartModel, SunburstSelectionRole};
@@ -18,6 +19,9 @@ use radix_charts::treemap::{self, display_rect};
 use radix_charts::treemap_model::{TreemapChartLayout, TreemapChartModel};
 use radix_core::format;
 use radix_core::snapshot::ScanSnapshot;
+
+/// The Discard Pile's mark colour.
+const PILE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 149, 0);
 
 /// Swift's default `maxRenderedDepth`.
 const MAX_RENDERED_DEPTH: usize = 6;
@@ -180,6 +184,7 @@ impl ChartView {
         snapshot: &ScanSnapshot,
         focus_id: &str,
         selected_id: Option<&str>,
+        queued_ids: &HashSet<String>,
     ) -> Option<ChartAction> {
         if let Some(segments) = self.sunburst_pipeline.poll() {
             self.sunburst.apply_segments(segments);
@@ -222,8 +227,12 @@ impl ChartView {
             return None;
         }
         match self.kind {
-            ChartKind::Sunburst => self.show_sunburst(ui, &response, &painter, snapshot, selected_id),
-            ChartKind::Treemap => self.show_treemap(ui, &response, &painter, snapshot, selected_id),
+            ChartKind::Sunburst => {
+                self.show_sunburst(ui, &response, &painter, snapshot, selected_id, queued_ids)
+            }
+            ChartKind::Treemap => {
+                self.show_treemap(ui, &response, &painter, snapshot, selected_id, queued_ids)
+            }
         }
     }
 
@@ -260,6 +269,7 @@ impl ChartView {
         painter: &egui::Painter,
         snapshot: &ScanSnapshot,
         selected_id: Option<&str>,
+        queued_ids: &HashSet<String>,
     ) -> Option<ChartAction> {
         let rect = response.rect;
         let mesh = self.sunburst_mesh(rect);
@@ -276,6 +286,36 @@ impl ChartView {
                 .collect();
             painter.add(egui::Shape::closed_line(points, stroke));
         };
+
+        // Discard Pile marks: a veil and outline on marked segments, a thin
+        // outline on those that contain marked items.
+        if let Some(tree) = &self.tree {
+            let marks = self
+                .sunburst
+                .discard_pile_overlay(queued_ids, &HashSet::new(), tree);
+            let mut veil = egui::Mesh::default();
+            for segment in self.sunburst.rendered_segments() {
+                let role = marks.role_with_aggregate(
+                    segment.node_id.as_deref(),
+                    segment.is_aggregate.then_some(segment.container_node_id.as_str()),
+                );
+                match role {
+                    Some(
+                        DiscardPileVisualizationOverlayRole::QueuedRoot
+                        | DiscardPileVisualizationOverlayRole::QueuedDescendant,
+                    ) => {
+                        add_arc(&mut veil, segment, size, egui::Color32::from_black_alpha(150));
+                        outline(segment, egui::Stroke::new(1.5, PILE_COLOR));
+                    }
+                    Some(DiscardPileVisualizationOverlayRole::ContainsQueuedItem) => {
+                        outline(segment, egui::Stroke::new(1.0, PILE_COLOR));
+                    }
+                    _ => {}
+                }
+            }
+            veil.translate(rect.min.to_vec2());
+            painter.add(egui::Shape::mesh(veil));
+        }
 
         let ancestors: HashSet<String> = selected_id
             .map(|id| {
@@ -341,6 +381,7 @@ impl ChartView {
         painter: &egui::Painter,
         snapshot: &ScanSnapshot,
         selected_id: Option<&str>,
+        queued_ids: &HashSet<String>,
     ) -> Option<ChartAction> {
         let rect = response.rect;
         let frame = to_rect(rect);
@@ -363,6 +404,38 @@ impl ChartView {
                 let galley = painter.layout_no_wrap(segment.label.clone(), font.clone(), label_color);
                 let clip = painter.with_clip_rect(tile.shrink(2.0));
                 clip.galley(tile.min + egui::vec2(4.0, 2.0), galley, label_color);
+            }
+        }
+        if let Some(tree) = &self.tree {
+            let marks = self
+                .treemap
+                .discard_pile_overlay(queued_ids, &HashSet::new(), tree);
+            for segment in self.treemap.rendered_layout().segments() {
+                let tile = to_egui(display_rect(segment, frame));
+                let role = marks.role_with_aggregate(
+                    segment.node_id.as_deref(),
+                    segment.is_aggregate.then_some(segment.container_node_id.as_str()),
+                );
+                match role {
+                    Some(DiscardPileVisualizationOverlayRole::QueuedRoot) => {
+                        painter.rect_filled(tile, 2.0, egui::Color32::from_black_alpha(150));
+                        painter.rect_stroke(
+                            tile,
+                            2.0,
+                            egui::Stroke::new(2.0, PILE_COLOR),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    Some(DiscardPileVisualizationOverlayRole::ContainsQueuedItem) => {
+                        painter.rect_stroke(
+                            tile,
+                            2.0,
+                            egui::Stroke::new(1.0, PILE_COLOR),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
         if let Some(selected) = self.treemap.selected_segment(selected_id) {

@@ -389,7 +389,13 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - The inspector shows name and path, storage with share of parent and scan, APFS shared-storage notes, warnings, the summarized-folder note, the three largest children, and details.
   - The sidebar has Smart Locations (startup disk, home and its standard folders, Applications, other volumes, with "free of" capacity) and Recent Scans (newest first, at most 10, removable, saved in `preferences.json`). Choosing one scans it.
   - App scans use the Swift app's defaults (hidden files shown, auto-summarize on).
-- Next: the Discard Pile (sidebar target, marks, review, Trash flow), menus and keyboard shortcuts, Settings (which will edit the scan defaults), multi-selection in the inspector, and Go to Path.
+- Discard Pile:
+  - Add with ⇧⌘L, from a table row's context menu, or from the inspector; undo and redo with ⌘Z and ⇧⌘Z.
+  - Marked items leave the table, are veiled and outlined in both charts (folders containing them get a thin outline), and the inspector shows membership.
+  - The sidebar button shows "N items • size" and opens the review window: per-item removal, "Remove All Marks…", and "Move to Trash…" behind a "Move to Trash?" confirmation.
+  - Moving refuses the scan root, synthetic nodes and `TrashSafetyPolicy` roots, moves only top-level items through `radix_platform::move_to_trash`, drops their marks, and removes them from the snapshot.
+  - Tested under Xvfb on a scratch folder with a scratch Trash: both items landed in the Trash with correct `.trashinfo` records, and the chart and table updated.
+- Next: the reconciling rescan after a Trash move, Delete Permanently, drag to the Discard Pile, the cloud-storage confirmation, menus, Settings (which will edit the scan defaults), multi-selection in the inspector, and Go to Path.
 
 ### M7 macOS integration and release engineering (M–L)
 - Quick Look with arrow-key forwarding.

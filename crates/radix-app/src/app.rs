@@ -9,8 +9,9 @@ use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
 use crate::chart_view::{ChartAction, ChartKind, ChartView};
+use crate::discard_pile::{DiscardPile, PileEvent, TrashOutcome};
 use crate::file_table::{FileTable, TableAction};
-use crate::inspector::{Inspector, InspectorAction};
+use crate::inspector::{Inspector, InspectorAction, PileStatus};
 use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
 use crate::sidebar::{Sidebar, SidebarAction};
@@ -42,6 +43,7 @@ pub struct RadixApp {
     table: FileTable,
     inspector: Inspector,
     sidebar: Sidebar,
+    pile: DiscardPile,
     preferences: Preferences,
     preferences_path: Option<std::path::PathBuf>,
     /// The path of the target being scanned or explored.
@@ -80,6 +82,7 @@ impl RadixApp {
             table: FileTable::new(creation.egui_ctx.clone()),
             inspector: Inspector::default(),
             sidebar: Sidebar::new(),
+            pile: DiscardPile::default(),
             preferences: preferences_path
                 .as_deref()
                 .map(Preferences::load)
@@ -235,6 +238,23 @@ impl eframe::App for RadixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_scan();
         let ctx = ui.ctx().clone();
+        let mut actions: Vec<AppAction> = Vec::new();
+
+        // ⇧⌘L adds the selection to the Discard Pile; ⌘Z and ⇧⌘Z undo and
+        // redo Discard Pile changes.
+        let shortcut = |modifiers, key| egui::KeyboardShortcut::new(modifiers, key);
+        let command_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        ctx.input_mut(|input| {
+            if input.consume_shortcut(&shortcut(command_shift, egui::Key::L)) {
+                actions.push(AppAction::AddSelectionToPile);
+            }
+            if input.consume_shortcut(&shortcut(command_shift, egui::Key::Z)) {
+                actions.push(AppAction::RedoPile);
+            }
+            if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z)) {
+                actions.push(AppAction::UndoPile);
+            }
+        });
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -243,24 +263,90 @@ impl eframe::App for RadixApp {
         });
 
         let recent = self.preferences.available_recent_targets();
-        let sidebar_action = egui::Panel::left("sidebar")
+        let pile_summary = self
+            .loaded
+            .as_ref()
+            .map(|loaded| self.pile.summary_text(&loaded.snapshot));
+        let sidebar = &self.sidebar;
+        let active_path = self.active_path.as_deref();
+        if let Some(action) = egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(220.0)
             .size_range(180.0..=320.0)
-            .show(ui, |ui| {
-                self.sidebar.show(ui, &recent, self.active_path.as_deref())
-            })
-            .inner;
-        match sidebar_action {
-            Some(SidebarAction::Scan(target)) => self.start_scan(&ctx, target),
-            Some(SidebarAction::RemoveRecent(path)) => {
-                self.preferences.remove_recent_target(&path);
-                self.save_preferences();
-            }
-            None => {}
+            .show(ui, |ui| sidebar.show(ui, &recent, active_path, pile_summary))
+            .inner
+        {
+            actions.push(AppAction::Sidebar(action));
         }
 
-        let Some(loaded) = self.loaded.as_mut() else {
+        if let Some(loaded) = self.loaded.as_mut() {
+            let queued = self.pile.root_ids(&loaded.snapshot);
+            egui::Panel::top("location").show(ui, |ui| {
+                ui.add_space(2.0);
+                Self::breadcrumbs(loaded, ui);
+                ui.add_space(2.0);
+            });
+
+            let pile_status = loaded
+                .selected_id
+                .as_deref()
+                .and_then(|id| loaded.snapshot.tree_store.node_by_id(id))
+                .map(|node| PileStatus {
+                    membership: self.pile.membership(node, &loaded.snapshot),
+                    refusal: self.pile.refusal(node, &loaded.snapshot),
+                })
+                .unwrap_or_default();
+            let inspector = &mut self.inspector;
+            if let Some(action) = egui::Panel::right("inspector")
+                .resizable(true)
+                .default_size(330.0)
+                .size_range(300.0..=380.0)
+                .show(ui, |ui| {
+                    inspector.show(ui, &loaded.snapshot, loaded.selected_id.as_deref(), &pile_status)
+                })
+                .inner
+            {
+                actions.push(AppAction::Inspector(action));
+            }
+
+            let table = &mut self.table;
+            let chart = &mut self.chart;
+            egui::CentralPanel::default().show(ui, |ui| {
+                // Swift `WorkspaceSplitView`: the chart takes the top 56 %.
+                let table_height = ui.available_height() * (1.0 - WORKSPACE_TOP_FRACTION);
+                let table_action = egui::Panel::bottom("table")
+                    .resizable(true)
+                    .default_size(table_height)
+                    .min_size(160.0)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        table.show(
+                            ui,
+                            &loaded.snapshot,
+                            &loaded.focus_id,
+                            loaded.selected_id.as_deref(),
+                            &queued,
+                        )
+                    })
+                    .inner;
+                if let Some(action) = table_action {
+                    actions.push(AppAction::Table(action));
+                }
+                if let Some(action) = chart.show(
+                    ui,
+                    &loaded.snapshot,
+                    &loaded.focus_id,
+                    loaded.selected_id.as_deref(),
+                    &queued,
+                ) {
+                    actions.push(AppAction::Chart(action));
+                }
+            });
+
+            if let Some(PileEvent::Trashed(outcome)) = self.pile.show_review(&ctx, &loaded.snapshot) {
+                actions.push(AppAction::Trashed(outcome));
+            }
+        } else {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
                     ui.label(if self.scan.is_running() {
@@ -270,87 +356,151 @@ impl eframe::App for RadixApp {
                     });
                 });
             });
-            self.about(&ctx);
+        }
+        self.about(&ctx);
+
+        for action in actions {
+            self.apply(&ctx, action);
+        }
+    }
+}
+
+/// Something the user did, applied after the frame's panels are drawn.
+#[derive(Debug)]
+enum AppAction {
+    Sidebar(SidebarAction),
+    Inspector(InspectorAction),
+    Table(TableAction),
+    Chart(ChartAction),
+    Trashed(TrashOutcome),
+    AddSelectionToPile,
+    UndoPile,
+    RedoPile,
+}
+
+impl RadixApp {
+    fn add_to_pile(&mut self, node_id: &str) {
+        let Some(loaded) = &self.loaded else { return };
+        if let Some(node) = loaded.snapshot.tree_store.node_by_id(node_id).cloned() {
+            self.pile.add(&[node], &loaded.snapshot);
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, action: AppAction) {
+        match action {
+            AppAction::Sidebar(SidebarAction::Scan(target)) => self.start_scan(ctx, target),
+            AppAction::Sidebar(SidebarAction::RemoveRecent(path)) => {
+                self.preferences.remove_recent_target(&path);
+                self.save_preferences();
+            }
+            AppAction::Sidebar(SidebarAction::ReviewPile)
+            | AppAction::Inspector(InspectorAction::ReviewPile) => {
+                self.pile.shows_review = true;
+            }
+            AppAction::Inspector(InspectorAction::AddToPile(id))
+            | AppAction::Table(TableAction::AddToPile(id)) => {
+                self.add_to_pile(&id);
+            }
+            AppAction::Inspector(InspectorAction::RemoveFromPile(id)) => self.pile.remove(&id),
+            AppAction::AddSelectionToPile => {
+                if let Some(id) = self.loaded.as_ref().and_then(|loaded| loaded.selected_id.clone()) {
+                    self.add_to_pile(&id);
+                }
+            }
+            AppAction::UndoPile => {
+                self.pile.undo();
+            }
+            AppAction::RedoPile => {
+                self.pile.redo();
+            }
+            AppAction::Trashed(outcome) => self.apply_trash(&outcome),
+            AppAction::Inspector(action) => self.apply_navigation(Navigation::from_inspector(action)),
+            AppAction::Table(action) => self.apply_navigation(Navigation::from_table(action)),
+            AppAction::Chart(action) => self.apply_navigation(Navigation::from_chart(action)),
+        }
+    }
+
+    /// Removes the items now in the Trash from the snapshot (Swift
+    /// `replaceOptimisticTrashVisibility`, without the reconciling rescan).
+    fn apply_trash(&mut self, outcome: &TrashOutcome) {
+        let Some(loaded) = self.loaded.as_mut() else {
             return;
         };
+        let ids: Vec<&str> = outcome.moved.iter().map(|node| node.id.as_str()).collect();
+        if let Ok(Some(updated)) = loaded.snapshot.removing_nodes(&ids, || Ok(())) {
+            loaded.snapshot = Arc::new(updated);
+            if loaded.snapshot.tree_store.node_by_id(&loaded.focus_id).is_none() {
+                loaded.focus_id = loaded.snapshot.root().id.clone();
+            }
+            loaded.selected_id = None;
+            self.chart.reset();
+            self.table.reset();
+        }
+    }
 
-        egui::Panel::top("location").show(ui, |ui| {
-            ui.add_space(2.0);
-            Self::breadcrumbs(loaded, ui);
-            ui.add_space(2.0);
-        });
-
-        egui::Panel::right("inspector")
-            .resizable(true)
-            .default_size(330.0)
-            .size_range(300.0..=380.0)
-            .show(ui, |ui| {
-                match self
-                    .inspector
-                    .show(ui, &loaded.snapshot, loaded.selected_id.as_deref())
-                {
-                    Some(InspectorAction::Select(id)) => loaded.selected_id = Some(id),
-                    Some(InspectorAction::SelectAndFocus(id)) => {
-                        loaded.focus_id.clone_from(&id);
-                        loaded.selected_id = Some(id);
-                    }
-                    None => {}
+    fn apply_navigation(&mut self, navigation: Option<Navigation>) {
+        let (Some(loaded), Some(navigation)) = (self.loaded.as_mut(), navigation) else {
+            return;
+        };
+        let store = &loaded.snapshot.tree_store;
+        match navigation {
+            Navigation::Select(id) => loaded.selected_id = Some(id),
+            Navigation::Focus(id) => {
+                loaded.focus_id = id;
+                loaded.selected_id = None;
+            }
+            Navigation::SelectAndFocus(id) => {
+                loaded.focus_id.clone_from(&id);
+                loaded.selected_id = Some(id);
+            }
+            Navigation::Reveal(id) => {
+                if let Some(parent) = store.parent_id(&id) {
+                    loaded.focus_id = parent.to_owned();
                 }
-            });
-
-        let table = &mut self.table;
-        let chart = &mut self.chart;
-        egui::CentralPanel::default().show(ui, |ui| {
-            // Swift `WorkspaceSplitView`: the chart takes the top 56 %.
-            let table_height = ui.available_height() * (1.0 - WORKSPACE_TOP_FRACTION);
-            egui::Panel::bottom("table")
-                .resizable(true)
-                .default_size(table_height)
-                .min_size(160.0)
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    let action = table.show(
-                        ui,
-                        &loaded.snapshot,
-                        &loaded.focus_id,
-                        loaded.selected_id.as_deref(),
-                    );
-                    match action {
-                        Some(TableAction::Select(id)) => loaded.selected_id = Some(id),
-                        Some(TableAction::Focus(id)) => {
-                            loaded.focus_id = id;
-                            loaded.selected_id = None;
-                        }
-                        Some(TableAction::Reveal(id)) => {
-                            if let Some(parent) = loaded.snapshot.tree_store.parent_id(&id) {
-                                loaded.focus_id = parent.to_owned();
-                            }
-                            loaded.selected_id = Some(id);
-                        }
-                        None => {}
-                    }
-                });
-            let action = chart.show(
-                ui,
-                &loaded.snapshot,
-                &loaded.focus_id,
-                loaded.selected_id.as_deref(),
-            );
-            match action {
-                Some(ChartAction::Select(id)) => loaded.selected_id = Some(id),
-                Some(ChartAction::Focus(id)) => {
-                    loaded.focus_id = id;
+                loaded.selected_id = Some(id);
+            }
+            Navigation::FocusParent => {
+                if let Some(parent) = store.parent_id(&loaded.focus_id) {
+                    loaded.focus_id = parent.to_owned();
                     loaded.selected_id = None;
                 }
-                Some(ChartAction::FocusParent) => {
-                    if let Some(parent) = loaded.snapshot.tree_store.parent_id(&loaded.focus_id) {
-                        loaded.focus_id = parent.to_owned();
-                        loaded.selected_id = None;
-                    }
-                }
-                None => {}
             }
-        });
-        self.about(&ctx);
+        }
+    }
+}
+
+/// Selection and focus changes from any panel.
+enum Navigation {
+    Select(String),
+    Focus(String),
+    SelectAndFocus(String),
+    Reveal(String),
+    FocusParent,
+}
+
+impl Navigation {
+    fn from_inspector(action: InspectorAction) -> Option<Self> {
+        match action {
+            InspectorAction::Select(id) => Some(Self::Select(id)),
+            InspectorAction::SelectAndFocus(id) => Some(Self::SelectAndFocus(id)),
+            _ => None,
+        }
+    }
+
+    fn from_table(action: TableAction) -> Option<Self> {
+        match action {
+            TableAction::Select(id) => Some(Self::Select(id)),
+            TableAction::Focus(id) => Some(Self::Focus(id)),
+            TableAction::Reveal(id) => Some(Self::Reveal(id)),
+            TableAction::AddToPile(_) => None,
+        }
+    }
+
+    fn from_chart(action: ChartAction) -> Option<Self> {
+        Some(match action {
+            ChartAction::Select(id) => Self::Select(id),
+            ChartAction::Focus(id) => Self::Focus(id),
+            ChartAction::FocusParent => Self::FocusParent,
+        })
     }
 }

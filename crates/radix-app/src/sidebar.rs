@@ -16,6 +16,7 @@ use crate::prefs::StoredTarget;
 pub enum SidebarAction {
     Scan(ScanTarget),
     RemoveRecent(String),
+    ReviewPile,
 }
 
 /// A row: the target and its subtitle (path, or a volume's free space).
@@ -109,8 +110,22 @@ impl Sidebar {
         ui: &mut egui::Ui,
         recent: &[StoredTarget],
         active_path: Option<&str>,
+        pile_summary: Option<Option<String>>,
     ) -> Option<SidebarAction> {
         let mut action = None;
+        // Swift `DiscardPileSidebarButton`, shown once there is a scan.
+        if let Some(summary) = pile_summary {
+            egui::Panel::bottom("discard-pile").show(ui, |ui| {
+                ui.add_space(6.0);
+                let subtitle = summary.unwrap_or_else(|| "Empty".to_owned());
+                let text = format!("Discard Pile\n{subtitle}");
+                let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 40.0));
+                if ui.add(button).on_hover_text("Review the Discard Pile").clicked() {
+                    action = Some(SidebarAction::ReviewPile);
+                }
+                ui.add_space(6.0);
+            });
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Smart Locations").small().strong().weak());

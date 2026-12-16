@@ -10,6 +10,7 @@
 pub mod color;
 pub mod geometry;
 pub mod grouping;
+pub mod loader;
 pub mod overlay;
 pub mod source;
 pub mod spatial;

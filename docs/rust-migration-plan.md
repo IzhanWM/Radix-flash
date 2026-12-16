@@ -376,6 +376,15 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 - Drag in (folders, `.radixscan` files), drag out (with a reconciliation rescan), and opening `.radixscan` files from Finder.
 - Exit: every `verify-radix` recipe passes on the Rust app.
 
+**Progress:**
+- First slice running (checked with screenshots under Xvfb on Linux, wgpu on Mesa lavapipe):
+  - `radix-flash [PATH]` scans on a worker thread with a live progress bar and Stop (`scan.rs`).
+  - The disk map lays out on background threads through `radix_charts::loader` and switches between sunburst and treemap. The sunburst is drawn from a mesh cached per layout and size; the treemap draws labelled tiles.
+  - Hover outlines and tooltips (the treemap uses `TreemapTooltipContent`); click selects; double-click drills into a folder; clicking the sunburst's centre goes up.
+  - Breadcrumbs, a summary line, and a virtualised table of the focused folder (name, size, share, kind) that selects and drills in too.
+  - An About window with the build and GPU report from M0.
+- Next: the sidebar (Smart Locations, Recents, Discard Pile), the inspector, search and filters, menus and shortcuts, settings, then the remaining features above.
+
 ### M7 macOS integration and release engineering (M–L)
 - Quick Look with arrow-key forwarding.
 - Full Disk Access detection and the permission advisor.

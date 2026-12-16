@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use eframe::egui;
 use radix_core::format;
-use radix_core::labels::item_kind;
 use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::{ScanOptions, ScanSnapshot};
 
 use crate::chart_view::{ChartKind, ChartView};
+use crate::file_table::{FileTable, TableAction};
 use crate::scan::{ScanController, ScanOutcome, scan_target};
 
 /// A finished scan being explored.
@@ -33,6 +33,7 @@ pub struct RadixApp {
     scan: ScanController,
     loaded: Option<Loaded>,
     chart: ChartView,
+    table: FileTable,
     status: Option<String>,
     renderer: String,
     show_about: bool,
@@ -63,6 +64,7 @@ impl RadixApp {
             scan: ScanController::default(),
             loaded: None,
             chart: ChartView::new(creation.egui_ctx.clone()),
+            table: FileTable::new(creation.egui_ctx.clone()),
             status: None,
             renderer,
             show_about: false,
@@ -96,6 +98,7 @@ impl RadixApp {
                     selected_id: None,
                 });
                 self.chart.reset();
+                self.table.reset();
             }
             Some(ScanOutcome::Cancelled) => self.status = Some("Scan stopped.".to_owned()),
             Some(ScanOutcome::Failed(message)) => self.status = Some(format!("Scan failed: {message}")),
@@ -177,60 +180,6 @@ impl RadixApp {
         );
     }
 
-    fn table(loaded: &mut Loaded, ui: &mut egui::Ui) {
-        let focus = loaded.focus().clone();
-        let children: Vec<FileNodeRecord> = loaded
-            .snapshot
-            .tree_store
-            .children(Some(&focus.id))
-            .into_iter()
-            .cloned()
-            .collect();
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-        egui_extras::TableBuilder::new(ui)
-            .striped(true)
-            .sense(egui::Sense::click())
-            .column(egui_extras::Column::remainder().at_least(160.0).clip(true))
-            .column(egui_extras::Column::auto().at_least(80.0))
-            .column(egui_extras::Column::auto().at_least(56.0))
-            .column(egui_extras::Column::auto().at_least(80.0))
-            .header(row_height, |mut header| {
-                for title in ["Name", "Size", "%", "Kind"] {
-                    header.col(|ui| {
-                        ui.strong(title);
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(row_height, children.len(), |mut row| {
-                    let child = &children[row.index()];
-                    row.set_selected(loaded.selected_id.as_deref() == Some(child.id.as_str()));
-                    row.col(|ui| {
-                        ui.label(&child.name);
-                    });
-                    row.col(|ui| {
-                        ui.label(format::size(child.allocated_size));
-                    });
-                    row.col(|ui| {
-                        ui.label(
-                            format::percentage(child.allocated_size, focus.allocated_size)
-                                .unwrap_or_default(),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.label(item_kind(child));
-                    });
-                    let response = row.response();
-                    if response.double_clicked() && child.is_directory {
-                        loaded.focus_id = child.id.clone();
-                        loaded.selected_id = None;
-                    } else if response.clicked() {
-                        loaded.selected_id = Some(child.id.clone());
-                    }
-                });
-            });
-    }
-
     fn about(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
         egui::Window::new("About Radix Flash")
@@ -283,11 +232,33 @@ impl eframe::App for RadixApp {
             ui.add_space(2.0);
         });
 
+        let table = &mut self.table;
         egui::Panel::right("table")
             .resizable(true)
-            .default_size(520.0)
-            .min_size(320.0)
-            .show(ui, |ui| Self::table(loaded, ui));
+            .default_size(560.0)
+            .min_size(360.0)
+            .show(ui, |ui| {
+                let action = table.show(
+                    ui,
+                    &loaded.snapshot,
+                    &loaded.focus_id,
+                    loaded.selected_id.as_deref(),
+                );
+                match action {
+                    Some(TableAction::Select(id)) => loaded.selected_id = Some(id),
+                    Some(TableAction::Focus(id)) => {
+                        loaded.focus_id = id;
+                        loaded.selected_id = None;
+                    }
+                    Some(TableAction::Reveal(id)) => {
+                        if let Some(parent) = loaded.snapshot.tree_store.parent_id(&id) {
+                            loaded.focus_id = parent.to_owned();
+                        }
+                        loaded.selected_id = Some(id);
+                    }
+                    None => {}
+                }
+            });
 
         egui::CentralPanel::default().show(ui, |ui| {
             let action = self.chart.show(

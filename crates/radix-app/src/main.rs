@@ -7,6 +7,7 @@
 mod app;
 mod build_info;
 mod chart_view;
+mod file_table;
 mod scan;
 
 use eframe::egui;

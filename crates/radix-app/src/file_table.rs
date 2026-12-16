@@ -1,0 +1,359 @@
+//! The file table (Swift `FileBrowserTableView` and its search bar): the
+//! focused folder's contents, or whole-scan search results, filtered by
+//! text and kind and sorted by any column.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use radix_charts::loader::{ChartLayoutError, ChartLayoutLoader};
+use radix_core::browser::{
+    FileBrowserQuery, FileNodeTableComparator, FileSearchService, ItemKindFilter, SortField, SortOrder,
+    filtered_and_sorted_current_contents,
+};
+use radix_core::format;
+use radix_core::labels::item_kind;
+use radix_core::record::FileNodeRecord;
+use radix_core::snapshot::ScanSnapshot;
+
+/// Swift `FileBrowserModel.searchDebounceDuration`.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
+
+/// Where the search looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    CurrentFolder,
+    EntireScan,
+}
+
+/// What the user did in the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableAction {
+    Select(String),
+    Focus(String),
+    /// Show an item from the search results in its folder.
+    Reveal(String),
+}
+
+/// What the rows were computed for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowsKey {
+    snapshot_id: u128,
+    focus_id: String,
+    query: FileBrowserQuery,
+    scope: SearchScope,
+    sort: Vec<FileNodeTableComparator>,
+}
+
+pub struct FileTable {
+    query: FileBrowserQuery,
+    scope: SearchScope,
+    sort: Vec<FileNodeTableComparator>,
+    rows: Vec<FileNodeRecord>,
+    rows_key: Option<RowsKey>,
+    /// A whole-scan search waiting for typing to pause.
+    pending_search: Option<(RowsKey, Instant)>,
+    /// The whole-scan search running in the background, and its key.
+    search: ChartLayoutLoader<Vec<FileNodeRecord>>,
+    searching: Option<RowsKey>,
+    search_service: Arc<Mutex<FileSearchService>>,
+}
+
+impl std::fmt::Debug for FileTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileTable")
+            .field("query", &self.query)
+            .field("scope", &self.scope)
+            .field("rows", &self.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileTable {
+    pub fn new(ctx: egui::Context) -> Self {
+        Self {
+            query: FileBrowserQuery::default(),
+            scope: SearchScope::CurrentFolder,
+            sort: vec![FileNodeTableComparator::with_order(
+                SortField::AllocatedSize,
+                SortOrder::Reverse,
+            )],
+            rows: Vec::new(),
+            rows_key: None,
+            pending_search: None,
+            search: ChartLayoutLoader::new().with_notify(move || ctx.request_repaint()),
+            searching: None,
+            search_service: Arc::new(Mutex::new(FileSearchService::new())),
+        }
+    }
+
+    /// Forgets the previous scan's rows and search index.
+    pub fn reset(&mut self) {
+        self.rows.clear();
+        self.rows_key = None;
+        self.pending_search = None;
+        self.search.cancel_current();
+        self.searching = None;
+        if let Ok(mut service) = self.search_service.lock() {
+            service.prune_indexes(None);
+        }
+    }
+
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query.text)
+                    .hint_text("Search")
+                    .desired_width(200.0),
+            );
+            egui::ComboBox::from_id_salt("kind-filter")
+                .selected_text(match self.query.item_kind {
+                    None => "Any Kind",
+                    Some(ItemKindFilter::File) => "Files",
+                    Some(ItemKindFilter::Folder) => "Folders",
+                    Some(ItemKindFilter::Package) => "Packages",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.query.item_kind, None, "Any Kind");
+                    ui.selectable_value(&mut self.query.item_kind, Some(ItemKindFilter::File), "Files");
+                    ui.selectable_value(&mut self.query.item_kind, Some(ItemKindFilter::Folder), "Folders");
+                    ui.selectable_value(
+                        &mut self.query.item_kind,
+                        Some(ItemKindFilter::Package),
+                        "Packages",
+                    );
+                });
+            ui.selectable_value(&mut self.scope, SearchScope::CurrentFolder, "This Folder");
+            ui.selectable_value(&mut self.scope, SearchScope::EntireScan, "Entire Scan");
+            if self.query.is_active() && ui.small_button("Clear").clicked() {
+                self.query = FileBrowserQuery::default();
+            }
+        });
+    }
+
+    /// Recomputes the rows when the folder, query, scope or sort changed.
+    fn update_rows(&mut self, ui: &egui::Ui, snapshot: &Arc<ScanSnapshot>, focus_id: &str) {
+        let key = RowsKey {
+            snapshot_id: snapshot.id,
+            focus_id: focus_id.to_owned(),
+            query: self.query.clone(),
+            scope: if self.query.is_active() {
+                self.scope
+            } else {
+                SearchScope::CurrentFolder
+            },
+            sort: self.sort.clone(),
+        };
+
+        if let Some(outcome) = self.search.poll()
+            && let Some(searched) = self.searching.take()
+            && let radix_charts::loader::ChartLayoutOutcome::Success(rows) = outcome
+        {
+            self.rows = rows;
+            self.rows_key = Some(searched);
+        }
+        if self.rows_key.as_ref() == Some(&key) || self.searching.as_ref() == Some(&key) {
+            return;
+        }
+
+        if key.scope == SearchScope::CurrentFolder {
+            self.pending_search = None;
+            self.search.cancel_current();
+            self.searching = None;
+            let children: Vec<FileNodeRecord> = snapshot
+                .tree_store
+                .children(Some(focus_id))
+                .into_iter()
+                .cloned()
+                .collect();
+            if let Ok(rows) = filtered_and_sorted_current_contents(
+                children,
+                &key.query,
+                &key.sort,
+                Some(&snapshot.tree_store),
+                || Ok(()),
+            ) {
+                self.rows = rows;
+                self.rows_key = Some(key);
+            }
+            return;
+        }
+
+        // Whole-scan search: wait for typing to pause, then search in the
+        // background (Swift debounces text queries by 180 ms).
+        let now = Instant::now();
+        let ready_at = match &self.pending_search {
+            Some((pending, ready_at)) if *pending == key => *ready_at,
+            _ => {
+                let delay = if key.query.has_text() {
+                    SEARCH_DEBOUNCE
+                } else {
+                    Duration::ZERO
+                };
+                self.pending_search = Some((key.clone(), now + delay));
+                now + delay
+            }
+        };
+        if now < ready_at {
+            ui.ctx().request_repaint_after(ready_at - now);
+            return;
+        }
+        self.pending_search = None;
+        let snapshot = Arc::clone(snapshot);
+        let service = Arc::clone(&self.search_service);
+        let query = key.query.clone();
+        let sort = key.sort.clone();
+        self.search.start(move |check| {
+            let mut service = service
+                .lock()
+                .map_err(|_| ChartLayoutError::Failed("search unavailable".to_owned()))?;
+            Ok(service.search(
+                snapshot.id,
+                &snapshot.tree_store,
+                &query,
+                &sort,
+                &HashSet::new(),
+                check,
+            )?)
+        });
+        self.searching = Some(key);
+    }
+
+    fn toggle_sort(&mut self, field: SortField) {
+        let order = match self.sort.first() {
+            Some(current) if current.field == field => match current.order {
+                SortOrder::Forward => SortOrder::Reverse,
+                SortOrder::Reverse => SortOrder::Forward,
+            },
+            // Sizes, counts and dates read best largest or newest first.
+            _ if matches!(field, SortField::Name | SortField::ItemKind) => SortOrder::Forward,
+            _ => SortOrder::Reverse,
+        };
+        self.sort = vec![FileNodeTableComparator::with_order(field, order)];
+    }
+
+    /// Draws the search bar and table; returns what the user did.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Arc<ScanSnapshot>,
+        focus_id: &str,
+        selected_id: Option<&str>,
+    ) -> Option<TableAction> {
+        self.search_bar(ui);
+        self.update_rows(ui, snapshot, focus_id);
+        let is_search = self.query.is_active() && self.scope == SearchScope::EntireScan;
+        if self.searching.is_some() || self.pending_search.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching…");
+            });
+        } else if self.query.is_active() {
+            ui.label(egui::RichText::new(format!("{} matches", self.rows.len())).weak());
+        }
+
+        let mut action = None;
+        let row_height =
+            ui.text_style_height(&egui::TextStyle::Body) * if is_search { 2.2 } else { 1.0 } + 6.0;
+        let columns = [
+            ("Name", SortField::Name),
+            ("Allocated", SortField::AllocatedSize),
+            ("Kind", SortField::ItemKind),
+            ("Files", SortField::DescendantFileCount),
+            ("Modified", SortField::LastModified),
+        ];
+        let sort = self.sort.first().copied();
+        let mut clicked_header = None;
+        let rows = &self.rows;
+        let store = &snapshot.tree_store;
+        let header_height = ui_header_height(ui);
+        egui_extras::TableBuilder::new(ui)
+            .striped(true)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(egui_extras::Column::remainder().at_least(160.0).clip(true))
+            .column(egui_extras::Column::auto().at_least(72.0))
+            .column(egui_extras::Column::auto().at_least(64.0))
+            .column(egui_extras::Column::auto().at_least(48.0))
+            .column(egui_extras::Column::auto().at_least(150.0))
+            .header(header_height, |mut header| {
+                for (title, field) in columns {
+                    header.col(|ui| {
+                        let arrow = match sort {
+                            Some(current) if current.field == field => match current.order {
+                                SortOrder::Forward => " ▲",
+                                SortOrder::Reverse => " ▼",
+                            },
+                            _ => "",
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(format!("{title}{arrow}")).strong())
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            clicked_header = Some(field);
+                        }
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_height, rows.len(), |mut row| {
+                    let node = &rows[row.index()];
+                    row.set_selected(selected_id == Some(node.id.as_str()));
+                    row.col(|ui| {
+                        if is_search {
+                            ui.vertical(|ui| {
+                                cell(ui, &node.name);
+                                let parent = store.parent_id(&node.id).unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(parent).small().weak()).truncate(),
+                                );
+                            });
+                        } else {
+                            cell(ui, &node.name);
+                        }
+                    });
+                    row.col(|ui| {
+                        cell(ui, &format::size(node.allocated_size));
+                    });
+                    row.col(|ui| {
+                        cell(ui, item_kind(node));
+                    });
+                    row.col(|ui| {
+                        if node.is_directory {
+                            cell(ui, &node.descendant_file_count.to_string());
+                        }
+                    });
+                    row.col(|ui| {
+                        if node.last_modified.is_some() {
+                            cell(ui, &format::date(node.last_modified));
+                        }
+                    });
+                    let response = row.response();
+                    if response.double_clicked() && node.is_directory {
+                        action = Some(TableAction::Focus(node.id.clone()));
+                    } else if response.double_clicked() && is_search {
+                        action = Some(TableAction::Reveal(node.id.clone()));
+                    } else if response.clicked() {
+                        action = Some(TableAction::Select(node.id.clone()));
+                    }
+                });
+            });
+        if let Some(field) = clicked_header {
+            self.toggle_sort(field);
+        }
+        action
+    }
+}
+
+/// A one-line cell that truncates instead of wrapping.
+fn cell(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(text).truncate());
+}
+
+fn ui_header_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body) + 8.0
+}

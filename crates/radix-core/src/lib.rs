@@ -29,6 +29,7 @@ pub mod sort;
 pub mod stats;
 pub mod store;
 pub mod text;
+pub mod trash;
 pub mod tree;
 pub mod volume;
 

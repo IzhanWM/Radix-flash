@@ -64,16 +64,27 @@ pub fn fallback_entries() -> Vec<FirmlinkEntry> {
 /// is missing or lists none.
 pub fn system_entries() -> &'static [FirmlinkEntry] {
     static ENTRIES: OnceLock<Vec<FirmlinkEntry>> = OnceLock::new();
-    ENTRIES.get_or_init(|| {
-        let entries = std::fs::read_to_string(FIRMLINK_FILE_PATH)
-            .map(|contents| parse_firmlink_entries(&contents))
-            .unwrap_or_default();
-        if entries.is_empty() {
-            fallback_entries()
-        } else {
-            entries
-        }
-    })
+    ENTRIES.get_or_init(|| entries_from_file(std::path::Path::new(FIRMLINK_FILE_PATH)))
+}
+
+/// Swift `entriesFromFirmlinkFile(at:)`: the file's entries, or the fallback
+/// list when it is missing, unreadable, not UTF-8 or lists none.
+#[must_use]
+pub fn entries_from_file(path: &std::path::Path) -> Vec<FirmlinkEntry> {
+    let entries = std::fs::read_to_string(path)
+        .map(|contents| parse_firmlink_entries(&contents))
+        .unwrap_or_default();
+    if entries.is_empty() {
+        fallback_entries()
+    } else {
+        entries
+    }
+}
+
+/// Swift `dataVolumePath(forRelativePath:)`, for the Trash policy.
+#[must_use]
+pub fn data_volume_path_for(relative_path: &str) -> Option<String> {
+    data_volume_path(relative_path)
 }
 
 /// Swift `TrashSafetyPolicy.parseFirmlinkEntries(_:)`.

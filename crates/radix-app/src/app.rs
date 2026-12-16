@@ -8,12 +8,13 @@ use radix_core::format;
 use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
-use crate::chart_view::{ChartAction, ChartKind, ChartView};
+use crate::chart_view::{ChartAction, ChartKind, ChartSettings, ChartView};
 use crate::discard_pile::{DiscardPile, PileEvent, TrashOutcome};
 use crate::file_table::{FileTable, TableAction};
 use crate::inspector::{Inspector, InspectorAction, PileStatus};
 use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
+use crate::settings::{SettingsWindow, theme_preference};
 use crate::sidebar::{Sidebar, SidebarAction};
 
 /// Swift `WorkspaceSplitView`'s default share for the disk map.
@@ -45,6 +46,7 @@ pub struct RadixApp {
     sidebar: Sidebar,
     pile: DiscardPile,
     preferences: Preferences,
+    settings: SettingsWindow,
     preferences_path: Option<std::path::PathBuf>,
     /// The path of the target being scanned or explored.
     active_path: Option<String>,
@@ -74,19 +76,25 @@ impl RadixApp {
         let default_path =
             std::env::home_dir().map_or_else(|| "/".to_owned(), |home| home.display().to_string());
         let preferences_path = Preferences::default_path();
+        let preferences = preferences_path
+            .as_deref()
+            .map(Preferences::load)
+            .unwrap_or_default();
+        creation
+            .egui_ctx
+            .set_theme(theme_preference(preferences.appearance));
+        let chart_settings = chart_settings(&preferences);
         let mut app = Self {
             path_input: initial_path.clone().unwrap_or(default_path),
             scan: ScanController::default(),
             loaded: None,
-            chart: ChartView::new(creation.egui_ctx.clone()),
+            chart: ChartView::new(creation.egui_ctx.clone(), chart_settings),
             table: FileTable::new(creation.egui_ctx.clone()),
             inspector: Inspector::default(),
             sidebar: Sidebar::new(),
             pile: DiscardPile::default(),
-            preferences: preferences_path
-                .as_deref()
-                .map(Preferences::load)
-                .unwrap_or_default(),
+            preferences,
+            settings: SettingsWindow::default(),
             preferences_path,
             active_path: None,
             status: None,
@@ -161,6 +169,9 @@ impl RadixApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("About").clicked() {
                     self.show_about = !self.show_about;
+                }
+                if ui.button("Settings").on_hover_text("⌘,").clicked() {
+                    self.settings.is_open = !self.settings.is_open;
                 }
             });
         });
@@ -253,6 +264,9 @@ impl eframe::App for RadixApp {
             }
             if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z)) {
                 actions.push(AppAction::UndoPile);
+            }
+            if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+                actions.push(AppAction::ToggleSettings);
             }
         });
 
@@ -358,10 +372,21 @@ impl eframe::App for RadixApp {
             });
         }
         self.about(&ctx);
+        if self.settings.show(&ctx, &mut self.preferences) {
+            actions.push(AppAction::SettingsChanged);
+        }
 
         for action in actions {
             self.apply(&ctx, action);
         }
+    }
+}
+
+/// The disk map settings from the preferences.
+const fn chart_settings(preferences: &Preferences) -> ChartSettings {
+    ChartSettings {
+        max_rendered_depth: preferences.scan.max_rendered_depth,
+        show_free_space: preferences.scan.show_free_space,
     }
 }
 
@@ -376,6 +401,8 @@ enum AppAction {
     AddSelectionToPile,
     UndoPile,
     RedoPile,
+    ToggleSettings,
+    SettingsChanged,
 }
 
 impl RadixApp {
@@ -414,6 +441,12 @@ impl RadixApp {
                 self.pile.redo();
             }
             AppAction::Trashed(outcome) => self.apply_trash(&outcome),
+            AppAction::ToggleSettings => self.settings.is_open = !self.settings.is_open,
+            AppAction::SettingsChanged => {
+                self.save_preferences();
+                ctx.set_theme(theme_preference(self.preferences.appearance));
+                self.chart.set_settings(chart_settings(&self.preferences));
+            }
             AppAction::Inspector(action) => self.apply_navigation(Navigation::from_inspector(action)),
             AppAction::Table(action) => self.apply_navigation(Navigation::from_table(action)),
             AppAction::Chart(action) => self.apply_navigation(Navigation::from_chart(action)),

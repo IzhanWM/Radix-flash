@@ -11,7 +11,9 @@ use radix_charts::color::ColorComponents;
 use radix_charts::geometry::{Point, Rect, Size};
 use radix_charts::loader::{ChartLayoutError, ChartLayoutLoader, ChartLayoutPipeline};
 use radix_charts::overlay::DiscardPileVisualizationOverlayRole;
-use radix_charts::source::{DiskMapTreeReading, DiskMapTreeStore};
+use radix_charts::source::{
+    DiskMapTreeReading, DiskMapTreeStore, is_free_space_node_id, visualization_input,
+};
 use radix_charts::sunburst::{self, SunburstSegment};
 use radix_charts::sunburst_model::{SunburstChartModel, SunburstSelectionRole};
 use radix_charts::tooltip::TreemapTooltipContent;
@@ -23,8 +25,12 @@ use radix_core::snapshot::ScanSnapshot;
 /// The Discard Pile's mark colour.
 const PILE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 149, 0);
 
-/// Swift's default `maxRenderedDepth`.
-const MAX_RENDERED_DEPTH: usize = 6;
+/// What the disk map draws (Settings > Disk Maps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChartSettings {
+    pub max_rendered_depth: usize,
+    pub show_free_space: bool,
+}
 /// Treemap layouts are redone when the chart size changes by this much.
 const TREEMAP_SIZE_STEP: f32 = 8.0;
 /// Angular step of the tessellated sunburst arcs, in radians.
@@ -66,6 +72,7 @@ pub struct ChartView {
     /// The sunburst mesh, keyed by the model's layout version and the size.
     sunburst_mesh: Option<(MeshKey, Arc<egui::Mesh>)>,
     tree: Option<DiskMapTreeStore>,
+    settings: ChartSettings,
 }
 
 impl std::fmt::Debug for ChartView {
@@ -101,7 +108,7 @@ fn to_egui(rect: Rect) -> egui::Rect {
 }
 
 impl ChartView {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new(ctx: egui::Context, settings: ChartSettings) -> Self {
         let sunburst_ctx = ctx.clone();
         Self {
             kind: ChartKind::Sunburst,
@@ -116,6 +123,7 @@ impl ChartView {
             requested_layout_id: None,
             sunburst_mesh: None,
             tree: None,
+            settings,
         }
     }
 
@@ -130,8 +138,18 @@ impl ChartView {
         self.tree = None;
     }
 
+    /// Changes what is drawn; the next frame lays out again.
+    pub fn set_settings(&mut self, settings: ChartSettings) {
+        self.settings = settings;
+    }
+
     fn layout_id(&self, snapshot: &ScanSnapshot, focus_id: &str, size: egui::Vec2) -> String {
-        let base = format!("{:032X}|{focus_id}|{MAX_RENDERED_DEPTH}", snapshot.id);
+        let base = format!(
+            "{:032X}|{focus_id}|{}|free-space:{}",
+            snapshot.id,
+            self.settings.max_rendered_depth,
+            u8::from(self.settings.show_free_space)
+        );
         match self.kind {
             ChartKind::Sunburst => format!("sunburst|{base}"),
             ChartKind::Treemap => {
@@ -143,21 +161,22 @@ impl ChartView {
     }
 
     fn request_layout(&mut self, snapshot: &ScanSnapshot, focus_id: &str, size: egui::Vec2, layout_id: &str) {
-        let tree = self
-            .tree
-            .get_or_insert_with(|| DiskMapTreeStore::new(snapshot.tree_store.clone()))
-            .clone();
+        // Swift `DiskMapFreeSpaceVisualization.input`: a volume's root can show
+        // the free space recorded at scan time beside what was scanned.
+        let focus = snapshot
+            .tree_store
+            .node_by_id(focus_id)
+            .unwrap_or_else(|| snapshot.root());
+        let input = visualization_input(snapshot, focus, self.settings.show_free_space);
+        let tree = input.tree_store.clone();
+        self.tree = Some(input.tree_store);
+        let depth = self.settings.max_rendered_depth;
+        let focus_id = input.root_node.id.as_str();
         let root_id = focus_id.to_owned();
         match self.kind {
             ChartKind::Sunburst => self.sunburst_pipeline.load(layout_id, move |check| {
-                sunburst::segments(
-                    &tree,
-                    &root_id,
-                    MAX_RENDERED_DEPTH,
-                    sunburst::DEFAULT_MINIMUM_ANGLE,
-                    check,
-                )
-                .map_err(ChartLayoutError::from)
+                sunburst::segments(&tree, &root_id, depth, sunburst::DEFAULT_MINIMUM_ANGLE, check)
+                    .map_err(ChartLayoutError::from)
             }),
             ChartKind::Treemap => {
                 let size = Size::new(f64::from(size.x), f64::from(size.y));
@@ -165,7 +184,7 @@ impl ChartView {
                     let segments = treemap::segments(
                         &tree,
                         &root_id,
-                        MAX_RENDERED_DEPTH,
+                        depth,
                         size,
                         treemap::DEFAULT_MINIMUM_TILE_AREA,
                         &mut *check,
@@ -525,7 +544,8 @@ fn click_action(
     if in_center && response.clicked() {
         return Some(ChartAction::FocusParent);
     }
-    let node_id = node_id?;
+    // Free space is drawn but is not an item to select or open.
+    let node_id = node_id.filter(|id| !is_free_space_node_id(Some(id)))?;
     if response.double_clicked() {
         let is_directory = snapshot
             .tree_store

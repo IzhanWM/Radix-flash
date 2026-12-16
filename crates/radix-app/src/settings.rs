@@ -1,0 +1,206 @@
+//! The Settings window (Swift `SettingsView`): Scanning, Disk Maps and
+//! General. Changes are saved at once; scan options apply from the next scan.
+
+use eframe::egui;
+use radix_core::exclusion::COMMON_PRESET_PATTERNS;
+
+use crate::prefs::{Appearance, Preferences, ScanSettings};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Scanning,
+    DiskMaps,
+    General,
+}
+
+#[derive(Debug, Default)]
+pub struct SettingsWindow {
+    pub is_open: bool,
+    tab: Tab,
+    new_pattern: String,
+    confirming_reset: bool,
+}
+
+/// Swift `SettingsToggle`: a switch with a line of explanation.
+fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str, detail: &str) -> bool {
+    let changed = ui.checkbox(value, title).changed();
+    ui.indent(title, |ui| {
+        ui.label(egui::RichText::new(detail).small().weak());
+    });
+    ui.add_space(4.0);
+    changed
+}
+
+impl SettingsWindow {
+    /// Draws the window; `true` when a setting changed.
+    pub fn show(&mut self, ctx: &egui::Context, preferences: &mut Preferences) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        let mut open = true;
+        let mut changed = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Scanning, "Scanning");
+                    ui.selectable_value(&mut self.tab, Tab::DiskMaps, "Disk Maps");
+                    ui.selectable_value(&mut self.tab, Tab::General, "General");
+                });
+                ui.separator();
+                changed = match self.tab {
+                    Tab::Scanning => self.scanning(ui, &mut preferences.scan),
+                    Tab::DiskMaps => Self::disk_maps(ui, &mut preferences.scan),
+                    Tab::General => self.general(ui, preferences),
+                };
+            });
+        if !open {
+            self.is_open = false;
+        }
+        changed
+    }
+
+    fn scanning(&mut self, ui: &mut egui::Ui, scan: &mut ScanSettings) -> bool {
+        let mut changed = false;
+        ui.strong("Scan Options");
+        changed |= toggle(
+            ui,
+            &mut scan.include_hidden_files,
+            "Include hidden files",
+            "Include dotfiles and hidden folders. Volume scans always include them.",
+        );
+        changed |= toggle(
+            ui,
+            &mut scan.expand_packages,
+            "Expand packages",
+            "Explore app bundles and other packages as folders.",
+        );
+        changed |= toggle(
+            ui,
+            &mut scan.summarize_large_folders,
+            "Summarize large folders",
+            "Group folders with thousands of tiny files.",
+        );
+        ui.add_space(6.0);
+        ui.strong("Exclusions");
+        changed |= toggle(
+            ui,
+            &mut scan.use_exclusions,
+            "Use exclusions",
+            "Skip matching files and folders when scanning.",
+        );
+        // Swift `ExclusionPatternsEditor`.
+        ui.add_enabled_ui(scan.use_exclusions, |ui| {
+            let mut removed = None;
+            for (index, pattern) in scan.exclusion_patterns.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("−").on_hover_text("Remove Pattern").clicked() {
+                        removed = Some(index);
+                    }
+                    ui.monospace(pattern);
+                });
+            }
+            if let Some(index) = removed {
+                scan.exclusion_patterns.remove(index);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_pattern)
+                        .hint_text("Pattern, such as node_modules"),
+                );
+                let pattern = self.new_pattern.trim().to_owned();
+                if ui
+                    .add_enabled(!pattern.is_empty(), egui::Button::new("Add Pattern"))
+                    .clicked()
+                    && !scan.exclusion_patterns.contains(&pattern)
+                {
+                    scan.exclusion_patterns.push(pattern);
+                    self.new_pattern.clear();
+                    changed = true;
+                }
+            });
+            if ui.small_button("Restore Common Patterns").clicked() {
+                scan.exclusion_patterns = COMMON_PRESET_PATTERNS
+                    .iter()
+                    .map(|pattern| (*pattern).to_owned())
+                    .collect();
+                changed = true;
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Scan options apply to the next scan.")
+                .small()
+                .weak(),
+        );
+        changed
+    }
+
+    fn disk_maps(ui: &mut egui::Ui, scan: &mut ScanSettings) -> bool {
+        let mut changed = false;
+        ui.strong("Display");
+        egui::ComboBox::from_label("Detail depth")
+            .selected_text(format!("{} levels", scan.max_rendered_depth))
+            .show_ui(ui, |ui| {
+                for depth in 3..=10 {
+                    changed |= ui
+                        .selectable_value(&mut scan.max_rendered_depth, depth, format!("{depth} levels"))
+                        .changed();
+                }
+            });
+        ui.add_space(4.0);
+        changed |= ui
+            .checkbox(&mut scan.show_free_space, "Show free space in volume scans")
+            .changed();
+        changed
+    }
+
+    fn general(&mut self, ui: &mut egui::Ui, preferences: &mut Preferences) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Appearance");
+            for (value, title) in [
+                (Appearance::System, "System"),
+                (Appearance::Light, "Light"),
+                (Appearance::Dark, "Dark"),
+            ] {
+                changed |= ui
+                    .selectable_value(&mut preferences.appearance, value, title)
+                    .changed();
+            }
+        });
+        ui.add_space(10.0);
+        if self.confirming_reset {
+            ui.label("Reset all settings to their defaults? Recent scans are kept.");
+            ui.horizontal(|ui| {
+                if ui.button("Reset Settings").clicked() {
+                    preferences.scan = ScanSettings::default();
+                    preferences.appearance = Appearance::default();
+                    self.confirming_reset = false;
+                    changed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirming_reset = false;
+                }
+            });
+        } else if ui.button("Reset Settings…").clicked() {
+            self.confirming_reset = true;
+        }
+        changed
+    }
+}
+
+/// egui's theme for the appearance setting.
+#[must_use]
+pub const fn theme_preference(appearance: Appearance) -> egui::ThemePreference {
+    match appearance {
+        Appearance::System => egui::ThemePreference::System,
+        Appearance::Light => egui::ThemePreference::Light,
+        Appearance::Dark => egui::ThemePreference::Dark,
+    }
+}

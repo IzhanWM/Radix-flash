@@ -395,7 +395,12 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - The sidebar button shows "N items • size" and opens the review window: per-item removal, "Remove All Marks…", and "Move to Trash…" behind a "Move to Trash?" confirmation.
   - Moving refuses the scan root, synthetic nodes and `TrashSafetyPolicy` roots, moves only top-level items through `radix_platform::move_to_trash`, drops their marks, and removes them from the snapshot.
   - Tested under Xvfb on a scratch folder with a scratch Trash: both items landed in the Trash with correct `.trashinfo` records, and the chart and table updated.
-- Next: the reconciling rescan after a Trash move, Delete Permanently, drag to the Discard Pile, the cloud-storage confirmation, menus, Settings (which will edit the scan defaults), multi-selection in the inspector, and Go to Path.
+- Settings (⌘, or the toolbar button), saved in `preferences.json`:
+  - Scanning: hidden files, package contents, auto-summarize large folders, and exclusions with a pattern editor and "Restore Common Patterns" (Swift's five common patterns). Changes apply to the next scan.
+  - Disk Maps: detail depth (3–10 levels, default 6) and free space in volume scans; both re-lay out the open map at once.
+  - General: appearance (System, Light, Dark) and "Reset Settings…", which keeps recent scans.
+  - Checked under Xvfb: depth 3 shows three rings, Light applies at once, and reset restores the defaults.
+- Next: the reconciling rescan after a Trash move, Delete Permanently, drag to the Discard Pile, the cloud-storage confirmation, menus, multi-selection in the inspector, and Go to Path. Settings still lacks the fourth (Updates) tab, which waits for Sparkle in M7.
 
 ### M7 macOS integration and release engineering (M–L)
 - Quick Look with arrow-key forwarding.

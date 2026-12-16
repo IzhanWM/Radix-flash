@@ -12,6 +12,7 @@ mod file_table;
 mod inspector;
 mod prefs;
 mod scan;
+mod settings;
 mod sidebar;
 
 use eframe::egui;

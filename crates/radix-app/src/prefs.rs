@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use radix_core::exclusion::COMMON_PRESET_PATTERNS;
 use radix_core::snapshot::{ScanOptions, ScanTarget, ScanTargetKind};
 use serde::{Deserialize, Serialize};
 
@@ -42,24 +43,70 @@ impl StoredTarget {
     }
 }
 
+/// Swift `AppScanPreferences` (scanning and disk-map settings).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanSettings {
+    pub include_hidden_files: bool,
+    pub expand_packages: bool,
+    pub summarize_large_folders: bool,
+    pub use_exclusions: bool,
+    pub exclusion_patterns: Vec<String>,
+    /// Disk map rings or nesting levels (3–10).
+    pub max_rendered_depth: usize,
+    pub show_free_space: bool,
+}
+
+impl Default for ScanSettings {
+    /// Swift `AppScanPreferences.defaults`.
+    fn default() -> Self {
+        Self {
+            include_hidden_files: true,
+            expand_packages: false,
+            summarize_large_folders: true,
+            use_exclusions: false,
+            exclusion_patterns: COMMON_PRESET_PATTERNS
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+            max_rendered_depth: 6,
+            show_free_space: false,
+        }
+    }
+}
+
+/// Swift `AppAppearance`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     /// Newest first.
     pub recent_targets: Vec<StoredTarget>,
+    pub scan: ScanSettings,
+    pub appearance: Appearance,
 }
 
 impl Preferences {
-    /// Swift `AppScanPreferences.defaults` as scan options: hidden files
-    /// shown, packages not expanded, large folders auto-summarized, and no
-    /// exclusions. (These become editable with the Settings window.)
+    /// The scan settings as engine options (Swift `makeScanOptions`).
     #[must_use]
     pub fn scan_options(&self) -> ScanOptions {
         let mut options = ScanOptions::default();
-        options.include_hidden_files = true;
-        options.treat_packages_as_directories = false;
-        options.auto_summarize_directories = true;
-        options.exclusion_patterns = Vec::new();
+        options.include_hidden_files = self.scan.include_hidden_files;
+        options.treat_packages_as_directories = self.scan.expand_packages;
+        options.auto_summarize_directories = self.scan.summarize_large_folders;
+        options.exclusion_patterns = if self.scan.use_exclusions {
+            self.scan.exclusion_patterns.clone()
+        } else {
+            Vec::new()
+        };
         options
     }
 
@@ -193,6 +240,20 @@ mod tests {
                 .all(|t| !t.path.ends_with("missing"))
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn older_files_get_default_settings_and_exclusions_apply_only_when_enabled() {
+        let preferences: Preferences = serde_json::from_str(r#"{"recent_targets": []}"#).unwrap();
+        assert_eq!(preferences.scan, ScanSettings::default());
+        assert!(preferences.scan_options().include_hidden_files);
+        assert!(preferences.scan_options().exclusion_patterns.is_empty());
+        let mut with_exclusions = preferences;
+        with_exclusions.scan.use_exclusions = true;
+        assert_eq!(
+            with_exclusions.scan_options().exclusion_patterns.len(),
+            COMMON_PRESET_PATTERNS.len()
+        );
     }
 
     #[test]

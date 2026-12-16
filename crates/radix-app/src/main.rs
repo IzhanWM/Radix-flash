@@ -9,6 +9,7 @@ mod build_info;
 mod chart_view;
 mod discard_pile;
 mod file_table;
+mod go_to_path;
 mod inspector;
 mod prefs;
 mod scan;

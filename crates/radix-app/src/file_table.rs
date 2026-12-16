@@ -103,6 +103,14 @@ impl FileTable {
         }
     }
 
+    /// Clears the search and shows the focused folder (Swift
+    /// `FileBrowserModel.showCurrentContents`).
+    pub fn show_current_contents(&mut self) {
+        self.query = FileBrowserQuery::default();
+        self.scope = SearchScope::CurrentFolder;
+        self.pending_search = None;
+    }
+
     fn search_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add(

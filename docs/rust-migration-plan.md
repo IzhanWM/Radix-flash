@@ -400,7 +400,11 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - Disk Maps: detail depth (3–10 levels, default 6) and free space in volume scans; both re-lay out the open map at once.
   - General: appearance (System, Light, Dark) and "Reset Settings…", which keeps recent scans.
   - Checked under Xvfb: depth 3 shows three rings, Light applies at once, and reset restores the defaults.
-- Next: the reconciling rescan after a Trash move, Delete Permanently, drag to the Discard Pile, the cloud-storage confirmation, menus, multi-selection in the inspector, and Go to Path. Settings still lacks the fourth (Updates) tab, which waits for Sparkle in M7.
+- Go to Path (⇧⌘G or the toolbar button), on `radix_scan::path_resolver`:
+  - Starts at the focused folder. Up to 8 completions as "ancestor › … › name" with the typed prefix marked. Arrow keys move the selection, Tab completes, a click completes, a double click or Return goes, and Escape or ✕ (with an empty field) cancels.
+  - Relative paths, `..`, `~` and case-insensitive spellings resolve as in Swift. Folders with shown contents are focused; files, packages and summarized folders are revealed in their parent. The search is cleared first. Unknown paths show "This path is not available in the current scan."
+  - Every key press in a frame is handled in order, so fast typing ("vi", Tab, Down ×3, Return) lands where it should. Checked under Xvfb.
+- Next: the reconciling rescan after a Trash move, Delete Permanently, drag to the Discard Pile, the cloud-storage confirmation, menus, and multi-selection in the inspector. Settings still lacks the fourth (Updates) tab, which waits for Sparkle in M7.
 
 ### M7 macOS integration and release engineering (M–L)
 - Quick Look with arrow-key forwarding.

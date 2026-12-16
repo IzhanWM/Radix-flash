@@ -11,6 +11,7 @@ use radix_core::snapshot::ScanSnapshot;
 use crate::chart_view::{ChartAction, ChartKind, ChartSettings, ChartView};
 use crate::discard_pile::{DiscardPile, PileEvent, TrashOutcome};
 use crate::file_table::{FileTable, TableAction};
+use crate::go_to_path::{GoToPath, GoToPathAction};
 use crate::inspector::{Inspector, InspectorAction, PileStatus};
 use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
@@ -47,6 +48,7 @@ pub struct RadixApp {
     pile: DiscardPile,
     preferences: Preferences,
     settings: SettingsWindow,
+    go_to_path: GoToPath,
     preferences_path: Option<std::path::PathBuf>,
     /// The path of the target being scanned or explored.
     active_path: Option<String>,
@@ -95,6 +97,7 @@ impl RadixApp {
             pile: DiscardPile::default(),
             preferences,
             settings: SettingsWindow::default(),
+            go_to_path: GoToPath::default(),
             preferences_path,
             active_path: None,
             status: None,
@@ -165,6 +168,15 @@ impl RadixApp {
             ui.separator();
             for kind in [ChartKind::Sunburst, ChartKind::Treemap] {
                 ui.selectable_value(&mut self.chart.kind, kind, kind.label());
+            }
+            ui.separator();
+            let can_go = self.loaded.is_some() && !self.scan.is_running();
+            if ui
+                .add_enabled(can_go, egui::Button::new("Go to Path…"))
+                .on_hover_text("⇧⌘G")
+                .clicked()
+            {
+                self.open_go_to_path();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("About").clicked() {
@@ -265,6 +277,9 @@ impl eframe::App for RadixApp {
             if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z)) {
                 actions.push(AppAction::UndoPile);
             }
+            if input.consume_shortcut(&shortcut(command_shift, egui::Key::G)) {
+                actions.push(AppAction::GoToPath);
+            }
             if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Comma)) {
                 actions.push(AppAction::ToggleSettings);
             }
@@ -360,6 +375,9 @@ impl eframe::App for RadixApp {
             if let Some(PileEvent::Trashed(outcome)) = self.pile.show_review(&ctx, &loaded.snapshot) {
                 actions.push(AppAction::Trashed(outcome));
             }
+            if let Some(action) = self.go_to_path.show(&ctx, &loaded.snapshot) {
+                actions.push(AppAction::WentToPath(action));
+            }
         } else {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
@@ -376,6 +394,10 @@ impl eframe::App for RadixApp {
             actions.push(AppAction::SettingsChanged);
         }
 
+        // Actions change what the panels show, so draw again.
+        if !actions.is_empty() {
+            ctx.request_repaint();
+        }
         for action in actions {
             self.apply(&ctx, action);
         }
@@ -403,6 +425,8 @@ enum AppAction {
     RedoPile,
     ToggleSettings,
     SettingsChanged,
+    GoToPath,
+    WentToPath(GoToPathAction),
 }
 
 impl RadixApp {
@@ -411,6 +435,17 @@ impl RadixApp {
         if let Some(node) = loaded.snapshot.tree_store.node_by_id(node_id).cloned() {
             self.pile.add(&[node], &loaded.snapshot);
         }
+    }
+
+    /// Swift `presentGoToPath`: only with a scan, no scan running, and no
+    /// other sheet open.
+    fn open_go_to_path(&mut self) {
+        let Some(loaded) = &self.loaded else { return };
+        if self.scan.is_running() || self.pile.shows_review || self.go_to_path.is_open() {
+            return;
+        }
+        self.go_to_path
+            .open(Arc::clone(&loaded.snapshot), &loaded.focus_id);
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: AppAction) {
@@ -441,6 +476,15 @@ impl RadixApp {
                 self.pile.redo();
             }
             AppAction::Trashed(outcome) => self.apply_trash(&outcome),
+            AppAction::GoToPath => self.open_go_to_path(),
+            AppAction::WentToPath(GoToPathAction::Focus(id)) => {
+                self.table.show_current_contents();
+                self.apply_navigation(Some(Navigation::Focus(id)));
+            }
+            AppAction::WentToPath(GoToPathAction::Reveal(id)) => {
+                self.table.show_current_contents();
+                self.apply_navigation(Some(Navigation::Reveal(id)));
+            }
             AppAction::ToggleSettings => self.settings.is_open = !self.settings.is_open,
             AppAction::SettingsChanged => {
                 self.save_preferences();

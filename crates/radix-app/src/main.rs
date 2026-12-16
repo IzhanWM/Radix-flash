@@ -9,7 +9,9 @@ mod build_info;
 mod chart_view;
 mod file_table;
 mod inspector;
+mod prefs;
 mod scan;
+mod sidebar;
 
 use eframe::egui;
 

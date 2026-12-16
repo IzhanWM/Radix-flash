@@ -2967,6 +2967,8 @@ dependencies = [
  "radix-fs",
  "radix-platform",
  "radix-scan",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

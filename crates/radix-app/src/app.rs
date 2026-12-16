@@ -6,15 +6,17 @@ use std::sync::Arc;
 use eframe::egui;
 use radix_core::format;
 use radix_core::record::FileNodeRecord;
-use radix_core::snapshot::{ScanOptions, ScanSnapshot};
+use radix_core::snapshot::ScanSnapshot;
 
 use crate::chart_view::{ChartAction, ChartKind, ChartView};
 use crate::file_table::{FileTable, TableAction};
 use crate::inspector::{Inspector, InspectorAction};
+use crate::prefs::Preferences;
+use crate::scan::{ScanController, ScanOutcome, scan_target};
+use crate::sidebar::{Sidebar, SidebarAction};
 
 /// Swift `WorkspaceSplitView`'s default share for the disk map.
 const WORKSPACE_TOP_FRACTION: f32 = 0.56;
-use crate::scan::{ScanController, ScanOutcome, scan_target};
 
 /// A finished scan being explored.
 struct Loaded {
@@ -39,6 +41,11 @@ pub struct RadixApp {
     chart: ChartView,
     table: FileTable,
     inspector: Inspector,
+    sidebar: Sidebar,
+    preferences: Preferences,
+    preferences_path: Option<std::path::PathBuf>,
+    /// The path of the target being scanned or explored.
+    active_path: Option<String>,
     status: Option<String>,
     renderer: String,
     show_about: bool,
@@ -64,6 +71,7 @@ impl RadixApp {
         );
         let default_path =
             std::env::home_dir().map_or_else(|| "/".to_owned(), |home| home.display().to_string());
+        let preferences_path = Preferences::default_path();
         let mut app = Self {
             path_input: initial_path.clone().unwrap_or(default_path),
             scan: ScanController::default(),
@@ -71,27 +79,42 @@ impl RadixApp {
             chart: ChartView::new(creation.egui_ctx.clone()),
             table: FileTable::new(creation.egui_ctx.clone()),
             inspector: Inspector::default(),
+            sidebar: Sidebar::new(),
+            preferences: preferences_path
+                .as_deref()
+                .map(Preferences::load)
+                .unwrap_or_default(),
+            preferences_path,
+            active_path: None,
             status: None,
             renderer,
             show_about: false,
         };
-        if initial_path.is_some() {
-            app.start_scan(&creation.egui_ctx);
+        if let Some(path) = initial_path {
+            app.start_scan(&creation.egui_ctx, scan_target(&path));
         }
         app
     }
 
-    fn start_scan(&mut self, ctx: &egui::Context) {
-        let path = self.path_input.trim().to_owned();
-        if path.is_empty() {
-            return;
-        }
+    /// Scans `target`, recording it in Recent Scans (Swift `prepareForScan`).
+    fn start_scan(&mut self, ctx: &egui::Context, target: radix_core::snapshot::ScanTarget) {
         let ctx = ctx.clone();
         self.status = None;
-        self.scan
-            .start(scan_target(&path), ScanOptions::default(), move || {
-                ctx.request_repaint()
-            });
+        self.path_input.clone_from(&target.path);
+        self.active_path = Some(target.path.clone());
+        self.preferences.record_recent_target(&target);
+        self.save_preferences();
+        self.scan.start(target, self.preferences.scan_options(), move || {
+            ctx.request_repaint()
+        });
+    }
+
+    fn save_preferences(&mut self) {
+        if let Some(path) = &self.preferences_path
+            && let Err(error) = self.preferences.save(path)
+        {
+            self.status = Some(format!("Could not save preferences: {error}"));
+        }
     }
 
     fn poll_scan(&mut self) {
@@ -124,8 +147,9 @@ impl RadixApp {
                 if ui.button("Stop").clicked() {
                     self.scan.cancel();
                 }
-            } else if ui.button("Scan").clicked() || submitted {
-                self.start_scan(ui.ctx());
+            } else if (ui.button("Scan").clicked() || submitted) && !self.path_input.trim().is_empty() {
+                let target = scan_target(self.path_input.trim());
+                self.start_scan(ui.ctx(), target);
             }
             ui.separator();
             for kind in [ChartKind::Sunburst, ChartKind::Treemap] {
@@ -217,6 +241,24 @@ impl eframe::App for RadixApp {
             self.toolbar(ui);
             ui.add_space(4.0);
         });
+
+        let recent = self.preferences.available_recent_targets();
+        let sidebar_action = egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(220.0)
+            .size_range(180.0..=320.0)
+            .show(ui, |ui| {
+                self.sidebar.show(ui, &recent, self.active_path.as_deref())
+            })
+            .inner;
+        match sidebar_action {
+            Some(SidebarAction::Scan(target)) => self.start_scan(&ctx, target),
+            Some(SidebarAction::RemoveRecent(path)) => {
+                self.preferences.remove_recent_target(&path);
+                self.save_preferences();
+            }
+            None => {}
+        }
 
         let Some(loaded) = self.loaded.as_mut() else {
             egui::CentralPanel::default().show(ui, |ui| {

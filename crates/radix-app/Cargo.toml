@@ -21,6 +21,8 @@ radix-core.workspace = true
 radix-fs.workspace = true
 radix-platform.workspace = true
 radix-scan.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

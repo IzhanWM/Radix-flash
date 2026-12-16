@@ -383,7 +383,13 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
   - Hover outlines and tooltips (the treemap uses `TreemapTooltipContent`); click selects; double-click drills into a folder; clicking the sunburst's centre goes up.
   - Breadcrumbs, a summary line, and a virtualised table of the focused folder (name, size, share, kind) that selects and drills in too.
   - An About window with the build and GPU report from M0.
-- Next: the sidebar (Smart Locations, Recents, Discard Pile), the inspector, search and filters, menus and shortcuts, settings, then the remaining features above.
+- Second slice:
+  - The Swift window layout: sidebar | disk map over table (resizable split, map 56 %) | inspector (300–380 pt).
+  - The file table has Name, Allocated, Kind, Files and Modified columns with click-to-sort, plus a search field and kind filter for this folder or the entire scan. Whole-scan search runs in the background with Swift's 180 ms debounce, and results show their folder and can be revealed.
+  - The inspector shows name and path, storage with share of parent and scan, APFS shared-storage notes, warnings, the summarized-folder note, the three largest children, and details.
+  - The sidebar has Smart Locations (startup disk, home and its standard folders, Applications, other volumes, with "free of" capacity) and Recent Scans (newest first, at most 10, removable, saved in `preferences.json`). Choosing one scans it.
+  - App scans use the Swift app's defaults (hidden files shown, auto-summarize on).
+- Next: the Discard Pile (sidebar target, marks, review, Trash flow), menus and keyboard shortcuts, Settings (which will edit the scan defaults), multi-selection in the inspector, and Go to Path.
 
 ### M7 macOS integration and release engineering (M–L)
 - Quick Look with arrow-key forwarding.

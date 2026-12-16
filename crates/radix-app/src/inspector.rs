@@ -64,12 +64,13 @@ impl Inspector {
         selected_id: Option<&str>,
     ) -> Option<InspectorAction> {
         let Some(node) = selected_id.and_then(|id| snapshot.tree_store.node_by_id(id)) else {
-            ui.centered_and_justified(|ui| {
+            ui.add_space(ui.available_height() / 3.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Nothing Selected").strong());
+                ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Nothing Selected\n\nSelect an item in the disk map or file browser to inspect it.",
-                    )
-                    .weak(),
+                    egui::RichText::new("Select an item in the disk map or file browser to inspect it.")
+                        .weak(),
                 );
             });
             return None;

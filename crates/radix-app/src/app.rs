@@ -78,6 +78,16 @@ pub struct RadixApp {
     show_inspector: bool,
     /// Where a rescan of the explored target should return to.
     restore_navigation: Option<RestoredNavigation>,
+    /// The folder being rescanned, when the running scan is one.
+    folder_rescan: Option<FolderRescan>,
+}
+
+/// A rescan of one folder of the explored scan, spliced into it when done
+/// (Swift `ScanCoordinator.rescanFolder`).
+#[derive(Debug)]
+struct FolderRescan {
+    snapshot_id: radix_core::snapshot::SnapshotId,
+    node_id: String,
 }
 
 /// The navigation to keep across a rescan. Node IDs are paths, so they
@@ -136,6 +146,7 @@ impl RadixApp {
             show_about: false,
             show_inspector: true,
             restore_navigation: None,
+            folder_rescan: None,
         };
         if let Some(path) = initial_path {
             app.start_scan(&creation.egui_ctx, scan_target(&path));
@@ -148,6 +159,7 @@ impl RadixApp {
         let ctx = ctx.clone();
         self.status = None;
         self.restore_navigation = None;
+        self.folder_rescan = None;
         self.path_input.clone_from(&target.path);
         self.active_path = Some(target.path.clone());
         self.preferences.record_recent_target(&target);
@@ -165,8 +177,14 @@ impl RadixApp {
         }
     }
 
-    fn poll_scan(&mut self) {
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let folder_rescan = self.folder_rescan.take();
         match self.scan.poll() {
+            Some(ScanOutcome::Finished(snapshot)) if folder_rescan.is_some() => {
+                if let Some(rescan) = folder_rescan {
+                    self.apply_folder_rescan(ctx, &rescan, *snapshot);
+                }
+            }
             Some(ScanOutcome::Finished(snapshot)) => {
                 let restored = self
                     .restore_navigation
@@ -187,7 +205,7 @@ impl RadixApp {
             }
             Some(ScanOutcome::Cancelled) => self.status = Some("Scan stopped.".to_owned()),
             Some(ScanOutcome::Failed(message)) => self.status = Some(format!("Scan failed: {message}")),
-            None => {}
+            None => self.folder_rescan = folder_rescan,
         }
     }
 
@@ -335,8 +353,8 @@ impl RadixApp {
 
 impl eframe::App for RadixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_scan();
         let ctx = ui.ctx().clone();
+        self.poll_scan(&ctx);
         let mut actions: Vec<AppAction> = Vec::new();
 
         actions.extend(menus::consume_shortcuts(&ctx).into_iter().map(AppAction::Command));
@@ -594,7 +612,8 @@ impl RadixApp {
     fn run(&mut self, ctx: &egui::Context, command: Command) {
         match command {
             // Folder-only rescans wait for the incremental scan service.
-            Command::Rescan | Command::RescanEntireScan => self.rescan(ctx),
+            Command::Rescan => self.rescan_current_folder(ctx),
+            Command::RescanEntireScan => self.rescan(ctx),
             Command::StopScan => self.scan.cancel(),
             Command::AddSelectionToPile => {
                 let ids: Vec<String> = self
@@ -639,6 +658,90 @@ impl RadixApp {
             Command::Forward => self.apply_navigation(Some(Navigation::Forward)),
             Command::Settings => self.settings.is_open = !self.settings.is_open,
             Command::About => self.show_about = !self.show_about,
+        }
+    }
+
+    /// Swift `AppModel.rescan`: rescans the focused folder and splices it
+    /// into the scan; at the scan root, rescans everything.
+    fn rescan_current_folder(&mut self, ctx: &egui::Context) {
+        let Some(loaded) = &self.loaded else { return };
+        if self.scan.is_running() || self.pile.has_pending_dialog() {
+            return;
+        }
+        let focus = loaded.focus();
+        let options = loaded.snapshot.scan_options.clone();
+        let (Some(mut options), false) = (
+            options,
+            focus.id == loaded.snapshot.root().id || !focus.is_directory || focus.is_synthetic,
+        ) else {
+            self.rescan(ctx);
+            return;
+        };
+        // Swift `startFolderRescan`: exclusions stay relative to the scan
+        // root, and summary depth shifts to the folder's depth.
+        if options.exclusion_root_path.is_none() {
+            options.exclusion_root_path = Some(loaded.snapshot.target.path.clone());
+        }
+        let options =
+            radix_scan::policy::subtree_scan_options(&options, &focus.path, &loaded.snapshot.target);
+        let target = radix_core::snapshot::ScanTarget::from_path(
+            &focus.path,
+            Some(radix_core::snapshot::ScanTargetKind::Folder),
+            None,
+        );
+        let behavior_target = loaded.snapshot.target.clone();
+        let rescan = FolderRescan {
+            snapshot_id: loaded.snapshot.id,
+            node_id: focus.id.clone(),
+        };
+        self.status = None;
+        let repaint = ctx.clone();
+        self.scan
+            .start_preserving(target, options, behavior_target, move || {
+                repaint.request_repaint()
+            });
+        self.folder_rescan = Some(rescan);
+    }
+
+    /// Splices a finished folder rescan into the scan it came from (Swift
+    /// `replacingNodeForSubtreeRescan`). Shared APFS allocations span
+    /// folders, so a subtree that has them needs a full rescan.
+    fn apply_folder_rescan(&mut self, ctx: &egui::Context, rescan: &FolderRescan, replacement: ScanSnapshot) {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        if loaded.snapshot.id != rescan.snapshot_id {
+            return;
+        }
+        let no_preserved = HashSet::new();
+        let has_shared_allocations = |store: &radix_core::store::FileTreeStore, id: &str| {
+            store
+                .subtree_contains_shared_allocation_metadata(id, None, &no_preserved, || Ok(()))
+                .unwrap_or(true)
+        };
+        if has_shared_allocations(&loaded.snapshot.tree_store, &rescan.node_id)
+            || has_shared_allocations(&replacement.tree_store, &replacement.root().id)
+        {
+            self.rescan(ctx);
+            return;
+        }
+        let warnings = replacement.scan_warnings.clone();
+        match loaded
+            .snapshot
+            .replacing_node(&rescan.node_id, replacement.tree_store, &warnings, || Ok(()))
+        {
+            Ok(Some(updated)) => {
+                // Volume capacity is kept; the full rescan refreshes it.
+                let updated = updated.updated_after_subtree_rescan(radix_core::snapshot::now(), None, false);
+                loaded.snapshot = Arc::new(updated);
+                loaded.nav = loaded
+                    .nav
+                    .reconciling_after_snapshot_applied(Some(&*loaded.snapshot));
+                self.chart.reset();
+                self.table.reset();
+            }
+            Ok(None) => self.status = Some("The folder is no longer in this scan.".to_owned()),
+            Err(error) => self.status = Some(format!("Could not update the folder: {error}")),
         }
     }
 

@@ -9,7 +9,9 @@ use std::thread::JoinHandle;
 use radix_core::Cancelled;
 use radix_core::progress::ScanMetrics;
 use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget};
-use radix_scan::engine::{ScanEngine, ScanProgressEvent, default_mounted_file_systems};
+use radix_scan::engine::{
+    ScanDirectoryMaterialization, ScanEngine, ScanProgressEvent, default_mounted_file_systems,
+};
 
 /// What a running scan reports.
 #[derive(Debug)]
@@ -59,6 +61,20 @@ impl ScanController {
         options: ScanOptions,
         notify: impl Fn() + Send + Sync + 'static,
     ) {
+        let behavior_target = target.clone();
+        self.start_preserving(target, options, behavior_target, notify);
+    }
+
+    /// Starts scanning `target`, a folder inside the scan of
+    /// `behavior_target`, with that scan's namespace behavior (Swift
+    /// `scanSubtree`).
+    pub fn start_preserving(
+        &mut self,
+        target: ScanTarget,
+        options: ScanOptions,
+        behavior_target: ScanTarget,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) {
         self.cancel();
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
@@ -75,9 +91,11 @@ impl ScanController {
                     }
                 };
                 let progress_sender = sender.clone();
-                let result = engine.scan(
+                let result = engine.scan_preserving(
                     &target,
                     &options,
+                    &behavior_target,
+                    ScanDirectoryMaterialization::Automatic,
                     |event| {
                         if let ScanProgressEvent::Progress(metrics) = event {
                             let _ = progress_sender.send(Update::Progress(Box::new(metrics)));

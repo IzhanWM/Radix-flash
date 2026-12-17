@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use radix_core::format;
+use radix_core::navigation::NavigationState;
 use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
@@ -22,18 +23,35 @@ use crate::sidebar::{Sidebar, SidebarAction};
 /// Swift `WorkspaceSplitView`'s default share for the disk map.
 const WORKSPACE_TOP_FRACTION: f32 = 0.56;
 
-/// A finished scan being explored.
+/// A finished scan being explored, with the focus, selection and focus
+/// history (Swift `NavigationState`).
 struct Loaded {
     snapshot: Arc<ScanSnapshot>,
-    focus_id: String,
-    selected_id: Option<String>,
+    nav: NavigationState,
 }
 
 impl Loaded {
+    fn new(snapshot: Arc<ScanSnapshot>, nav: &NavigationState) -> Self {
+        let nav = nav.applying_scan_context(Some(&*snapshot), false);
+        Self { snapshot, nav }
+    }
+
+    /// The focused folder's ID (the root when nothing is focused).
+    fn focus_id(&self) -> &str {
+        self.nav
+            .focused_node_id
+            .as_deref()
+            .unwrap_or_else(|| self.snapshot.root().id.as_str())
+    }
+
+    fn selected_id(&self) -> Option<&str> {
+        self.nav.selected_node_id.as_deref()
+    }
+
     fn focus(&self) -> &FileNodeRecord {
         self.snapshot
             .tree_store
-            .node_by_id(&self.focus_id)
+            .node_by_id(self.focus_id())
             .unwrap_or_else(|| self.snapshot.root())
     }
 }
@@ -61,13 +79,12 @@ pub struct RadixApp {
     restore_navigation: Option<RestoredNavigation>,
 }
 
-/// The focus and selection to keep across a rescan (by path, since node
-/// IDs are paths).
+/// The navigation to keep across a rescan. Node IDs are paths, so they
+/// carry over to the new scan where they still exist.
 #[derive(Debug)]
 struct RestoredNavigation {
     target_id: String,
-    focus_id: String,
-    selected_id: Option<String>,
+    nav: NavigationState,
 }
 
 impl std::fmt::Debug for RadixApp {
@@ -154,18 +171,15 @@ impl RadixApp {
                     .restore_navigation
                     .take()
                     .filter(|restore| restore.target_id == snapshot.target.id);
-                let store = &snapshot.tree_store;
-                let (focus_id, selected_id) = match restored {
-                    Some(restore) => (
-                        nearest_existing(store, &restore.focus_id),
-                        restore.selected_id.filter(|id| store.node_by_id(id).is_some()),
-                    ),
-                    None => (snapshot.root().id.clone(), None),
-                };
-                self.loaded = Some(Loaded {
-                    snapshot: Arc::from(snapshot),
-                    focus_id,
-                    selected_id,
+                let snapshot: Arc<ScanSnapshot> = Arc::from(snapshot);
+                self.loaded = Some(match restored {
+                    // A missing focus moves to its nearest surviving
+                    // ancestor; history is cleared.
+                    Some(restore) => Loaded {
+                        nav: restore.nav.reconciling_after_snapshot_applied(Some(&*snapshot)),
+                        snapshot,
+                    },
+                    None => Loaded::new(snapshot, &NavigationState::empty()),
                 });
                 self.chart.reset();
                 self.table.reset();
@@ -242,18 +256,45 @@ impl RadixApp {
     }
 
     fn breadcrumbs(loaded: &mut Loaded, ui: &mut egui::Ui) {
-        let path = loaded.snapshot.tree_store.path_to(Some(&loaded.focus_id));
+        let mut target = None;
+        let mut step = None;
+        let path = loaded.snapshot.tree_store.path_to(Some(loaded.focus_id()));
         ui.horizontal_wrapped(|ui| {
+            let can_go_back = !loaded.nav.focus_back_stack.is_empty();
+            let can_go_forward = !loaded.nav.focus_forward_stack.is_empty();
+            if ui
+                .add_enabled(can_go_back, egui::Button::new("‹").small())
+                .on_hover_text("Back (⌘[)")
+                .clicked()
+            {
+                step = Some(Navigation::Back);
+            }
+            if ui
+                .add_enabled(can_go_forward, egui::Button::new("›").small())
+                .on_hover_text("Forward (⌘])")
+                .clicked()
+            {
+                step = Some(Navigation::Forward);
+            }
+            ui.add_space(6.0);
             for (index, node) in path.iter().enumerate() {
                 if index > 0 {
                     ui.label("›");
                 }
-                let is_focus = node.id == loaded.focus_id;
+                let is_focus = node.id == loaded.focus_id();
                 if ui.selectable_label(is_focus, &node.name).clicked() && !is_focus {
-                    loaded.focus_id = node.id.clone();
+                    target = Some(node.id.clone());
                 }
             }
         });
+        if let Some(id) = target {
+            loaded.nav = loaded.nav.focusing(Some(&id), true);
+        }
+        match step {
+            Some(Navigation::Back) => loaded.nav = loaded.nav.navigating_back(),
+            Some(Navigation::Forward) => loaded.nav = loaded.nav.navigating_forward(),
+            _ => {}
+        }
         let focus = loaded.focus();
         let root = loaded.snapshot.root();
         let share = format::percentage(focus.allocated_size, root.allocated_size)
@@ -339,8 +380,7 @@ impl eframe::App for RadixApp {
             });
 
             let pile_status = loaded
-                .selected_id
-                .as_deref()
+                .selected_id()
                 .and_then(|id| loaded.snapshot.tree_store.node_by_id(id))
                 .map(|node| PileStatus {
                     membership: self.pile.membership(node, &loaded.snapshot),
@@ -354,7 +394,7 @@ impl eframe::App for RadixApp {
                     .default_size(330.0)
                     .size_range(300.0..=380.0)
                     .show(ui, |ui| {
-                        inspector.show(ui, &loaded.snapshot, loaded.selected_id.as_deref(), &pile_status)
+                        inspector.show(ui, &loaded.snapshot, loaded.selected_id(), &pile_status)
                     })
                     .inner
             {
@@ -375,8 +415,8 @@ impl eframe::App for RadixApp {
                         table.show(
                             ui,
                             &loaded.snapshot,
-                            &loaded.focus_id,
-                            loaded.selected_id.as_deref(),
+                            loaded.focus_id(),
+                            loaded.selected_id(),
                             &queued,
                         )
                     })
@@ -387,8 +427,8 @@ impl eframe::App for RadixApp {
                 if let Some(action) = chart.show(
                     ui,
                     &loaded.snapshot,
-                    &loaded.focus_id,
-                    loaded.selected_id.as_deref(),
+                    loaded.focus_id(),
+                    loaded.selected_id(),
                     &queued,
                 ) {
                     actions.push(AppAction::Chart(action));
@@ -471,8 +511,7 @@ impl RadixApp {
         }
         let restore = RestoredNavigation {
             target_id: loaded.snapshot.target.id.clone(),
-            focus_id: loaded.focus_id.clone(),
-            selected_id: loaded.selected_id.clone(),
+            nav: loaded.nav.clone(),
         };
         let target = loaded.snapshot.target.clone();
         self.start_scan(ctx, target);
@@ -486,11 +525,19 @@ impl RadixApp {
             has_selection: self
                 .loaded
                 .as_ref()
-                .is_some_and(|loaded| loaded.selected_id.is_some()),
+                .is_some_and(|loaded| loaded.selected_id().is_some()),
             can_undo: self.pile.can_undo(),
             can_redo: self.pile.can_redo(),
             shows_inspector: self.show_inspector,
             shows_treemap: self.chart.kind == ChartKind::Treemap,
+            can_go_back: self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| !loaded.nav.focus_back_stack.is_empty()),
+            can_go_forward: self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| !loaded.nav.focus_forward_stack.is_empty()),
         }
     }
 
@@ -501,7 +548,11 @@ impl RadixApp {
             Command::Rescan | Command::RescanEntireScan => self.rescan(ctx),
             Command::StopScan => self.scan.cancel(),
             Command::AddSelectionToPile => {
-                if let Some(id) = self.loaded.as_ref().and_then(|loaded| loaded.selected_id.clone()) {
+                if let Some(id) = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|loaded| loaded.selected_id().map(str::to_owned))
+                {
                     self.add_to_pile(&id);
                 }
             }
@@ -526,7 +577,7 @@ impl RadixApp {
             Command::ZoomIntoSelection => {
                 // Swift `zoomIntoSelection`: only folders with shown contents.
                 let target = self.loaded.as_ref().and_then(|loaded| {
-                    let id = loaded.selected_id.as_deref()?;
+                    let id = loaded.selected_id()?;
                     let store = &loaded.snapshot.tree_store;
                     let node = store.node_by_id(id)?;
                     (node.is_directory && store.contains_children(Some(id))).then(|| id.to_owned())
@@ -535,15 +586,9 @@ impl RadixApp {
                     self.apply_navigation(Some(Navigation::Focus(id)));
                 }
             }
-            Command::BackToScanRoot => {
-                let root = self
-                    .loaded
-                    .as_ref()
-                    .map(|loaded| loaded.snapshot.root().id.clone());
-                if let Some(root) = root {
-                    self.apply_navigation(Some(Navigation::Focus(root)));
-                }
-            }
+            Command::BackToScanRoot => self.apply_navigation(Some(Navigation::Root)),
+            Command::Back => self.apply_navigation(Some(Navigation::Back)),
+            Command::Forward => self.apply_navigation(Some(Navigation::Forward)),
             Command::Settings => self.settings.is_open = !self.settings.is_open,
             Command::About => self.show_about = !self.show_about,
         }
@@ -561,7 +606,7 @@ impl RadixApp {
             return;
         }
         self.go_to_path
-            .open(Arc::clone(&loaded.snapshot), &loaded.focus_id);
+            .open(Arc::clone(&loaded.snapshot), loaded.focus_id());
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: AppAction) {
@@ -608,24 +653,14 @@ impl RadixApp {
             return;
         };
         let ids: Vec<&str> = outcome.moved.iter().map(|node| node.id.as_str()).collect();
-        // Swift `postTrashFocusFallbackID`: when the focused folder went to
-        // the Trash, focus the moved item's parent.
-        let store = &loaded.snapshot.tree_store;
-        let fallback_focus = ids
-            .iter()
-            .find(|id| store.is_ancestor(id, &loaded.focus_id))
-            .map(|id| {
-                store
-                    .parent_id(id)
-                    .map_or_else(|| loaded.snapshot.root().id.clone(), str::to_owned)
-            });
         if let Ok(Some(updated)) = loaded.snapshot.removing_nodes(&ids, || Ok(())) {
             loaded.snapshot = Arc::new(updated);
-            if let Some(focus) = fallback_focus {
-                loaded.focus_id = focus;
-            }
-            loaded.focus_id = nearest_existing(&loaded.snapshot.tree_store, &loaded.focus_id);
-            loaded.selected_id = None;
+            // Swift `reconcileAfterSnapshotApplied`: a focus that went to
+            // the Trash moves to its nearest surviving ancestor (the moved
+            // item's parent), and focus history is cleared.
+            loaded.nav = loaded
+                .nav
+                .reconciling_after_snapshot_applied(Some(&*loaded.snapshot));
             self.chart.reset();
             self.table.reset();
         }
@@ -635,30 +670,17 @@ impl RadixApp {
         let (Some(loaded), Some(navigation)) = (self.loaded.as_mut(), navigation) else {
             return;
         };
-        let store = &loaded.snapshot.tree_store;
-        match navigation {
-            Navigation::Select(id) => loaded.selected_id = Some(id),
-            Navigation::Focus(id) => {
-                loaded.focus_id = id;
-                loaded.selected_id = None;
-            }
-            Navigation::SelectAndFocus(id) => {
-                loaded.focus_id.clone_from(&id);
-                loaded.selected_id = Some(id);
-            }
-            Navigation::Reveal(id) => {
-                if let Some(parent) = store.parent_id(&id) {
-                    loaded.focus_id = parent.to_owned();
-                }
-                loaded.selected_id = Some(id);
-            }
-            Navigation::FocusParent => {
-                if let Some(parent) = store.parent_id(&loaded.focus_id) {
-                    loaded.focus_id = parent.to_owned();
-                    loaded.selected_id = None;
-                }
-            }
-        }
+        let nav = &loaded.nav;
+        loaded.nav = match navigation {
+            Navigation::Select(id) => nav.selecting(Some(&id)),
+            Navigation::Focus(id) => nav.focusing(Some(&id), true),
+            Navigation::SelectAndFocus(id) => nav.selecting_and_focusing(&id),
+            Navigation::Reveal(id) => nav.revealing(&id),
+            Navigation::FocusParent => nav.navigating_to_parent(),
+            Navigation::Back => nav.navigating_back(),
+            Navigation::Forward => nav.navigating_forward(),
+            Navigation::Root => nav.resetting_focus_to_root(),
+        };
     }
 }
 
@@ -669,6 +691,9 @@ enum Navigation {
     SelectAndFocus(String),
     Reveal(String),
     FocusParent,
+    Back,
+    Forward,
+    Root,
 }
 
 impl Navigation {
@@ -695,21 +720,5 @@ impl Navigation {
             ChartAction::Focus(id) => Self::Focus(id),
             ChartAction::FocusParent => Self::FocusParent,
         })
-    }
-}
-
-/// `id` if the tree has it, else its nearest ancestor path that it has,
-/// else the root.
-fn nearest_existing(store: &radix_core::store::FileTreeStore, id: &str) -> String {
-    let mut path = id;
-    loop {
-        if let Some(node) = store.node_by_id(path) {
-            return node.id.clone();
-        }
-        match path.rfind('/') {
-            Some(0) if path.len() > 1 => path = "/",
-            Some(index) if index > 0 => path = &path[..index],
-            _ => return store.root().id.clone(),
-        }
     }
 }

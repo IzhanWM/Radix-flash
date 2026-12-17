@@ -20,6 +20,8 @@ pub enum Command {
     ShowSunburst,
     ShowTreemap,
     ToggleInspector,
+    Back,
+    Forward,
     GoToPath,
     GoToParent,
     ZoomIntoSelection,
@@ -59,6 +61,8 @@ impl Command {
             Self::SearchCurrentContents => shortcut(COMMAND, Key::F),
             Self::SearchEntireScan => shortcut(COMMAND_SHIFT, Key::F),
             Self::ToggleInspector => shortcut(COMMAND_CONTROL, Key::I),
+            Self::Back => shortcut(COMMAND, Key::OpenBracket),
+            Self::Forward => shortcut(COMMAND, Key::CloseBracket),
             Self::GoToPath => shortcut(COMMAND_SHIFT, Key::G),
             Self::GoToParent => shortcut(COMMAND, Key::ArrowUp),
             Self::ZoomIntoSelection => shortcut(COMMAND, Key::ArrowDown),
@@ -73,7 +77,7 @@ impl Command {
 }
 
 /// Every command with a shortcut, most modifiers first.
-const SHORTCUT_COMMANDS: [Command; 13] = [
+const SHORTCUT_COMMANDS: [Command; 15] = [
     Command::ToggleInspector,
     Command::RescanEntireScan,
     Command::AddSelectionToPile,
@@ -86,6 +90,8 @@ const SHORTCUT_COMMANDS: [Command; 13] = [
     Command::SearchCurrentContents,
     Command::GoToParent,
     Command::ZoomIntoSelection,
+    Command::Back,
+    Command::Forward,
     Command::Settings,
 ];
 
@@ -115,6 +121,8 @@ pub struct MenuState {
     pub can_redo: bool,
     pub shows_inspector: bool,
     pub shows_treemap: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 /// The menu bar; returns the chosen command.
@@ -186,6 +194,9 @@ pub fn menu_bar(ui: &mut egui::Ui, state: MenuState) -> Option<Command> {
             item(ui, inspector, Command::ToggleInspector, true);
         });
         ui.menu_button("Navigate", |ui| {
+            item(ui, "Back", Command::Back, state.can_go_back);
+            item(ui, "Forward", Command::Forward, state.can_go_forward);
+            ui.separator();
             item(ui, "Go to Path…", Command::GoToPath, explorable);
             item(ui, "Go to Parent", Command::GoToParent, state.has_scan);
             ui.separator();
@@ -223,6 +234,8 @@ mod tests {
             Command::ShowSunburst,
             Command::ShowTreemap,
             Command::ToggleInspector,
+            Command::Back,
+            Command::Forward,
             Command::GoToPath,
             Command::GoToParent,
             Command::ZoomIntoSelection,

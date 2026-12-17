@@ -1,17 +1,27 @@
-//! The Settings window (Swift `SettingsView`): Scanning, Disk Maps and
-//! General. Changes are saved at once; scan options apply from the next scan.
+//! The Settings window (Swift `SettingsView`): Scanning, Disk Maps, Stats
+//! and General. Changes are saved at once; scan options apply from the next scan.
 
 use eframe::egui;
 use radix_core::exclusion::COMMON_PRESET_PATTERNS;
 
 use crate::prefs::{Appearance, Preferences, ScanSettings};
+use crate::usage_stats::{UsageStatsStore, show_stats_tab};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
     Scanning,
     DiskMaps,
+    Stats,
     General,
+}
+
+/// What a reset button is asking to confirm (Swift `SettingsResetAction`,
+/// without Clear Recent Scans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetAction {
+    Settings,
+    Stats,
 }
 
 #[derive(Debug, Default)]
@@ -19,7 +29,9 @@ pub struct SettingsWindow {
     pub is_open: bool,
     tab: Tab,
     new_pattern: String,
-    confirming_reset: bool,
+    confirming_reset: Option<ResetAction>,
+    /// Why resetting the stats failed.
+    reset_error: Option<String>,
     /// The snapshot folder being typed, applied when the field loses focus.
     autosave_folder_text: String,
     autosave_error: Option<String>,
@@ -45,8 +57,15 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str, detail: &str) -> boo
 }
 
 impl SettingsWindow {
-    /// Draws the window; `true` when a setting changed.
-    pub fn show(&mut self, ctx: &egui::Context, preferences: &mut Preferences) -> bool {
+    /// Draws the window; `true` when a setting changed. The Stats tab shows
+    /// `usage`, and Reset Stats clears it.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        preferences: &mut Preferences,
+        usage: &mut UsageStatsStore,
+        is_scanning: bool,
+    ) -> bool {
         if !self.is_open {
             return false;
         }
@@ -61,13 +80,18 @@ impl SettingsWindow {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Scanning, "Scanning");
                     ui.selectable_value(&mut self.tab, Tab::DiskMaps, "Disk Maps");
+                    ui.selectable_value(&mut self.tab, Tab::Stats, "Stats");
                     ui.selectable_value(&mut self.tab, Tab::General, "General");
                 });
                 ui.separator();
                 changed = match self.tab {
                     Tab::Scanning => self.scanning(ui, &mut preferences.scan),
                     Tab::DiskMaps => Self::disk_maps(ui, &mut preferences.scan),
-                    Tab::General => self.general(ui, preferences),
+                    Tab::Stats => {
+                        show_stats_tab(ui, usage.stats(), is_scanning);
+                        false
+                    }
+                    Tab::General => self.general(ui, preferences, usage),
                 };
             });
         if !open {
@@ -215,7 +239,12 @@ impl SettingsWindow {
         changed
     }
 
-    fn general(&mut self, ui: &mut egui::Ui, preferences: &mut Preferences) -> bool {
+    fn general(
+        &mut self,
+        ui: &mut egui::Ui,
+        preferences: &mut Preferences,
+        usage: &mut UsageStatsStore,
+    ) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label("Appearance");
@@ -230,23 +259,57 @@ impl SettingsWindow {
             }
         });
         ui.add_space(10.0);
-        if self.confirming_reset {
-            ui.label("Reset all settings to their defaults? Recent scans are kept.");
-            ui.horizontal(|ui| {
-                if ui.button("Reset Settings").clicked() {
-                    preferences.scan = ScanSettings::default();
-                    self.autosave_folder_text.clear();
-                    self.autosave_error = None;
-                    preferences.appearance = Appearance::default();
-                    self.confirming_reset = false;
-                    changed = true;
+        match self.confirming_reset {
+            Some(ResetAction::Settings) => {
+                ui.label("Reset all settings to their defaults? Recent scans and stats are kept.");
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Settings").clicked() {
+                        preferences.scan = ScanSettings::default();
+                        self.autosave_folder_text.clear();
+                        self.autosave_error = None;
+                        preferences.appearance = Appearance::default();
+                        self.confirming_reset = None;
+                        changed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirming_reset = None;
+                    }
+                });
+            }
+            Some(ResetAction::Stats) => {
+                // Swift's Reset Stats alert.
+                ui.strong("Reset stats?");
+                ui.label(
+                    "Clears the aggregate usage stats stored on this computer. Preferences and recent scans are kept.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Stats").clicked() {
+                        self.reset_error = usage
+                            .clear()
+                            .err()
+                            .map(|error| format!("Could not reset stats: {error}"));
+                        self.confirming_reset = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirming_reset = None;
+                    }
+                });
+            }
+            None => {
+                if ui
+                    .add_enabled(!usage.stats().is_empty(), egui::Button::new("Reset Stats…"))
+                    .clicked()
+                {
+                    self.reset_error = None;
+                    self.confirming_reset = Some(ResetAction::Stats);
                 }
-                if ui.button("Cancel").clicked() {
-                    self.confirming_reset = false;
+                if ui.button("Reset Settings…").clicked() {
+                    self.confirming_reset = Some(ResetAction::Settings);
                 }
-            });
-        } else if ui.button("Reset Settings…").clicked() {
-            self.confirming_reset = true;
+            }
+        }
+        if let Some(error) = &self.reset_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         changed
     }

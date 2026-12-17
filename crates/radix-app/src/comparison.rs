@@ -16,7 +16,8 @@ use radix_archive::ScanArchiveService;
 use radix_core::Cancelled;
 use radix_core::browser::SortOrder;
 use radix_core::comparison::{
-    ComparedSnapshotSummary, ScanComparison, ScanComparisonChangeKind, ScanComparisonConfidence,
+    ComparedSnapshotSummary, ScanComparison, ScanComparisonChangeKind, ScanComparisonChangeTreeNode,
+    ScanComparisonChangeTreeNodeId, ScanComparisonChangeTreeProjection, ScanComparisonConfidence,
     ScanComparisonRow, ScanComparisonRowComparator, ScanComparisonRowField, ScanComparisonRowQuery,
     ScanComparisonSearchIndex, ScanComparisonService,
 };
@@ -349,6 +350,57 @@ pub struct ComparisonView {
     sort: Vec<ScanComparisonRowComparator>,
     displayed: Option<DisplayedRows>,
     selected_row: Option<String>,
+    mode: DisplayMode,
+    /// The significant-contributors tree for the selected kinds.
+    projection: Option<ScanComparisonChangeTreeProjection>,
+    expanded: HashSet<ScanComparisonChangeTreeNodeId>,
+    /// "Show All Changes" for one location: the All Changes path filter.
+    focused_location: Option<String>,
+}
+
+/// Swift `ScanComparisonDisplayMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayMode {
+    Significant,
+    AllChanges,
+}
+
+/// The tree rows currently visible: each node and its depth.
+fn visible_nodes<'a>(
+    nodes: &'a [ScanComparisonChangeTreeNode],
+    expanded: &HashSet<ScanComparisonChangeTreeNodeId>,
+    depth: usize,
+    out: &mut Vec<(usize, &'a ScanComparisonChangeTreeNode)>,
+) {
+    for node in nodes {
+        out.push((depth, node));
+        if expanded.contains(&node.id)
+            && let Some(children) = &node.children
+        {
+            visible_nodes(children, expanded, depth + 1, out);
+        }
+    }
+}
+
+/// Swift `aggregateChangeLabel(for:)`: the kind for a single direct
+/// change, else whether the summarized changes grew or shrank.
+fn aggregate_change_label(
+    node: &ScanComparisonChangeTreeNode,
+    kinds: &HashSet<ScanComparisonChangeKind>,
+) -> &'static str {
+    if node.is_remainder {
+        return "-";
+    }
+    if node.affected_count == 1
+        && let Some(kind) = node.direct_change_kind.filter(|kind| kinds.contains(kind))
+    {
+        return kind.title();
+    }
+    match node.allocated_delta.signum() {
+        1 => ScanComparisonChangeKind::Grew.title(),
+        -1 => ScanComparisonChangeKind::Shrank.title(),
+        _ => "–",
+    }
 }
 
 impl std::fmt::Debug for ComparisonView {
@@ -426,12 +478,188 @@ impl ComparisonView {
             sort: ScanComparisonRowComparator::DEFAULT_SORT_ORDER.to_vec(),
             displayed: None,
             selected_row: None,
+            mode: DisplayMode::Significant,
+            projection: None,
+            expanded: HashSet::new(),
+            focused_location: None,
+        }
+    }
+
+    /// Swift `effectiveDisplayMode`: searching always lists all changes.
+    fn effective_mode(&self) -> DisplayMode {
+        if self.search_text.trim().is_empty() {
+            self.mode
+        } else {
+            DisplayMode::AllChanges
+        }
+    }
+
+    /// Rebuilds the contributors tree when the selected kinds changed.
+    fn refresh_projection(&mut self) {
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|projection| projection.change_kinds == self.kinds)
+        {
+            return;
+        }
+        self.projection = self
+            .result
+            .comparison
+            .change_tree
+            .significant_projection(&self.kinds, || Ok(()))
+            .ok();
+    }
+
+    /// Swift `significantStatusText`.
+    fn significant_status(&self) -> String {
+        let Some(projection) = &self.projection else {
+            return String::new();
+        };
+        if self.kinds.is_empty() {
+            return "No change types selected.".to_owned();
+        }
+        if projection.hidden_root_count == 0 {
+            return "Showing all meaningful contributors; expand folders to trace their source.".to_owned();
+        }
+        format!(
+            "Listed items account for {:.0}% of the selected impact. Other smaller changes: {}",
+            projection.represented_fraction() * 100.0,
+            projection.grouped_affected_count
+        )
+    }
+
+    /// Swift `showAllChanges(for:)`.
+    fn show_all_changes(&mut self, node: &ScanComparisonChangeTreeNode) {
+        self.mode = DisplayMode::AllChanges;
+        self.focused_location = (!node.relative_path.is_empty()).then(|| node.relative_path.clone());
+    }
+
+    fn significant_table(&mut self, ui: &mut egui::Ui) {
+        let Some(projection) = &self.projection else {
+            return;
+        };
+        let mut rows = Vec::new();
+        visible_nodes(&projection.roots, &self.expanded, 0, &mut rows);
+        let kinds = &self.kinds;
+        let mut toggled = None;
+        let mut show_all = None;
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) * 2.2 + 6.0;
+        egui_extras::TableBuilder::new(ui)
+            .id_salt("comparison-tree")
+            .striped(true)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(egui_extras::Column::remainder().at_least(260.0).clip(true))
+            .column(egui_extras::Column::auto().at_least(90.0))
+            .column(egui_extras::Column::auto().at_least(100.0))
+            .column(egui_extras::Column::auto().at_least(100.0))
+            .column(egui_extras::Column::auto().at_least(100.0))
+            .header(24.0, |mut header| {
+                for (title, _, _) in COLUMNS {
+                    header.col(|ui| {
+                        ui.strong(title);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_height, rows.len(), |mut row| {
+                    let (depth, node) = rows[row.index()];
+                    let has_children = node
+                        .children
+                        .as_ref()
+                        .is_some_and(|children| !children.is_empty());
+                    row.col(|ui| {
+                        #[allow(clippy::cast_precision_loss)]
+                        ui.add_space(depth as f32 * 16.0);
+                        if has_children {
+                            let arrow = if self.expanded.contains(&node.id) {
+                                "▾"
+                            } else {
+                                "▸"
+                            };
+                            if ui.small_button(arrow).clicked() {
+                                toggled = Some(node.id.clone());
+                            }
+                        } else {
+                            ui.add_space(20.0);
+                        }
+                        ui.vertical(|ui| {
+                            let name = egui::RichText::new(node.name.as_str());
+                            ui.add(
+                                egui::Label::new(if node.is_remainder { name.weak() } else { name })
+                                    .truncate(),
+                            );
+                            let detail = if node.is_remainder {
+                                "Switch to All Changes to inspect every item".to_owned()
+                            } else {
+                                match node.relative_path.rsplit_once('/') {
+                                    Some((parent, _)) if !parent.is_empty() => parent.to_owned(),
+                                    _ => (if node.is_directory { "Folder" } else { "Item" }).to_owned(),
+                                }
+                            };
+                            ui.add(egui::Label::new(egui::RichText::new(detail).small().weak()).truncate());
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(aggregate_change_label(node, kinds));
+                    });
+                    row.col(|ui| {
+                        if node.increased_allocated_size == 0 {
+                            ui.label(egui::RichText::new("–").weak());
+                        } else {
+                            ui.colored_label(
+                                INCREASE_COLOR,
+                                format!("+{}", format::size(node.increased_allocated_size)),
+                            );
+                        }
+                    });
+                    row.col(|ui| {
+                        if node.reclaimed_allocated_size == 0 {
+                            ui.label(egui::RichText::new("–").weak());
+                        } else {
+                            ui.colored_label(
+                                DECREASE_COLOR,
+                                format!("−{}", format::size(node.reclaimed_allocated_size)),
+                            );
+                        }
+                    });
+                    row.col(|ui| {
+                        let color = delta_color(ui, node.allocated_delta);
+                        ui.colored_label(color, signed_size(node.allocated_delta));
+                    });
+                    let response = row.response();
+                    // Swift's primary action: a remainder lists its changes;
+                    // a folder opens.
+                    if response.double_clicked() {
+                        if node.is_remainder {
+                            show_all = Some(node.clone());
+                        } else if has_children {
+                            toggled = Some(node.id.clone());
+                        }
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Show All Changes").clicked() {
+                            show_all = Some(node.clone());
+                            ui.close();
+                        }
+                    });
+                });
+            });
+        if let Some(id) = toggled
+            && !self.expanded.remove(&id)
+        {
+            self.expanded.insert(id);
+        }
+        if let Some(node) = show_all {
+            self.show_all_changes(&node);
         }
     }
 
     fn query(&self) -> ScanComparisonRowQuery {
         let mut query = ScanComparisonRowQuery::new(self.search_text.clone(), self.sort.clone());
         query.change_kinds = self.kinds.clone();
+        query.path_prefix.clone_from(&self.focused_location);
         query
     }
 
@@ -542,6 +770,9 @@ impl ComparisonView {
 
     fn filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.mode, DisplayMode::Significant, "Significant");
+            ui.selectable_value(&mut self.mode, DisplayMode::AllChanges, "All Changes");
+            ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_text)
                     .hint_text("Search")
@@ -565,18 +796,33 @@ impl ComparisonView {
                 self.kinds.clear();
             }
         });
-        let shown = self
-            .displayed
-            .as_ref()
-            .map_or(0, |displayed| displayed.rows.len());
-        ui.label(
-            egui::RichText::new(format!(
-                "Filesystem changes shown: {shown} of {}",
-                self.result.comparison.rows.len()
-            ))
-            .small()
-            .weak(),
-        );
+        ui.horizontal(|ui| {
+            if let Some(location) = self.focused_location.clone()
+                && ui
+                    .small_button(format!("✕ {location}"))
+                    .on_hover_text("Clear location filter")
+                    .clicked()
+            {
+                self.focused_location = None;
+            }
+            let status = if self.effective_mode() == DisplayMode::Significant {
+                self.significant_status()
+            } else {
+                let shown = self
+                    .displayed
+                    .as_ref()
+                    .map_or(0, |displayed| displayed.rows.len());
+                let mut status = format!(
+                    "Filesystem changes shown: {shown} of {}",
+                    self.result.comparison.rows.len()
+                );
+                if !self.search_text.trim().is_empty() && self.mode == DisplayMode::Significant {
+                    status.push_str("  Search uses All Changes.");
+                }
+                status
+            };
+            ui.label(egui::RichText::new(status).small().weak());
+        });
     }
 
     fn table(&mut self, ui: &mut egui::Ui) {
@@ -680,10 +926,19 @@ impl ComparisonView {
         ui.add_space(4.0);
         self.header(ui);
         ui.separator();
-        self.filters(ui);
+        self.refresh_projection();
         self.refresh_rows();
+        self.filters(ui);
         ui.add_space(4.0);
-        self.table(ui);
+        let has_tree = self
+            .projection
+            .as_ref()
+            .is_some_and(|projection| !projection.roots.is_empty());
+        if self.effective_mode() == DisplayMode::Significant && has_tree {
+            self.significant_table(ui);
+        } else {
+            self.table(ui);
+        }
         action
     }
 }

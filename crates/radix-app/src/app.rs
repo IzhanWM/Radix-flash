@@ -21,6 +21,9 @@ use crate::menus::{self, Command, MenuState};
 use crate::onboarding::Onboarding;
 use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
+use crate::scan_cache::{
+    COMPLETED_SCAN_CACHE_MAX_TOTAL_NODE_COUNT, ScopeOutcome, SidebarResolution, SidebarScanCache,
+};
 use crate::settings::{SettingsWindow, theme_preference};
 use crate::sidebar::{Sidebar, SidebarAction};
 use crate::usage_stats::{UsageStats, UsageStatsStore};
@@ -96,6 +99,8 @@ pub struct RadixApp {
     comparison: Option<ComparisonView>,
     /// Whether the running archive operation is an import.
     archive_is_import: bool,
+    /// Finished scans of sidebar targets, shown again without a scan.
+    scan_cache: SidebarScanCache,
 }
 
 /// A rescan of one folder of the explored scan, spliced into it when done
@@ -172,6 +177,7 @@ impl RadixApp {
             compare_setup: CompareSetup::default(),
             comparison: None,
             archive_is_import: false,
+            scan_cache: SidebarScanCache::new(COMPLETED_SCAN_CACHE_MAX_TOTAL_NODE_COUNT),
         };
         if let Some(path) = initial_path {
             app.start_scan(&creation.egui_ctx, scan_target(&path));
@@ -190,9 +196,10 @@ impl RadixApp {
         self.active_path = Some(target.path.clone());
         self.preferences.record_recent_target(&target);
         self.save_preferences();
-        self.scan.start(target, self.preferences.scan_options(), move || {
-            ctx.request_repaint()
-        });
+        let options = self.preferences.scan_options();
+        self.scan_cache.cancel_pending_sidebar_target_restore();
+        self.scan_cache.prepare_for_scan_start(&target, &options);
+        self.scan.start(target, options, move || ctx.request_repaint());
     }
 
     /// Swift `updateUsageStats`: records into the usage stats and saves them.
@@ -260,6 +267,10 @@ impl RadixApp {
             }
             Some(ArchiveOutcome::Imported(snapshot)) => {
                 let snapshot: Arc<ScanSnapshot> = Arc::from(snapshot);
+                // Swift `restoreImportedSnapshot`: imports are never cached.
+                self.scan_cache.cancel_pending_sidebar_target_restore();
+                self.scan_cache.clear_active_scan_tracking();
+                self.scan_cache.clear_displayed_snapshot();
                 self.path_input.clone_from(&snapshot.target.path);
                 self.active_path = Some(snapshot.target.path.clone());
                 self.restore_navigation = None;
@@ -294,6 +305,7 @@ impl RadixApp {
                 // Swift `onScanFinished`; folder rescans spliced in place
                 // are not counted, as in Swift.
                 self.record_usage(|stats| stats.record_completed_scan(&snapshot));
+                self.scan_cache.handle_completed_scan_snapshot(&snapshot);
                 self.autosave_snapshot(ctx, &snapshot);
                 self.loaded = Some(match restored {
                     // A missing focus moves to its nearest surviving
@@ -307,8 +319,14 @@ impl RadixApp {
                 self.chart.reset();
                 self.table.reset();
             }
-            Some(ScanOutcome::Cancelled) => self.status = Some("Scan stopped.".to_owned()),
-            Some(ScanOutcome::Failed(message)) => self.status = Some(format!("Scan failed: {message}")),
+            Some(ScanOutcome::Cancelled) => {
+                self.scan_cache.clear_active_scan_tracking();
+                self.status = Some("Scan stopped.".to_owned());
+            }
+            Some(ScanOutcome::Failed(message)) => {
+                self.scan_cache.clear_active_scan_tracking();
+                self.status = Some(format!("Scan failed: {message}"));
+            }
             None => self.folder_rescan = folder_rescan,
         }
     }
@@ -459,6 +477,7 @@ impl eframe::App for RadixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
+        self.poll_sidebar_scope(&ctx);
         self.poll_archive();
         self.pile.set_read_only(self.preferences.read_only_mode);
         let mut actions: Vec<AppAction> = Vec::new();
@@ -755,7 +774,15 @@ impl RadixApp {
             // Folder-only rescans wait for the incremental scan service.
             Command::Rescan => self.rescan_current_folder(ctx),
             Command::RescanEntireScan => self.rescan(ctx),
-            Command::StopScan => self.scan.cancel(),
+            Command::StopScan => {
+                // Swift `stopScan`.
+                self.scan_cache.cancel_pending_sidebar_target_restore();
+                self.scan_cache.clear_active_scan_tracking();
+                if self.loaded.is_none() {
+                    self.scan_cache.clear_displayed_snapshot();
+                }
+                self.scan.cancel();
+            }
             Command::AddSelectionToPile => {
                 let ids: Vec<String> = self
                     .loaded
@@ -896,6 +923,9 @@ impl RadixApp {
                 loaded.nav = loaded
                     .nav
                     .reconciling_after_snapshot_applied(Some(&*loaded.snapshot));
+                // The sidebar cache keeps the updated scan (Swift publishes
+                // it as the completed snapshot).
+                self.scan_cache.handle_completed_scan_snapshot(&loaded.snapshot);
                 self.chart.reset();
                 self.table.reset();
             }
@@ -928,7 +958,7 @@ impl RadixApp {
 
     fn apply(&mut self, ctx: &egui::Context, action: AppAction) {
         match action {
-            AppAction::Sidebar(SidebarAction::Scan(target)) => self.start_scan(ctx, target),
+            AppAction::Sidebar(SidebarAction::Scan(target)) => self.select_sidebar_target(ctx, target),
             AppAction::Sidebar(SidebarAction::RemoveRecent(path)) => {
                 self.preferences.remove_recent_target(&path);
                 self.save_preferences();
@@ -1011,6 +1041,15 @@ impl RadixApp {
         self.record_usage(|stats| {
             stats.record_trash_move(&outcome.moved, tree.as_ref().map(|snapshot| &snapshot.tree_store));
         });
+        if !outcome.moved.is_empty() {
+            // Swift `reconcileRemovedFiles`: kept scans may show the moved
+            // items, and the shown one does until they are removed from it.
+            self.scan_cache.clear_cache();
+            if let Some(loaded) = &self.loaded {
+                self.scan_cache
+                    .invalidate_displayed_nodes(&outcome.moved, &loaded.snapshot);
+            }
+        }
         let Some(loaded) = self.loaded.as_mut() else {
             return;
         };
@@ -1056,6 +1095,77 @@ impl RadixApp {
             Navigation::Forward => nav.navigating_forward(),
             Navigation::Root => nav.resetting_focus_to_root(),
         };
+    }
+}
+
+/// The sidebar scan cache (Swift `selectSidebarTargetNow` and
+/// `restoreSidebarSnapshot`).
+impl RadixApp {
+    /// Shows a sidebar target from the shown or a kept scan when one has
+    /// it; otherwise scans it.
+    fn select_sidebar_target(&mut self, ctx: &egui::Context, target: radix_core::snapshot::ScanTarget) {
+        // Choosing the row being scanned again keeps that scan going.
+        if self.scan.is_running()
+            && self.folder_rescan.is_none()
+            && self.active_path.as_deref() == Some(target.path.as_str())
+        {
+            return;
+        }
+        self.scan_cache.cancel_pending_sidebar_target_restore();
+        self.active_path = Some(target.path.clone());
+        let options = self.preferences.scan_options();
+        // While a scan runs, Swift shows its progress, not the last scan.
+        let current = if self.scan.is_running() {
+            None
+        } else {
+            self.loaded.as_ref().map(|loaded| Arc::clone(&loaded.snapshot))
+        };
+        let repaint = ctx.clone();
+        let resolution = self.scan_cache.apply_cached_or_contained_sidebar_target(
+            &target,
+            &options,
+            current.as_ref(),
+            move || repaint.request_repaint(),
+        );
+        match resolution {
+            SidebarResolution::Current | SidebarResolution::Scoping => {}
+            SidebarResolution::Restore(snapshot) => self.restore_sidebar_snapshot(snapshot),
+            SidebarResolution::Scan => self.start_scan(ctx, target),
+        }
+    }
+
+    /// Takes a scope of a kept scan once derived.
+    fn poll_sidebar_scope(&mut self, ctx: &egui::Context) {
+        let active_path = self.active_path.clone();
+        let outcome = self
+            .scan_cache
+            .poll_sidebar_scope(|target| active_path.as_deref() == Some(target.path.as_str()));
+        match outcome {
+            Some(ScopeOutcome::Restore(snapshot)) => self.restore_sidebar_snapshot(snapshot),
+            Some(ScopeOutcome::Scan(target)) => self.start_scan(ctx, target),
+            None => {}
+        }
+    }
+
+    /// Shows a finished snapshot as a completed scan of its target (Swift
+    /// `ScanCoordinator.restoreCompletedSnapshot`), stopping any scan.
+    fn restore_sidebar_snapshot(&mut self, snapshot: Arc<ScanSnapshot>) {
+        if self.scan.is_running() {
+            // Dropping the controller cancels the scan and ignores its result.
+            self.scan = ScanController::default();
+        }
+        self.status = None;
+        self.restore_navigation = None;
+        self.folder_rescan = None;
+        self.comparison = None;
+        self.path_input.clone_from(&snapshot.target.path);
+        self.active_path = Some(snapshot.target.path.clone());
+        self.preferences.record_recent_target(&snapshot.target);
+        self.save_preferences();
+        self.scan_cache.handle_completed_scan_snapshot(&snapshot);
+        self.loaded = Some(Loaded::new(snapshot, &NavigationState::empty()));
+        self.chart.reset();
+        self.table.reset();
     }
 }
 

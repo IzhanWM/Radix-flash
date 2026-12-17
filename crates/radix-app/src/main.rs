@@ -17,6 +17,7 @@ mod menus;
 mod onboarding;
 mod prefs;
 mod scan;
+mod scan_cache;
 mod selection;
 mod settings;
 mod sidebar;

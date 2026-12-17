@@ -10,6 +10,7 @@ use radix_core::labels::item_kind;
 use radix_core::record::{FileNodeRecord, ScanWarning};
 use radix_core::snapshot::ScanSnapshot;
 
+use crate::discard_pile::READ_ONLY_MODE_MESSAGE;
 use crate::selection::SelectionSummary;
 
 /// Swift `largestChildren(of:)`: the first children in display order.
@@ -36,6 +37,17 @@ pub struct PileStatus {
     pub refusal: Option<&'static str>,
     /// For a multi-item selection: every item is already marked.
     pub all_marked: bool,
+    /// Swift `isReadOnlyMode`: removal actions are off.
+    pub read_only: bool,
+}
+
+/// Swift `InspectorAvailabilityNotice` for `.readOnlyMode`: its title over
+/// its message.
+fn read_only_notice(ui: &mut egui::Ui) {
+    // Swift tints it with the accent color.
+    let accent = ui.visuals().selection.bg_fill;
+    ui.label(egui::RichText::new("Read-only mode").strong().color(accent));
+    ui.label(egui::RichText::new(READ_ONLY_MODE_MESSAGE).small().weak());
 }
 
 /// Swift `InspectorSelectedItemsSection.defaultVisibleCount`.
@@ -247,6 +259,8 @@ impl Inspector {
                         .small()
                         .weak(),
                 );
+            } else if pile.read_only {
+                read_only_notice(ui);
             } else if ui.button("Add to Discard Pile").on_hover_text("⇧⌘L").clicked() {
                 action = Some(InspectorAction::AddManyToPile(summary.top_level_ids()));
             }
@@ -432,7 +446,9 @@ impl Inspector {
                 }
             }
             None => {
-                if let Some(refusal) = pile.refusal {
+                if pile.refusal == Some(READ_ONLY_MODE_MESSAGE) {
+                    read_only_notice(ui);
+                } else if let Some(refusal) = pile.refusal {
                     ui.label(egui::RichText::new(refusal).small().weak());
                 } else if ui.button("Add to Discard Pile").on_hover_text("⇧⌘L").clicked() {
                     action = Some(InspectorAction::AddToPile(node.id.clone()));

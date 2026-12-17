@@ -18,6 +18,7 @@ use crate::file_table::{FileTable, SearchScope, TableAction};
 use crate::go_to_path::{GoToPath, GoToPathAction};
 use crate::inspector::{Inspector, InspectorAction, PileStatus};
 use crate::menus::{self, Command, MenuState};
+use crate::onboarding::Onboarding;
 use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
 use crate::settings::{SettingsWindow, theme_preference};
@@ -70,6 +71,7 @@ pub struct RadixApp {
     pile: DiscardPile,
     preferences: Preferences,
     settings: SettingsWindow,
+    onboarding: Onboarding,
     go_to_path: GoToPath,
     preferences_path: Option<std::path::PathBuf>,
     /// The path of the target being scanned or explored.
@@ -138,6 +140,7 @@ impl RadixApp {
             .egui_ctx
             .set_theme(theme_preference(preferences.appearance));
         let chart_settings = chart_settings(&preferences);
+        let onboarding = Onboarding::new(&preferences);
         let mut app = Self {
             path_input: initial_path.clone().unwrap_or(default_path),
             scan: ScanController::default(),
@@ -149,6 +152,7 @@ impl RadixApp {
             pile: DiscardPile::default(),
             preferences,
             settings: SettingsWindow::default(),
+            onboarding,
             go_to_path: GoToPath::default(),
             preferences_path,
             active_path: None,
@@ -442,6 +446,7 @@ impl eframe::App for RadixApp {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
         self.poll_archive();
+        self.pile.set_read_only(self.preferences.read_only_mode);
         let mut actions: Vec<AppAction> = Vec::new();
 
         actions.extend(menus::consume_shortcuts(&ctx).into_iter().map(AppAction::Command));
@@ -497,6 +502,7 @@ impl eframe::App for RadixApp {
                     membership: self.pile.membership(node, &loaded.snapshot),
                     refusal: self.pile.refusal(node, &loaded.snapshot),
                     all_marked: false,
+                    read_only: false,
                 })
                 .unwrap_or_default();
             let selected_ids = &loaded.nav.selected_node_ids;
@@ -510,6 +516,7 @@ impl eframe::App for RadixApp {
                             .iter()
                             .any(|ancestor| queued.contains(&ancestor.id))
                     }),
+                read_only: self.pile.is_read_only(),
                 ..pile_status
             };
             let inspector = &mut self.inspector;
@@ -601,6 +608,12 @@ impl eframe::App for RadixApp {
         if self.settings.show(&ctx, &mut self.preferences) {
             actions.push(AppAction::SettingsChanged);
         }
+        if std::mem::take(&mut self.settings.show_welcome_requested) {
+            self.onboarding.present(&mut self.preferences);
+        }
+        if self.onboarding.show(&ctx, &mut self.preferences) {
+            self.save_preferences();
+        }
 
         // What is being dragged to the Discard Pile follows the pointer.
         if let Some(drag) = egui::DragAndDrop::payload::<PileDrag>(&ctx)
@@ -658,6 +671,11 @@ impl RadixApp {
     /// inside another one are covered by it.
     fn add_many_to_pile(&mut self, node_ids: &[String]) {
         let Some(loaded) = &self.loaded else { return };
+        if self.pile.is_read_only() {
+            // Swift `FileActionError.readOnlyMode`.
+            self.status = Some(crate::discard_pile::READ_ONLY_MODE_MESSAGE.to_owned());
+            return;
+        }
         let store = &loaded.snapshot.tree_store;
         let nodes: Vec<FileNodeRecord> = store
             .top_level_node_ids(node_ids)

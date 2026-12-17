@@ -23,6 +23,9 @@ pub struct SettingsWindow {
     /// The snapshot folder being typed, applied when the field loses focus.
     autosave_folder_text: String,
     autosave_error: Option<String>,
+    /// Set by Show Welcome Screen; the app takes it and opens the welcome
+    /// screen (Swift `presentOnboarding`).
+    pub show_welcome_requested: bool,
 }
 
 /// Where autosave starts when it is turned on (Swift asks with a folder
@@ -230,6 +233,30 @@ impl SettingsWindow {
             }
         });
         ui.add_space(10.0);
+        ui.strong("File Cleanup");
+        changed |= toggle(
+            ui,
+            &mut preferences.read_only_mode,
+            "Read-only mode",
+            "Disable file cleanup actions while browsing.",
+        );
+        ui.add_space(6.0);
+        ui.strong("Welcome");
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label("Get to know Radix");
+                ui.label(
+                    egui::RichText::new("Revisit the welcome screen and guided tour.")
+                        .small()
+                        .weak(),
+                );
+            });
+            ui.add_space(12.0);
+            if ui.button("Show Welcome Screen").clicked() {
+                self.show_welcome_requested = true;
+            }
+        });
+        ui.add_space(10.0);
         if self.confirming_reset {
             ui.label("Reset all settings to their defaults? Recent scans are kept.");
             ui.horizontal(|ui| {
@@ -238,6 +265,9 @@ impl SettingsWindow {
                     self.autosave_folder_text.clear();
                     self.autosave_error = None;
                     preferences.appearance = Appearance::default();
+                    // Swift `restoreDefaultPreferences` turns read-only
+                    // mode off too.
+                    preferences.read_only_mode = false;
                     self.confirming_reset = false;
                     changed = true;
                 }

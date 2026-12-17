@@ -14,6 +14,7 @@ mod file_table;
 mod go_to_path;
 mod inspector;
 mod menus;
+mod onboarding;
 mod prefs;
 mod scan;
 mod selection;

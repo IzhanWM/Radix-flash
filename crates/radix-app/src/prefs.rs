@@ -92,6 +92,16 @@ pub enum Appearance {
     Dark,
 }
 
+/// Swift `OnboardingPage`: where the welcome screen resumes. Swift's
+/// `tour` page offers the guided tour, which is not ported yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnboardingPage {
+    #[default]
+    Welcome,
+    Access,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -99,6 +109,13 @@ pub struct Preferences {
     pub recent_targets: Vec<StoredTarget>,
     pub scan: ScanSettings,
     pub appearance: Appearance,
+    /// Swift `didCompleteOnboarding`: the welcome screen shows at launch
+    /// until it is finished.
+    pub did_complete_onboarding: bool,
+    /// Swift `onboardingPage`.
+    pub onboarding_page: OnboardingPage,
+    /// Swift `isReadOnlyMode`: file cleanup actions are off.
+    pub read_only_mode: bool,
 }
 
 impl Preferences {
@@ -253,6 +270,9 @@ mod tests {
     fn older_files_get_default_settings_and_exclusions_apply_only_when_enabled() {
         let preferences: Preferences = serde_json::from_str(r#"{"recent_targets": []}"#).unwrap();
         assert_eq!(preferences.scan, ScanSettings::default());
+        assert!(!preferences.did_complete_onboarding);
+        assert_eq!(preferences.onboarding_page, OnboardingPage::Welcome);
+        assert!(!preferences.read_only_mode);
         assert!(preferences.scan_options().include_hidden_files);
         assert!(preferences.scan_options().exclusion_patterns.is_empty());
         let mut with_exclusions = preferences;
@@ -269,6 +289,9 @@ mod tests {
         let file = root.join("nested/preferences.json");
         let mut preferences = Preferences::default();
         preferences.record_recent_target(&folder(&root));
+        preferences.did_complete_onboarding = true;
+        preferences.onboarding_page = OnboardingPage::Access;
+        preferences.read_only_mode = true;
         preferences.save(&file).unwrap();
         assert_eq!(Preferences::load(&file), preferences);
         assert_eq!(

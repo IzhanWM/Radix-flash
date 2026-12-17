@@ -187,6 +187,17 @@ impl RadixApp {
 
     /// Scans `target`, recording it in Recent Scans (Swift `prepareForScan`).
     fn start_scan(&mut self, ctx: &egui::Context, target: radix_core::snapshot::ScanTarget) {
+        self.start_scan_from(ctx, target, None);
+    }
+
+    /// [`Self::start_scan`], rescanning incrementally from `baseline` when
+    /// given (Swift `startScan(_:options:baseline:)`).
+    fn start_scan_from(
+        &mut self,
+        ctx: &egui::Context,
+        target: radix_core::snapshot::ScanTarget,
+        baseline: Option<Arc<ScanSnapshot>>,
+    ) {
         let ctx = ctx.clone();
         self.status = None;
         self.restore_navigation = None;
@@ -199,7 +210,11 @@ impl RadixApp {
         let options = self.preferences.scan_options();
         self.scan_cache.cancel_pending_sidebar_target_restore();
         self.scan_cache.prepare_for_scan_start(&target, &options);
-        self.scan.start(target, options, move || ctx.request_repaint());
+        let notify = move || ctx.request_repaint();
+        match baseline {
+            Some(baseline) => self.scan.start_rescan(target, options, baseline, notify),
+            None => self.scan.start(target, options, notify),
+        }
     }
 
     /// Swift `updateUsageStats`: records into the usage stats and saves them.
@@ -728,9 +743,9 @@ impl RadixApp {
         }
     }
 
-    /// Scans the explored target again, keeping the focus and selection
-    /// where they still exist (Swift `rescanEntireScan`; folder-only
-    /// rescans wait for the incremental scan service).
+    /// Scans the explored target again through the incremental scan
+    /// service, keeping the focus and selection where they still exist
+    /// (Swift `rescanEntireScan`).
     fn rescan(&mut self, ctx: &egui::Context) {
         let Some(loaded) = &self.loaded else { return };
         if self.scan.is_running() || self.pile.has_pending_dialog() {
@@ -741,7 +756,8 @@ impl RadixApp {
             nav: loaded.nav.clone(),
         };
         let target = loaded.snapshot.target.clone();
-        self.start_scan(ctx, target);
+        let baseline = Arc::clone(&loaded.snapshot);
+        self.start_scan_from(ctx, target, Some(baseline));
         self.restore_navigation = Some(restore);
     }
 
@@ -771,7 +787,6 @@ impl RadixApp {
     /// Runs a menu command or its shortcut.
     fn run(&mut self, ctx: &egui::Context, command: Command) {
         match command {
-            // Folder-only rescans wait for the incremental scan service.
             Command::Rescan => self.rescan_current_folder(ctx),
             Command::RescanEntireScan => self.rescan(ctx),
             Command::StopScan => {

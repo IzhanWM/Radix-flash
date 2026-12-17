@@ -215,6 +215,18 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         &self.fs
     }
 
+    /// The metadata loader the engine reads with.
+    #[must_use]
+    pub const fn metadata_loader(&self) -> &ScanMetadataLoader {
+        &self.metadata_loader
+    }
+
+    /// The processor, power and thermal inputs of the worker limits.
+    #[must_use]
+    pub const fn conditions(&self) -> SystemConditions {
+        self.conditions
+    }
+
     /// Replaces the metadata loader (package classifier, Foundation
     /// providers, firmlinks, diagnostics).
     #[must_use]

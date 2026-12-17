@@ -31,6 +31,8 @@ pub enum SearchScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableAction {
     Select(String),
+    /// ⌘-click or ⇧-click: the new selection and its primary item.
+    SelectMany(HashSet<String>, String),
     Focus(String),
     /// Show an item from the search results in its folder.
     Reveal(String),
@@ -278,6 +280,7 @@ impl FileTable {
         snapshot: &Arc<ScanSnapshot>,
         focus_id: &str,
         selected_id: Option<&str>,
+        selected_ids: &HashSet<String>,
         hidden_ids: &HashSet<String>,
     ) -> Option<TableAction> {
         self.search_bar(ui);
@@ -341,7 +344,7 @@ impl FileTable {
             .body(|body| {
                 body.rows(row_height, rows.len(), |mut row| {
                     let node = &rows[row.index()];
-                    row.set_selected(selected_id == Some(node.id.as_str()));
+                    row.set_selected(selected_ids.contains(&node.id));
                     row.col(|ui| {
                         if is_search {
                             ui.vertical(|ui| {
@@ -377,7 +380,14 @@ impl FileTable {
                     } else if response.double_clicked() && is_search {
                         action = Some(TableAction::Reveal(node.id.clone()));
                     } else if response.clicked() {
-                        action = Some(TableAction::Select(node.id.clone()));
+                        let modifiers = response.ctx.input(|input| input.modifiers);
+                        action = Some(click_selection(
+                            rows,
+                            row.index(),
+                            selected_id,
+                            selected_ids,
+                            modifiers,
+                        ));
                     }
                     response.context_menu(|ui| {
                         if ui.button("Add to Discard Pile").clicked() {
@@ -394,6 +404,52 @@ impl FileTable {
     }
 }
 
+/// What a click on `rows[index]` selects: ⌘ toggles the row, ⇧ extends
+/// the selection from the primary row to it (Finder-style), and a plain
+/// click selects only the row.
+fn click_selection(
+    rows: &[FileNodeRecord],
+    index: usize,
+    primary: Option<&str>,
+    selected: &HashSet<String>,
+    modifiers: egui::Modifiers,
+) -> TableAction {
+    let id = rows[index].id.clone();
+    if modifiers.command {
+        let mut ids = selected.clone();
+        if !ids.remove(&id) {
+            ids.insert(id.clone());
+        }
+        return if ids.is_empty() {
+            TableAction::Select(id)
+        } else {
+            let primary = if ids.contains(&id) {
+                id
+            } else {
+                primary
+                    .filter(|primary| ids.contains(*primary))
+                    .map_or_else(|| ids.iter().next().cloned().unwrap_or_default(), str::to_owned)
+            };
+            TableAction::SelectMany(ids, primary)
+        };
+    }
+    if modifiers.shift
+        && let Some(anchor) = primary.and_then(|primary| rows.iter().position(|row| row.id == primary))
+    {
+        let (start, end) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        let mut ids = selected.clone();
+        ids.extend(rows[start..=end].iter().map(|row| row.id.clone()));
+        // The anchor stays the primary item, so further ⇧-clicks extend
+        // from it.
+        return TableAction::SelectMany(ids, rows[anchor].id.clone());
+    }
+    TableAction::Select(id)
+}
+
 /// A one-line cell that truncates instead of wrapping.
 fn cell(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(text).truncate());
@@ -401,4 +457,66 @@ fn cell(ui: &mut egui::Ui, text: &str) {
 
 fn ui_header_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body) + 8.0
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+
+    fn modifiers(command: bool, shift: bool) -> egui::Modifiers {
+        egui::Modifiers {
+            command,
+            shift,
+            ..egui::Modifiers::NONE
+        }
+    }
+
+    fn ids(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn select_many(
+        rows: &[FileNodeRecord],
+        index: usize,
+        primary: Option<&str>,
+        selected: &[&str],
+        command: bool,
+        shift: bool,
+    ) -> TableAction {
+        click_selection(rows, index, primary, &ids(selected), modifiers(command, shift))
+    }
+
+    #[test]
+    fn clicks_select_toggle_and_extend() {
+        let rows: Vec<FileNodeRecord> = ["/a", "/b", "/c", "/d"]
+            .iter()
+            .map(|path| {
+                FileNodeRecord::new(radix_core::record::RecordSpec {
+                    id: (*path).to_owned(),
+                    path: (*path).to_owned(),
+                    ..radix_core::record::RecordSpec::default()
+                })
+            })
+            .collect();
+        assert_eq!(
+            select_many(&rows, 1, Some("/a"), &["/a"], false, false),
+            TableAction::Select("/b".into())
+        );
+        assert_eq!(
+            select_many(&rows, 2, Some("/a"), &["/a"], true, false),
+            TableAction::SelectMany(ids(&["/a", "/c"]), "/c".into())
+        );
+        assert_eq!(
+            select_many(&rows, 2, Some("/c"), &["/a", "/c"], true, false),
+            TableAction::SelectMany(ids(&["/a"]), "/a".into())
+        );
+        assert_eq!(
+            select_many(&rows, 3, Some("/b"), &["/b"], false, true),
+            TableAction::SelectMany(ids(&["/b", "/c", "/d"]), "/b".into())
+        );
+        assert_eq!(
+            select_many(&rows, 0, Some("/c"), &["/c"], false, true),
+            TableAction::SelectMany(ids(&["/a", "/b", "/c"]), "/c".into())
+        );
+    }
 }

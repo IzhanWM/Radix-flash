@@ -14,6 +14,7 @@ mod inspector;
 mod menus;
 mod prefs;
 mod scan;
+mod selection;
 mod settings;
 mod sidebar;
 

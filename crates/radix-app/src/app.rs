@@ -1,6 +1,7 @@
 //! The main window: scan a folder, then explore it as a disk map and a
 //! file table with breadcrumbs (the first M6 slice).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -288,7 +289,7 @@ impl RadixApp {
             }
         });
         if let Some(id) = target {
-            loaded.nav = loaded.nav.focusing(Some(&id), true);
+            loaded.nav = loaded.nav.focusing(Some(id.as_str()), true);
         }
         match step {
             Some(Navigation::Back) => loaded.nav = loaded.nav.navigating_back(),
@@ -385,8 +386,22 @@ impl eframe::App for RadixApp {
                 .map(|node| PileStatus {
                     membership: self.pile.membership(node, &loaded.snapshot),
                     refusal: self.pile.refusal(node, &loaded.snapshot),
+                    all_marked: false,
                 })
                 .unwrap_or_default();
+            let selected_ids = &loaded.nav.selected_node_ids;
+            let store = &loaded.snapshot.tree_store;
+            let pile_status = PileStatus {
+                // A marked item or a marked ancestor covers each one.
+                all_marked: selected_ids.len() > 1
+                    && selected_ids.iter().all(|id| {
+                        store
+                            .path_to(Some(id))
+                            .iter()
+                            .any(|ancestor| queued.contains(&ancestor.id))
+                    }),
+                ..pile_status
+            };
             let inspector = &mut self.inspector;
             if self.show_inspector
                 && let Some(action) = egui::Panel::right("inspector")
@@ -394,7 +409,13 @@ impl eframe::App for RadixApp {
                     .default_size(330.0)
                     .size_range(300.0..=380.0)
                     .show(ui, |ui| {
-                        inspector.show(ui, &loaded.snapshot, loaded.selected_id(), &pile_status)
+                        inspector.show(
+                            ui,
+                            &loaded.snapshot,
+                            loaded.selected_id(),
+                            &loaded.nav.selected_node_ids,
+                            &pile_status,
+                        )
                     })
                     .inner
             {
@@ -417,6 +438,7 @@ impl eframe::App for RadixApp {
                             &loaded.snapshot,
                             loaded.focus_id(),
                             loaded.selected_id(),
+                            &loaded.nav.selected_node_ids,
                             &queued,
                         )
                     })
@@ -495,9 +517,21 @@ enum AppAction {
 
 impl RadixApp {
     fn add_to_pile(&mut self, node_id: &str) {
+        self.add_many_to_pile(&[node_id.to_owned()]);
+    }
+
+    /// Marks the items with `node_ids` that are still in the scan; items
+    /// inside another one are covered by it.
+    fn add_many_to_pile(&mut self, node_ids: &[String]) {
         let Some(loaded) = &self.loaded else { return };
-        if let Some(node) = loaded.snapshot.tree_store.node_by_id(node_id).cloned() {
-            self.pile.add(&[node], &loaded.snapshot);
+        let store = &loaded.snapshot.tree_store;
+        let nodes: Vec<FileNodeRecord> = store
+            .top_level_node_ids(node_ids)
+            .iter()
+            .filter_map(|id| store.node_by_id(id).cloned())
+            .collect();
+        if !nodes.is_empty() {
+            self.pile.add(&nodes, &loaded.snapshot);
         }
     }
 
@@ -548,13 +582,12 @@ impl RadixApp {
             Command::Rescan | Command::RescanEntireScan => self.rescan(ctx),
             Command::StopScan => self.scan.cancel(),
             Command::AddSelectionToPile => {
-                if let Some(id) = self
+                let ids: Vec<String> = self
                     .loaded
                     .as_ref()
-                    .and_then(|loaded| loaded.selected_id().map(str::to_owned))
-                {
-                    self.add_to_pile(&id);
-                }
+                    .map(|loaded| loaded.nav.selected_node_ids.iter().cloned().collect())
+                    .unwrap_or_default();
+                self.add_many_to_pile(&ids);
             }
             Command::ReviewPile => {
                 if self.loaded.is_some() {
@@ -624,6 +657,7 @@ impl RadixApp {
             | AppAction::Table(TableAction::AddToPile(id)) => {
                 self.add_to_pile(&id);
             }
+            AppAction::Inspector(InspectorAction::AddManyToPile(ids)) => self.add_many_to_pile(&ids),
             AppAction::Inspector(InspectorAction::RemoveFromPile(id)) => self.pile.remove(&id),
             AppAction::Trashed(outcome) => self.apply_trash(&outcome),
             AppAction::Command(command) => self.run(ctx, command),
@@ -672,8 +706,9 @@ impl RadixApp {
         };
         let nav = &loaded.nav;
         loaded.nav = match navigation {
-            Navigation::Select(id) => nav.selecting(Some(&id)),
-            Navigation::Focus(id) => nav.focusing(Some(&id), true),
+            Navigation::Select(id) => nav.selecting(Some(id.as_str())),
+            Navigation::SelectMany(ids, primary) => nav.selecting_many(&ids, Some(primary.as_str())),
+            Navigation::Focus(id) => nav.focusing(Some(id.as_str()), true),
             Navigation::SelectAndFocus(id) => nav.selecting_and_focusing(&id),
             Navigation::Reveal(id) => nav.revealing(&id),
             Navigation::FocusParent => nav.navigating_to_parent(),
@@ -687,6 +722,7 @@ impl RadixApp {
 /// Selection and focus changes from any panel.
 enum Navigation {
     Select(String),
+    SelectMany(HashSet<String>, String),
     Focus(String),
     SelectAndFocus(String),
     Reveal(String),
@@ -708,6 +744,7 @@ impl Navigation {
     fn from_table(action: TableAction) -> Option<Self> {
         match action {
             TableAction::Select(id) => Some(Self::Select(id)),
+            TableAction::SelectMany(ids, primary) => Some(Self::SelectMany(ids, primary)),
             TableAction::Focus(id) => Some(Self::Focus(id)),
             TableAction::Reveal(id) => Some(Self::Reveal(id)),
             TableAction::AddToPile(_) => None,

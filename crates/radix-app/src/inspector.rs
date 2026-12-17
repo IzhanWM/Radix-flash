@@ -2,11 +2,15 @@
 //! sections): what the selected item is, how much it takes up, scan
 //! warnings below it, and its largest children.
 
+use std::collections::HashSet;
+
 use eframe::egui;
 use radix_core::format;
 use radix_core::labels::item_kind;
 use radix_core::record::{FileNodeRecord, ScanWarning};
 use radix_core::snapshot::ScanSnapshot;
+
+use crate::selection::SelectionSummary;
 
 /// Swift `largestChildren(of:)`: the first children in display order.
 const LARGEST_CHILDREN: usize = 3;
@@ -17,6 +21,8 @@ pub enum InspectorAction {
     Select(String),
     SelectAndFocus(String),
     AddToPile(String),
+    /// Mark several items (a multi-item selection's top-level items).
+    AddManyToPile(Vec<String>),
     RemoveFromPile(String),
     ReviewPile,
 }
@@ -28,11 +34,21 @@ pub struct PileStatus {
     pub membership: Option<FileNodeRecord>,
     /// Why the selection cannot be marked, if it cannot.
     pub refusal: Option<&'static str>,
+    /// For a multi-item selection: every item is already marked.
+    pub all_marked: bool,
 }
+
+/// Swift `InspectorSelectedItemsSection.defaultVisibleCount`.
+const SELECTED_ITEMS_SHOWN: usize = 3;
 
 #[derive(Debug, Default)]
 pub struct Inspector {
     shows_warnings: bool,
+    /// The multi-selection summary, kept while the tree and selection stay
+    /// the same so it is not rebuilt every frame.
+    summary: Option<(u64, HashSet<String>, SelectionSummary)>,
+    /// The selection whose item list is expanded.
+    expanded_selection: Option<HashSet<String>>,
 }
 
 /// Swift `relevantWarnings(for:)`: warnings at or below the node's path.
@@ -68,14 +84,36 @@ fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::
 }
 
 impl Inspector {
-    /// Draws the inspector for `selected_id`; returns what the user did.
+    /// Draws the inspector for the selection (`selected_id` is the primary
+    /// item of `selected_ids`); returns what the user did.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         snapshot: &ScanSnapshot,
         selected_id: Option<&str>,
+        selected_ids: &HashSet<String>,
         pile: &PileStatus,
     ) -> Option<InspectorAction> {
+        if selected_ids.len() > 1 {
+            let content_id = snapshot.tree_store.content_id();
+            let current = self
+                .summary
+                .as_ref()
+                .is_some_and(|(id, ids, _)| *id == content_id && ids == selected_ids);
+            if !current {
+                let summary = SelectionSummary::new(selected_ids, &snapshot.tree_store);
+                self.summary = Some((content_id, selected_ids.clone(), summary));
+            }
+            let Some((_, _, summary)) = self.summary.take() else {
+                return None;
+            };
+            let mut action = None;
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                action = self.multiple(ui, snapshot, selected_ids, &summary, pile);
+            });
+            self.summary = Some((content_id, selected_ids.clone(), summary));
+            return action;
+        }
         let Some(node) = selected_id.and_then(|id| snapshot.tree_store.node_by_id(id)) else {
             ui.add_space(ui.available_height() / 3.0);
             ui.vertical_centered(|ui| {
@@ -91,6 +129,129 @@ impl Inspector {
         let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             action = self.contents(ui, snapshot, node, pile);
+        });
+        action
+    }
+
+    /// Swift `InspectorMultiSelectionView`.
+    fn multiple(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &ScanSnapshot,
+        selected_ids: &HashSet<String>,
+        summary: &SelectionSummary,
+        pile: &PileStatus,
+    ) -> Option<InspectorAction> {
+        let mut action = None;
+        section(ui, "", |ui| {
+            ui.label(egui::RichText::new(summary.title()).heading());
+            let breakdown = summary.breakdown();
+            if !breakdown.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(breakdown).small().weak()).truncate());
+            }
+        });
+
+        section(ui, "Storage", |ui| {
+            ui.label(
+                egui::RichText::new(format::size(summary.allocated_size))
+                    .size(22.0)
+                    .strong(),
+            );
+            ui.label(egui::RichText::new("Allocated").small().weak());
+            ui.horizontal(|ui| {
+                let scan = format::percentage(summary.allocated_size, snapshot.root().allocated_size)
+                    .unwrap_or_else(|| "—".to_owned());
+                ui.label(egui::RichText::new(scan).strong());
+                ui.label(egui::RichText::new("of scan").weak());
+            });
+            for note in summary.storage_notes() {
+                ui.label(egui::RichText::new(note).small().weak());
+            }
+        });
+
+        if summary.shares_storage {
+            // Swift `InspectorMultiSharedStorageSection`.
+            section(ui, "", |ui| {
+                let title = if summary.known_clones {
+                    "Shared APFS storage"
+                } else {
+                    "May share APFS storage"
+                };
+                ui.label(egui::RichText::new(title).strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Some selected files may share APFS storage. Allocated totals reflect Radix’s storage attribution and may differ from the space reclaimed by deletion.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        }
+
+        // Swift `InspectorSelectedItemsSection`: the three largest, then
+        // all of them on request.
+        let expanded = self.expanded_selection.as_ref() == Some(selected_ids);
+        let count = summary.nodes.len();
+        let mut toggle = false;
+        section(ui, "Selected Items", |ui| {
+            let limit = if expanded { count } else { SELECTED_ITEMS_SHOWN };
+            for node in summary.largest(limit) {
+                let response = ui
+                    .horizontal(|ui| {
+                        let name = ui.add(
+                            egui::Label::new(&node.name)
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format::size(node.allocated_size))
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                        name
+                    })
+                    .inner;
+                if response.on_hover_text(&node.path).clicked() {
+                    action = Some(InspectorAction::Select(node.id.clone()));
+                }
+            }
+            if count > SELECTED_ITEMS_SHOWN {
+                let title = if expanded {
+                    "Show Less".to_owned()
+                } else {
+                    format!("Show {} More", count - SELECTED_ITEMS_SHOWN)
+                };
+                if ui.link(title).clicked() {
+                    toggle = true;
+                }
+            }
+        });
+        if toggle {
+            self.expanded_selection = if expanded {
+                None
+            } else {
+                Some(selected_ids.clone())
+            };
+        }
+
+        section(ui, "Discard Pile", |ui| {
+            if pile.all_marked {
+                ui.label(
+                    egui::RichText::new("All selected items are in the Discard Pile.")
+                        .small()
+                        .weak(),
+                );
+            } else if summary.missing > 0 {
+                ui.label(
+                    egui::RichText::new("Some selected items are no longer available in this scan.")
+                        .small()
+                        .weak(),
+                );
+            } else if ui.button("Add to Discard Pile").on_hover_text("⇧⌘L").clicked() {
+                action = Some(InspectorAction::AddManyToPile(summary.top_level_ids()));
+            }
         });
         action
     }

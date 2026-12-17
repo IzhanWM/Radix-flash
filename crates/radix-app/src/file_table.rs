@@ -61,6 +61,8 @@ pub struct FileTable {
     search: ChartLayoutLoader<Vec<FileNodeRecord>>,
     searching: Option<RowsKey>,
     search_service: Arc<Mutex<FileSearchService>>,
+    /// Focus the search field on the next frame (⌘F, ⇧⌘F).
+    focus_search_field: bool,
 }
 
 impl std::fmt::Debug for FileTable {
@@ -88,6 +90,7 @@ impl FileTable {
             search: ChartLayoutLoader::new().with_notify(move || ctx.request_repaint()),
             searching: None,
             search_service: Arc::new(Mutex::new(FileSearchService::new())),
+            focus_search_field: false,
         }
     }
 
@@ -111,13 +114,24 @@ impl FileTable {
         self.pending_search = None;
     }
 
+    /// Swift "Search Current Contents" and "Search Entire Scan": sets the
+    /// scope and focuses the search field.
+    pub const fn focus_search(&mut self, scope: SearchScope) {
+        self.scope = scope;
+        self.focus_search_field = true;
+    }
+
     fn search_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.add(
+            let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query.text)
                     .hint_text("Search")
                     .desired_width(200.0),
             );
+            if self.focus_search_field {
+                field.request_focus();
+                self.focus_search_field = false;
+            }
             egui::ComboBox::from_id_salt("kind-filter")
                 .selected_text(match self.query.item_kind {
                     None => "Any Kind",

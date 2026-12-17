@@ -11,6 +11,7 @@ mod discard_pile;
 mod file_table;
 mod go_to_path;
 mod inspector;
+mod menus;
 mod prefs;
 mod scan;
 mod settings;

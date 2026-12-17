@@ -10,9 +10,10 @@ use radix_core::snapshot::ScanSnapshot;
 
 use crate::chart_view::{ChartAction, ChartKind, ChartSettings, ChartView};
 use crate::discard_pile::{DiscardPile, PileEvent, TrashOutcome};
-use crate::file_table::{FileTable, TableAction};
+use crate::file_table::{FileTable, SearchScope, TableAction};
 use crate::go_to_path::{GoToPath, GoToPathAction};
 use crate::inspector::{Inspector, InspectorAction, PileStatus};
+use crate::menus::{self, Command, MenuState};
 use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
 use crate::settings::{SettingsWindow, theme_preference};
@@ -55,6 +56,7 @@ pub struct RadixApp {
     status: Option<String>,
     renderer: String,
     show_about: bool,
+    show_inspector: bool,
     /// Where a rescan of the explored target should return to.
     restore_navigation: Option<RestoredNavigation>,
 }
@@ -114,6 +116,7 @@ impl RadixApp {
             status: None,
             renderer,
             show_about: false,
+            show_inspector: true,
             restore_navigation: None,
         };
         if let Some(path) = initial_path {
@@ -294,30 +297,15 @@ impl eframe::App for RadixApp {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<AppAction> = Vec::new();
 
-        // ⇧⌘L adds the selection to the Discard Pile; ⌘Z and ⇧⌘Z undo and
-        // redo Discard Pile changes.
-        let shortcut = |modifiers, key| egui::KeyboardShortcut::new(modifiers, key);
-        let command_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        ctx.input_mut(|input| {
-            if input.consume_shortcut(&shortcut(command_shift, egui::Key::L)) {
-                actions.push(AppAction::AddSelectionToPile);
-            }
-            if input.consume_shortcut(&shortcut(command_shift, egui::Key::Z)) {
-                actions.push(AppAction::RedoPile);
-            }
-            if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z)) {
-                actions.push(AppAction::UndoPile);
-            }
-            if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::R)) {
-                actions.push(AppAction::Rescan);
-            }
-            if input.consume_shortcut(&shortcut(command_shift, egui::Key::G)) {
-                actions.push(AppAction::GoToPath);
-            }
-            if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-                actions.push(AppAction::ToggleSettings);
-            }
-        });
+        actions.extend(menus::consume_shortcuts(&ctx).into_iter().map(AppAction::Command));
+
+        let menu_state = self.menu_state();
+        if let Some(command) = egui::Panel::top("menu")
+            .show(ui, |ui| menus::menu_bar(ui, menu_state))
+            .inner
+        {
+            actions.push(AppAction::Command(command));
+        }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -360,14 +348,15 @@ impl eframe::App for RadixApp {
                 })
                 .unwrap_or_default();
             let inspector = &mut self.inspector;
-            if let Some(action) = egui::Panel::right("inspector")
-                .resizable(true)
-                .default_size(330.0)
-                .size_range(300.0..=380.0)
-                .show(ui, |ui| {
-                    inspector.show(ui, &loaded.snapshot, loaded.selected_id.as_deref(), &pile_status)
-                })
-                .inner
+            if self.show_inspector
+                && let Some(action) = egui::Panel::right("inspector")
+                    .resizable(true)
+                    .default_size(330.0)
+                    .size_range(300.0..=380.0)
+                    .show(ui, |ui| {
+                        inspector.show(ui, &loaded.snapshot, loaded.selected_id.as_deref(), &pile_status)
+                    })
+                    .inner
             {
                 actions.push(AppAction::Inspector(action));
             }
@@ -457,14 +446,9 @@ enum AppAction {
     Table(TableAction),
     Chart(ChartAction),
     Trashed(TrashOutcome),
-    AddSelectionToPile,
-    UndoPile,
-    RedoPile,
-    ToggleSettings,
+    Command(Command),
     SettingsChanged,
-    GoToPath,
     WentToPath(GoToPathAction),
-    Rescan,
 }
 
 impl RadixApp {
@@ -491,6 +475,73 @@ impl RadixApp {
         let target = loaded.snapshot.target.clone();
         self.start_scan(ctx, target);
         self.restore_navigation = Some(restore);
+    }
+
+    fn menu_state(&self) -> MenuState {
+        MenuState {
+            has_scan: self.loaded.is_some(),
+            is_scanning: self.scan.is_running(),
+            has_selection: self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.selected_id.is_some()),
+            can_undo: self.pile.can_undo(),
+            can_redo: self.pile.can_redo(),
+            shows_inspector: self.show_inspector,
+            shows_treemap: self.chart.kind == ChartKind::Treemap,
+        }
+    }
+
+    /// Runs a menu command or its shortcut.
+    fn run(&mut self, ctx: &egui::Context, command: Command) {
+        match command {
+            // Folder-only rescans wait for the incremental scan service.
+            Command::Rescan | Command::RescanEntireScan => self.rescan(ctx),
+            Command::StopScan => self.scan.cancel(),
+            Command::AddSelectionToPile => {
+                if let Some(id) = self.loaded.as_ref().and_then(|loaded| loaded.selected_id.clone()) {
+                    self.add_to_pile(&id);
+                }
+            }
+            Command::ReviewPile => {
+                if self.loaded.is_some() {
+                    self.pile.shows_review = true;
+                }
+            }
+            Command::UndoPile => {
+                self.pile.undo();
+            }
+            Command::RedoPile => {
+                self.pile.redo();
+            }
+            Command::SearchCurrentContents => self.table.focus_search(SearchScope::CurrentFolder),
+            Command::SearchEntireScan => self.table.focus_search(SearchScope::EntireScan),
+            Command::ShowSunburst => self.chart.kind = ChartKind::Sunburst,
+            Command::ShowTreemap => self.chart.kind = ChartKind::Treemap,
+            Command::ToggleInspector => self.show_inspector = !self.show_inspector,
+            Command::GoToPath => self.open_go_to_path(),
+            Command::GoToParent => self.apply_navigation(Some(Navigation::FocusParent)),
+            Command::ZoomIntoSelection => {
+                // Swift `zoomIntoSelection`: only folders with shown contents.
+                let target = self.loaded.as_ref().and_then(|loaded| {
+                    let id = loaded.selected_id.as_deref()?;
+                    let store = &loaded.snapshot.tree_store;
+                    let node = store.node_by_id(id)?;
+                    (node.is_directory && store.contains_children(Some(id))).then(|| id.to_owned())
+                });
+                if let Some(id) = target {
+                    self.apply_navigation(Some(Navigation::Focus(id)));
+                }
+            }
+            Command::BackToScanRoot => {
+                let root = self.loaded.as_ref().map(|loaded| loaded.snapshot.root().id.clone());
+                if let Some(root) = root {
+                    self.apply_navigation(Some(Navigation::Focus(root)));
+                }
+            }
+            Command::Settings => self.settings.is_open = !self.settings.is_open,
+            Command::About => self.show_about = !self.show_about,
+        }
     }
 
     /// Swift `presentGoToPath`: only with a scan, no scan running, and no
@@ -524,20 +575,8 @@ impl RadixApp {
                 self.add_to_pile(&id);
             }
             AppAction::Inspector(InspectorAction::RemoveFromPile(id)) => self.pile.remove(&id),
-            AppAction::AddSelectionToPile => {
-                if let Some(id) = self.loaded.as_ref().and_then(|loaded| loaded.selected_id.clone()) {
-                    self.add_to_pile(&id);
-                }
-            }
-            AppAction::UndoPile => {
-                self.pile.undo();
-            }
-            AppAction::RedoPile => {
-                self.pile.redo();
-            }
             AppAction::Trashed(outcome) => self.apply_trash(&outcome),
-            AppAction::GoToPath => self.open_go_to_path(),
-            AppAction::Rescan => self.rescan(ctx),
+            AppAction::Command(command) => self.run(ctx, command),
             AppAction::WentToPath(GoToPathAction::Focus(id)) => {
                 self.table.show_current_contents();
                 self.apply_navigation(Some(Navigation::Focus(id)));
@@ -546,7 +585,6 @@ impl RadixApp {
                 self.table.show_current_contents();
                 self.apply_navigation(Some(Navigation::Reveal(id)));
             }
-            AppAction::ToggleSettings => self.settings.is_open = !self.settings.is_open,
             AppAction::SettingsChanged => {
                 self.save_preferences();
                 ctx.set_theme(theme_preference(self.preferences.appearance));

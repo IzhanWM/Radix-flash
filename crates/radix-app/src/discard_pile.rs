@@ -251,6 +251,16 @@ impl DiscardPile {
         self.history.change(pile, "Remove from Discard Pile");
     }
 
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
     pub fn undo(&mut self) -> bool {
         self.history.undo()
     }

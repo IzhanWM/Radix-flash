@@ -104,9 +104,7 @@ impl Inspector {
                 let summary = SelectionSummary::new(selected_ids, &snapshot.tree_store);
                 self.summary = Some((content_id, selected_ids.clone(), summary));
             }
-            let Some((_, _, summary)) = self.summary.take() else {
-                return None;
-            };
+            let (_, _, summary) = self.summary.take()?;
             let mut action = None;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 action = self.multiple(ui, snapshot, selected_ids, &summary, pile);

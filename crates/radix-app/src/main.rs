@@ -8,6 +8,7 @@ mod app;
 mod archive;
 mod build_info;
 mod chart_view;
+mod comparison;
 mod discard_pile;
 mod file_table;
 mod go_to_path;

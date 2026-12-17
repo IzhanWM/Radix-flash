@@ -12,6 +12,7 @@ use radix_core::snapshot::ScanSnapshot;
 
 use crate::archive::{ArchiveController, ArchiveOutcome, ArchiveRequest, ArchiveSheet};
 use crate::chart_view::{ChartAction, ChartKind, ChartSettings, ChartView};
+use crate::comparison::{CompareSetup, ComparisonAction, ComparisonView};
 use crate::discard_pile::{DiscardPile, PileDrag, PileEvent, TrashOutcome};
 use crate::file_table::{FileTable, SearchScope, TableAction};
 use crate::go_to_path::{GoToPath, GoToPathAction};
@@ -85,6 +86,9 @@ pub struct RadixApp {
     /// Saves a snapshot after each full scan, without a progress window.
     autosave: ArchiveController,
     archive_sheet: ArchiveSheet,
+    compare_setup: CompareSetup,
+    /// A comparison on screen in place of the workspace.
+    comparison: Option<ComparisonView>,
     /// Whether the running archive operation is an import.
     archive_is_import: bool,
 }
@@ -157,6 +161,8 @@ impl RadixApp {
             archive: ArchiveController::default(),
             autosave: ArchiveController::default(),
             archive_sheet: ArchiveSheet::default(),
+            compare_setup: CompareSetup::default(),
+            comparison: None,
             archive_is_import: false,
         };
         if let Some(path) = initial_path {
@@ -171,6 +177,7 @@ impl RadixApp {
         self.status = None;
         self.restore_navigation = None;
         self.folder_rescan = None;
+        self.comparison = None;
         self.path_input.clone_from(&target.path);
         self.active_path = Some(target.path.clone());
         self.preferences.record_recent_target(&target);
@@ -242,6 +249,7 @@ impl RadixApp {
                 self.active_path = Some(snapshot.target.path.clone());
                 self.restore_navigation = None;
                 self.folder_rescan = None;
+                self.comparison = None;
                 self.loaded = Some(Loaded::new(snapshot, &NavigationState::empty()));
                 self.chart.reset();
                 self.table.reset();
@@ -469,7 +477,12 @@ impl eframe::App for RadixApp {
             actions.push(AppAction::Sidebar(action));
         }
 
-        if let Some(loaded) = self.loaded.as_mut() {
+        if let Some(view) = self.comparison.as_mut() {
+            let action = egui::CentralPanel::default().show(ui, |ui| view.show(ui)).inner;
+            if action == Some(ComparisonAction::BackToScan) {
+                self.comparison = None;
+            }
+        } else if let Some(loaded) = self.loaded.as_mut() {
             let queued = self.pile.root_ids(&loaded.snapshot);
             egui::Panel::top("location").show(ui, |ui| {
                 ui.add_space(2.0);
@@ -581,6 +594,10 @@ impl eframe::App for RadixApp {
             actions.push(AppAction::Archive(request));
         }
         self.archive.show_progress(&ctx);
+        let current = self.loaded.as_ref().map(|loaded| Arc::clone(&loaded.snapshot));
+        if let Some(view) = self.compare_setup.show(&ctx, current.as_ref()) {
+            self.comparison = Some(view);
+        }
         if self.settings.show(&ctx, &mut self.preferences) {
             actions.push(AppAction::SettingsChanged);
         }
@@ -747,6 +764,11 @@ impl RadixApp {
                     && !self.archive.is_running()
                 {
                     self.archive_sheet.open_export(&loaded.snapshot);
+                }
+            }
+            Command::CompareScans => {
+                if !self.scan.is_running() && !self.compare_setup.is_comparing() {
+                    self.compare_setup.open(self.loaded.is_some());
                 }
             }
             Command::ImportSnapshot => {

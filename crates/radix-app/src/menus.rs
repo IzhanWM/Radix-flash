@@ -10,6 +10,7 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 pub enum Command {
     ExportSnapshot,
     ImportSnapshot,
+    CompareScans,
     Rescan,
     RescanEntireScan,
     StopScan,
@@ -71,6 +72,7 @@ impl Command {
             Self::Settings => shortcut(COMMAND, Key::Comma),
             Self::ExportSnapshot => shortcut(COMMAND_SHIFT, Key::E),
             Self::ImportSnapshot => shortcut(COMMAND_SHIFT, Key::I),
+            Self::CompareScans => shortcut(COMMAND_SHIFT, Key::D),
             Self::ReviewPile
             | Self::ShowSunburst
             | Self::ShowTreemap
@@ -81,10 +83,11 @@ impl Command {
 }
 
 /// Every command with a shortcut, most modifiers first.
-const SHORTCUT_COMMANDS: [Command; 17] = [
+const SHORTCUT_COMMANDS: [Command; 18] = [
     Command::ToggleInspector,
     Command::ExportSnapshot,
     Command::ImportSnapshot,
+    Command::CompareScans,
     Command::RescanEntireScan,
     Command::AddSelectionToPile,
     Command::RedoPile,
@@ -153,6 +156,8 @@ pub fn menu_bar(ui: &mut egui::Ui, state: MenuState) -> Option<Command> {
                 !state.is_scanning,
             );
             item(ui, "Export Snapshot…", Command::ExportSnapshot, explorable);
+            ui.separator();
+            item(ui, "Compare Scans…", Command::CompareScans, !state.is_scanning);
             ui.separator();
             item(ui, "Rescan Current Folder", Command::Rescan, explorable);
             item(ui, "Rescan Entire Scan", Command::RescanEntireScan, explorable);
@@ -238,6 +243,7 @@ mod tests {
         let all = [
             Command::ExportSnapshot,
             Command::ImportSnapshot,
+            Command::CompareScans,
             Command::Rescan,
             Command::RescanEntireScan,
             Command::StopScan,

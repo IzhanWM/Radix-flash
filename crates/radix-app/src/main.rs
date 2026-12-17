@@ -19,6 +19,7 @@ mod scan;
 mod selection;
 mod settings;
 mod sidebar;
+mod usage_stats;
 
 use eframe::egui;
 

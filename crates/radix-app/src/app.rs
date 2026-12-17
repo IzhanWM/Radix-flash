@@ -22,6 +22,7 @@ use crate::prefs::Preferences;
 use crate::scan::{ScanController, ScanOutcome, scan_target};
 use crate::settings::{SettingsWindow, theme_preference};
 use crate::sidebar::{Sidebar, SidebarAction};
+use crate::usage_stats::{UsageStats, UsageStatsStore};
 
 /// Swift `WorkspaceSplitView`'s default share for the disk map.
 const WORKSPACE_TOP_FRACTION: f32 = 0.56;
@@ -70,6 +71,8 @@ pub struct RadixApp {
     pile: DiscardPile,
     preferences: Preferences,
     settings: SettingsWindow,
+    /// Swift `AppModel.usageStats`.
+    usage: UsageStatsStore,
     go_to_path: GoToPath,
     preferences_path: Option<std::path::PathBuf>,
     /// The path of the target being scanned or explored.
@@ -149,6 +152,7 @@ impl RadixApp {
             pile: DiscardPile::default(),
             preferences,
             settings: SettingsWindow::default(),
+            usage: UsageStatsStore::load_default(),
             go_to_path: GoToPath::default(),
             preferences_path,
             active_path: None,
@@ -185,6 +189,13 @@ impl RadixApp {
         self.scan.start(target, self.preferences.scan_options(), move || {
             ctx.request_repaint()
         });
+    }
+
+    /// Swift `updateUsageStats`: records into the usage stats and saves them.
+    fn record_usage(&mut self, update: impl FnOnce(&mut UsageStats)) {
+        if let Err(error) = self.usage.update(update) {
+            self.status = Some(format!("Could not save stats: {error}"));
+        }
     }
 
     fn save_preferences(&mut self) {
@@ -276,6 +287,9 @@ impl RadixApp {
                     .take()
                     .filter(|restore| restore.target_id == snapshot.target.id);
                 let snapshot: Arc<ScanSnapshot> = Arc::from(snapshot);
+                // Swift `onScanFinished`; folder rescans spliced in place
+                // are not counted, as in Swift.
+                self.record_usage(|stats| stats.record_completed_scan(&snapshot));
                 self.autosave_snapshot(ctx, &snapshot);
                 self.loaded = Some(match restored {
                     // A missing focus moves to its nearest surviving
@@ -601,7 +615,11 @@ impl eframe::App for RadixApp {
         if let Some(view) = self.compare_setup.show(&ctx, current.as_ref()) {
             self.comparison = Some(view);
         }
-        if self.settings.show(&ctx, &mut self.preferences) {
+        let is_scanning = self.scan.is_running();
+        if self
+            .settings
+            .show(&ctx, &mut self.preferences, &mut self.usage, is_scanning)
+        {
             actions.push(AppAction::SettingsChanged);
         }
 
@@ -952,13 +970,29 @@ impl RadixApp {
             }
             AppAction::Inspector(action) => self.apply_navigation(Navigation::from_inspector(action)),
             AppAction::Table(action) => self.apply_navigation(Navigation::from_table(action)),
-            AppAction::Chart(action) => self.apply_navigation(Navigation::from_chart(action)),
+            AppAction::Chart(action) => {
+                // Swift `onSegmentClick`: a sunburst click that selects or zooms.
+                if self.chart.kind == ChartKind::Sunburst
+                    && matches!(
+                        action,
+                        ChartAction::Select(_) | ChartAction::ToggleSelect(_) | ChartAction::Focus(_)
+                    )
+                {
+                    self.record_usage(UsageStats::record_sunburst_segment_click);
+                }
+                self.apply_navigation(Navigation::from_chart(action));
+            }
         }
     }
 
     /// Removes the items now in the Trash from the snapshot (Swift
     /// `replaceOptimisticTrashVisibility`, without the reconciling rescan).
     fn apply_trash(&mut self, outcome: &TrashOutcome) {
+        // Swift `recordTrashMove`, counted in the tree the items were in.
+        let tree = self.loaded.as_ref().map(|loaded| Arc::clone(&loaded.snapshot));
+        self.record_usage(|stats| {
+            stats.record_trash_move(&outcome.moved, tree.as_ref().map(|snapshot| &snapshot.tree_store));
+        });
         let Some(loaded) = self.loaded.as_mut() else {
             return;
         };

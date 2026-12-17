@@ -9,6 +9,7 @@ use radix_core::snapshot::{ScanTarget, ScanTargetKind};
 use radix_fs::FileSystem;
 use radix_scan::engine::default_mounted_file_systems;
 
+use crate::discard_pile::PileDrag;
 use crate::prefs::StoredTarget;
 
 /// What the user did in the sidebar.
@@ -17,6 +18,8 @@ pub enum SidebarAction {
     Scan(ScanTarget),
     RemoveRecent(String),
     ReviewPile,
+    /// Items dropped on the Discard Pile button.
+    AddToPile(Vec<String>),
 }
 
 /// A row: the target and its subtitle (path, or a volume's free space).
@@ -120,8 +123,21 @@ impl Sidebar {
                 let subtitle = summary.unwrap_or_else(|| "Empty".to_owned());
                 let text = format!("Discard Pile\n{subtitle}");
                 let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 40.0));
-                if ui.add(button).on_hover_text("Review the Discard Pile").clicked() {
+                let response = ui.add(button).on_hover_text("Review the Discard Pile");
+                if response.clicked() {
                     action = Some(SidebarAction::ReviewPile);
+                }
+                // Dragged table rows drop here.
+                if response.dnd_hover_payload::<PileDrag>().is_some() {
+                    ui.painter().rect_stroke(
+                        response.rect,
+                        6.0,
+                        egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(drag) = response.dnd_release_payload::<PileDrag>() {
+                    action = Some(SidebarAction::AddToPile(drag.0.clone()));
                 }
                 ui.add_space(6.0);
             });

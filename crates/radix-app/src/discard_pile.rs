@@ -23,6 +23,26 @@ pub struct TrashOutcome {
     pub failures: Vec<(String, String)>,
 }
 
+/// The IDs of items being dragged to the Discard Pile (the drag-and-drop
+/// payload; Swift drags rows onto `DiscardPileSidebarButton`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PileDrag(pub Vec<String>);
+
+impl PileDrag {
+    /// "name" for one item, "N items" for more.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self.0.as_slice() {
+            [one] => one
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(one)
+                .to_owned(),
+            many => format!("{} items", many.len()),
+        }
+    }
+}
+
 /// Something the app must apply to its snapshot.
 #[derive(Debug)]
 pub enum PileEvent {
@@ -488,6 +508,13 @@ mod tests {
             ]),
             Some(CloudStorageImpact::StoredInCloud)
         );
+    }
+
+    #[test]
+    fn drag_label_names_one_item_and_counts_more() {
+        assert_eq!(PileDrag(vec!["/Users/me/Movies".into()]).label(), "Movies");
+        assert_eq!(PileDrag(vec!["/a".into(), "/b".into()]).label(), "2 items");
+        assert_eq!(PileDrag(vec!["/".into()]).label(), "/");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
 use crate::chart_view::{ChartAction, ChartKind, ChartSettings, ChartView};
-use crate::discard_pile::{DiscardPile, PileEvent, TrashOutcome};
+use crate::discard_pile::{DiscardPile, PileDrag, PileEvent, TrashOutcome};
 use crate::file_table::{FileTable, SearchScope, TableAction};
 use crate::go_to_path::{GoToPath, GoToPathAction};
 use crate::inspector::{Inspector, InspectorAction, PileStatus};
@@ -484,6 +484,21 @@ impl eframe::App for RadixApp {
             actions.push(AppAction::SettingsChanged);
         }
 
+        // What is being dragged to the Discard Pile follows the pointer.
+        if let Some(drag) = egui::DragAndDrop::payload::<PileDrag>(&ctx)
+            && let Some(pointer) = ctx.input(|input| input.pointer.latest_pos())
+        {
+            egui::Area::new(egui::Id::unique("pile-drag"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pointer + egui::vec2(14.0, 14.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(drag.label());
+                    });
+                });
+        }
+
         // Actions change what the panels show, so draw again.
         if !actions.is_empty() {
             ctx.request_repaint();
@@ -649,6 +664,7 @@ impl RadixApp {
                 self.preferences.remove_recent_target(&path);
                 self.save_preferences();
             }
+            AppAction::Sidebar(SidebarAction::AddToPile(ids)) => self.add_many_to_pile(&ids),
             AppAction::Sidebar(SidebarAction::ReviewPile)
             | AppAction::Inspector(InspectorAction::ReviewPile) => {
                 self.pile.shows_review = true;
@@ -707,6 +723,18 @@ impl RadixApp {
         let nav = &loaded.nav;
         loaded.nav = match navigation {
             Navigation::Select(id) => nav.selecting(Some(id.as_str())),
+            Navigation::Toggle(id) => {
+                let mut ids = nav.selected_node_ids.clone();
+                if !ids.remove(&id) {
+                    ids.insert(id.clone());
+                }
+                if ids.is_empty() {
+                    nav.selecting(None)
+                } else {
+                    let primary = ids.contains(&id).then_some(id.as_str());
+                    nav.selecting_many(&ids, primary)
+                }
+            }
             Navigation::SelectMany(ids, primary) => nav.selecting_many(&ids, Some(primary.as_str())),
             Navigation::Focus(id) => nav.focusing(Some(id.as_str()), true),
             Navigation::SelectAndFocus(id) => nav.selecting_and_focusing(&id),
@@ -722,6 +750,8 @@ impl RadixApp {
 /// Selection and focus changes from any panel.
 enum Navigation {
     Select(String),
+    /// Add to the selection or take out (⌘-click).
+    Toggle(String),
     SelectMany(HashSet<String>, String),
     Focus(String),
     SelectAndFocus(String),
@@ -754,6 +784,7 @@ impl Navigation {
     fn from_chart(action: ChartAction) -> Option<Self> {
         Some(match action {
             ChartAction::Select(id) => Self::Select(id),
+            ChartAction::ToggleSelect(id) => Self::Toggle(id),
             ChartAction::Focus(id) => Self::Focus(id),
             ChartAction::FocusParent => Self::FocusParent,
         })

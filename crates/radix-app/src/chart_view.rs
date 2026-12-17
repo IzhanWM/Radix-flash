@@ -58,6 +58,8 @@ impl ChartKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChartAction {
     Select(String),
+    /// ⌘-click: add the item to the selection or take it out.
+    ToggleSelect(String),
     Focus(String),
     FocusParent,
 }
@@ -553,7 +555,11 @@ fn click_action(
             .is_some_and(|node| node.is_directory);
         return is_directory.then(|| ChartAction::Focus(node_id.to_owned()));
     }
-    response
-        .clicked()
-        .then(|| ChartAction::Select(node_id.to_owned()))
+    response.clicked().then(|| {
+        if response.ctx.input(|input| input.modifiers.command) {
+            ChartAction::ToggleSelect(node_id.to_owned())
+        } else {
+            ChartAction::Select(node_id.to_owned())
+        }
+    })
 }

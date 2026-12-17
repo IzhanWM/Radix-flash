@@ -17,6 +17,8 @@ use radix_core::labels::item_kind;
 use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
+use crate::discard_pile::PileDrag;
+
 /// Swift `FileBrowserModel.searchDebounceDuration`.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
 
@@ -312,7 +314,7 @@ impl FileTable {
         let header_height = ui_header_height(ui);
         egui_extras::TableBuilder::new(ui)
             .striped(true)
-            .sense(egui::Sense::click())
+            .sense(egui::Sense::click_and_drag())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(egui_extras::Column::remainder().at_least(160.0).clip(true))
             .column(egui_extras::Column::auto().at_least(72.0))
@@ -375,6 +377,16 @@ impl FileTable {
                         }
                     });
                     let response = row.response();
+                    // Rows drag to the Discard Pile: the whole selection when
+                    // the row is in it, else just the row.
+                    if response.drag_started() {
+                        let ids = if selected_ids.contains(&node.id) {
+                            selected_ids.iter().cloned().collect()
+                        } else {
+                            vec![node.id.clone()]
+                        };
+                        egui::DragAndDrop::set_payload(&response.ctx, PileDrag(ids));
+                    }
                     if response.double_clicked() && node.is_directory {
                         action = Some(TableAction::Focus(node.id.clone()));
                     } else if response.double_clicked() && is_search {

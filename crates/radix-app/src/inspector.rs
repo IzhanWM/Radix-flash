@@ -24,6 +24,8 @@ pub enum InspectorAction {
     /// Mark several items (a multi-item selection's top-level items).
     AddManyToPile(Vec<String>),
     RemoveFromPile(String),
+    /// Reveal the item (by path) in Finder.
+    RevealInFinder(String),
     ReviewPile,
 }
 
@@ -277,6 +279,17 @@ impl Inspector {
             } else {
                 ui.add(egui::Label::new(egui::RichText::new(&node.path).small().weak()).truncate())
                     .on_hover_text(&node.path);
+                // Swift `InspectorActionBar` and the summary's menu.
+                ui.horizontal(|ui| {
+                    if snapshot.source.allows_live_path_actions()
+                        && ui.small_button("Reveal in Finder").clicked()
+                    {
+                        action = Some(InspectorAction::RevealInFinder(node.path.clone()));
+                    }
+                    if snapshot.source.allows_archived_path_copy() && ui.small_button("Copy Path").clicked() {
+                        ui.ctx().copy_text(node.path.clone());
+                    }
+                });
             }
         });
 

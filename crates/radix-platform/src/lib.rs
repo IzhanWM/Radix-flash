@@ -21,8 +21,10 @@ use radix_scan::metadata::ScanMetadataLoader;
 use radix_scan::package::PackageClassifier;
 use radix_scan::policy::SystemConditions;
 
+mod reveal;
 mod trash;
 
+pub use reveal::{exists, reveal};
 pub use trash::move_to_trash;
 
 #[cfg(target_os = "macos")]

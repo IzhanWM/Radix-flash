@@ -39,6 +39,8 @@ pub enum TableAction {
     /// Show an item from the search results in its folder.
     Reveal(String),
     AddToPile(String),
+    /// Reveal the item (by path) in Finder.
+    RevealInFinder(String),
 }
 
 /// What the rows were computed for.
@@ -404,6 +406,22 @@ impl FileTable {
                     response.context_menu(|ui| {
                         if ui.button("Add to Discard Pile").clicked() {
                             action = Some(TableAction::AddToPile(node.id.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        // Swift `FileNodeActionAvailability`: saved scans
+                        // only reveal and copy where their paths allow it.
+                        let live = !node.is_synthetic && snapshot.source.allows_live_path_actions();
+                        if ui
+                            .add_enabled(live, egui::Button::new("Reveal in Finder"))
+                            .clicked()
+                        {
+                            action = Some(TableAction::RevealInFinder(node.path.clone()));
+                            ui.close();
+                        }
+                        let copyable = !node.is_synthetic && snapshot.source.allows_archived_path_copy();
+                        if ui.add_enabled(copyable, egui::Button::new("Copy Path")).clicked() {
+                            ui.ctx().copy_text(node.path.clone());
                             ui.close();
                         }
                     });

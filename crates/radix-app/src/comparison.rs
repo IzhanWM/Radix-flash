@@ -22,6 +22,7 @@ use radix_core::comparison::{
     ScanComparisonSearchIndex, ScanComparisonService,
 };
 use radix_core::format;
+use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
 const INCREASE_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 72, 60);
@@ -333,6 +334,96 @@ impl CompareSetup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComparisonAction {
     BackToScan,
+    /// Show the item (by node ID) in the scan's file browser.
+    ShowInBrowser(String),
+    /// Reveal the item (by path) in Finder.
+    Reveal(String),
+}
+
+/// Swift `currentScanNode`: the item as recorded by the side of the
+/// comparison that is the scan on screen.
+fn current_scan_node<'a>(
+    comparison: &ScanComparison,
+    current: Option<&ScanSnapshot>,
+    before: Option<&'a FileNodeRecord>,
+    after: Option<&'a FileNodeRecord>,
+) -> Option<&'a FileNodeRecord> {
+    let current = current?;
+    if comparison.after.id == current.id
+        && let Some(node) = after
+    {
+        return Some(node);
+    }
+    if comparison.before.id == current.id
+        && let Some(node) = before
+    {
+        return Some(node);
+    }
+    None
+}
+
+/// What an item's menu and primary action can do (Swift
+/// `canRevealComparisonNodeInFinder`, `canShowComparisonNodeInBrowser`).
+struct ItemActions {
+    reveal_path: Option<String>,
+    browser_id: Option<String>,
+    copy_path: Option<String>,
+}
+
+impl ItemActions {
+    fn new(
+        comparison: &ScanComparison,
+        current: Option<&ScanSnapshot>,
+        before: Option<&FileNodeRecord>,
+        after: Option<&FileNodeRecord>,
+        file_path: Option<&str>,
+    ) -> Self {
+        let node = current_scan_node(comparison, current, before, after);
+        Self {
+            browser_id: node
+                .filter(|node| {
+                    current.is_some_and(|current| current.tree_store.node_by_id(&node.id).is_some())
+                })
+                .map(|node| node.id.clone()),
+            reveal_path: node.map(|node| node.path.clone()),
+            copy_path: file_path.map(str::to_owned),
+        }
+    }
+
+    /// The Reveal in Finder, Show in File Browser and Copy Path items.
+    fn menu(&self, ui: &mut egui::Ui, action: &mut Option<ComparisonAction>) {
+        // Existence is checked only when the menu is open.
+        let revealable = self
+            .reveal_path
+            .as_deref()
+            .filter(|path| radix_platform::exists(path));
+        if ui
+            .add_enabled(revealable.is_some(), egui::Button::new("Reveal in Finder"))
+            .clicked()
+        {
+            *action = revealable.map(|path| ComparisonAction::Reveal(path.to_owned()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                self.browser_id.is_some(),
+                egui::Button::new("Show in File Browser"),
+            )
+            .clicked()
+        {
+            *action = self.browser_id.clone().map(ComparisonAction::ShowInBrowser);
+            ui.close();
+        }
+        if ui
+            .add_enabled(self.copy_path.is_some(), egui::Button::new("Copy Path"))
+            .clicked()
+        {
+            if let Some(path) = &self.copy_path {
+                ui.ctx().copy_text(path.clone());
+            }
+            ui.close();
+        }
+    }
 }
 
 /// The rows shown for the current filters and sort.
@@ -535,10 +626,16 @@ impl ComparisonView {
         self.focused_location = (!node.relative_path.is_empty()).then(|| node.relative_path.clone());
     }
 
-    fn significant_table(&mut self, ui: &mut egui::Ui) {
+    fn significant_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: Option<&ScanSnapshot>,
+    ) -> Option<ComparisonAction> {
         let Some(projection) = &self.projection else {
-            return;
+            return None;
         };
+        let comparison = &self.result.comparison;
+        let mut action = None;
         let mut rows = Vec::new();
         visible_nodes(&projection.roots, &self.expanded, 0, &mut rows);
         let kinds = &self.kinds;
@@ -629,11 +726,23 @@ impl ComparisonView {
                         ui.colored_label(color, signed_size(node.allocated_delta));
                     });
                     let response = row.response();
+                    let item = (!node.is_remainder).then(|| {
+                        ItemActions::new(
+                            comparison,
+                            current,
+                            node.before_node.as_ref(),
+                            node.after_node.as_ref(),
+                            node.file_path(),
+                        )
+                    });
                     // Swift's primary action: a remainder lists its changes;
-                    // a folder opens.
+                    // an item shows in the file browser; otherwise a folder
+                    // opens here.
                     if response.double_clicked() {
                         if node.is_remainder {
                             show_all = Some(node.clone());
+                        } else if let Some(id) = item.as_ref().and_then(|item| item.browser_id.clone()) {
+                            action = Some(ComparisonAction::ShowInBrowser(id));
                         } else if has_children {
                             toggled = Some(node.id.clone());
                         }
@@ -642,6 +751,10 @@ impl ComparisonView {
                         if ui.button("Show All Changes").clicked() {
                             show_all = Some(node.clone());
                             ui.close();
+                        }
+                        if let Some(item) = &item {
+                            ui.separator();
+                            item.menu(ui, &mut action);
                         }
                     });
                 });
@@ -654,6 +767,7 @@ impl ComparisonView {
         if let Some(node) = show_all {
             self.show_all_changes(&node);
         }
+        action
     }
 
     fn query(&self) -> ScanComparisonRowQuery {
@@ -825,8 +939,12 @@ impl ComparisonView {
         });
     }
 
-    fn table(&mut self, ui: &mut egui::Ui) {
-        let Some(displayed) = &self.displayed else { return };
+    fn table(&mut self, ui: &mut egui::Ui, current: Option<&ScanSnapshot>) -> Option<ComparisonAction> {
+        let Some(displayed) = &self.displayed else {
+            return None;
+        };
+        let comparison = &self.result.comparison;
+        let mut action = None;
         let rows = &displayed.rows;
         let sort = self.sort.first().copied();
         let selected = self.selected_row.clone();
@@ -906,7 +1024,24 @@ impl ComparisonView {
                     if response.clicked() {
                         clicked_row = Some(item.id.clone());
                     }
-                    response.on_hover_text(item.relative_path.as_str());
+                    let actions = ItemActions::new(
+                        comparison,
+                        current,
+                        item.before_node.as_ref(),
+                        item.after_node.as_ref(),
+                        item.file_path(),
+                    );
+                    // Swift's primary action reveals the item in Finder.
+                    if response.double_clicked()
+                        && let Some(path) = actions
+                            .reveal_path
+                            .as_deref()
+                            .filter(|path| radix_platform::exists(path))
+                    {
+                        action = Some(ComparisonAction::Reveal(path.to_owned()));
+                    }
+                    let response = response.on_hover_text(item.relative_path.as_str());
+                    response.context_menu(|ui| actions.menu(ui, &mut action));
                 });
             });
         if let Some((field, initial)) = clicked_header {
@@ -915,10 +1050,12 @@ impl ComparisonView {
         if let Some(id) = clicked_row {
             self.selected_row = Some(id);
         }
+        action
     }
 
     /// Draws the comparison in the workspace area.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<ComparisonAction> {
+    /// `current` is the scan on screen, which item actions refer to.
+    pub fn show(&mut self, ui: &mut egui::Ui, current: Option<&ScanSnapshot>) -> Option<ComparisonAction> {
         let mut action = None;
         if ui.button("‹ Back to Scan").clicked() {
             action = Some(ComparisonAction::BackToScan);
@@ -934,12 +1071,12 @@ impl ComparisonView {
             .projection
             .as_ref()
             .is_some_and(|projection| !projection.roots.is_empty());
-        if self.effective_mode() == DisplayMode::Significant && has_tree {
-            self.significant_table(ui);
+        let item_action = if self.effective_mode() == DisplayMode::Significant && has_tree {
+            self.significant_table(ui, current)
         } else {
-            self.table(ui);
-        }
-        action
+            self.table(ui, current)
+        };
+        action.or(item_action)
     }
 }
 

@@ -477,10 +477,13 @@ impl eframe::App for RadixApp {
             actions.push(AppAction::Sidebar(action));
         }
 
+        let on_screen = self.loaded.as_ref().map(|loaded| Arc::clone(&loaded.snapshot));
         if let Some(view) = self.comparison.as_mut() {
-            let action = egui::CentralPanel::default().show(ui, |ui| view.show(ui)).inner;
-            if action == Some(ComparisonAction::BackToScan) {
-                self.comparison = None;
+            if let Some(action) = egui::CentralPanel::default()
+                .show(ui, |ui| view.show(ui, on_screen.as_deref()))
+                .inner
+            {
+                actions.push(AppAction::Comparison(action));
             }
         } else if let Some(loaded) = self.loaded.as_mut() {
             let queued = self.pile.root_ids(&loaded.snapshot);
@@ -645,6 +648,7 @@ enum AppAction {
     Trashed(TrashOutcome),
     Command(Command),
     Archive(ArchiveRequest),
+    Comparison(ComparisonAction),
     SettingsChanged,
     WentToPath(GoToPathAction),
 }
@@ -864,6 +868,13 @@ impl RadixApp {
         }
     }
 
+    /// Reveal in Finder; a failure shows in the status line.
+    fn reveal(&mut self, path: &str) {
+        if let Err(error) = radix_platform::reveal(&[path]) {
+            self.status = Some(format!("Could not reveal {path}: {error}"));
+        }
+    }
+
     /// Swift `presentGoToPath`: only with a scan, no scan running, and no
     /// other sheet open.
     fn open_go_to_path(&mut self) {
@@ -897,8 +908,19 @@ impl RadixApp {
             }
             AppAction::Inspector(InspectorAction::AddManyToPile(ids)) => self.add_many_to_pile(&ids),
             AppAction::Inspector(InspectorAction::RemoveFromPile(id)) => self.pile.remove(&id),
+            AppAction::Inspector(InspectorAction::RevealInFinder(path))
+            | AppAction::Table(TableAction::RevealInFinder(path)) => self.reveal(&path),
             AppAction::Trashed(outcome) => self.apply_trash(&outcome),
             AppAction::Command(command) => self.run(ctx, command),
+            AppAction::Comparison(ComparisonAction::BackToScan) => self.comparison = None,
+            AppAction::Comparison(ComparisonAction::ShowInBrowser(id)) => {
+                // Swift `revealComparison`: back to the scan, selected in
+                // its folder.
+                self.comparison = None;
+                self.table.show_current_contents();
+                self.apply_navigation(Some(Navigation::Reveal(id)));
+            }
+            AppAction::Comparison(ComparisonAction::Reveal(path)) => self.reveal(&path),
             AppAction::Archive(ArchiveRequest::Export(path)) => {
                 if let Some(loaded) = &self.loaded {
                     let repaint = ctx.clone();
@@ -1015,7 +1037,7 @@ impl Navigation {
             TableAction::SelectMany(ids, primary) => Some(Self::SelectMany(ids, primary)),
             TableAction::Focus(id) => Some(Self::Focus(id)),
             TableAction::Reveal(id) => Some(Self::Reveal(id)),
-            TableAction::AddToPile(_) => None,
+            TableAction::AddToPile(_) | TableAction::RevealInFinder(_) => None,
         }
     }
 

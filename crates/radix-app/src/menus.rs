@@ -8,6 +8,8 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 /// Something a menu item or its shortcut asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    ExportSnapshot,
+    ImportSnapshot,
     Rescan,
     RescanEntireScan,
     StopScan,
@@ -67,6 +69,8 @@ impl Command {
             Self::GoToParent => shortcut(COMMAND, Key::ArrowUp),
             Self::ZoomIntoSelection => shortcut(COMMAND, Key::ArrowDown),
             Self::Settings => shortcut(COMMAND, Key::Comma),
+            Self::ExportSnapshot => shortcut(COMMAND_SHIFT, Key::E),
+            Self::ImportSnapshot => shortcut(COMMAND_SHIFT, Key::I),
             Self::ReviewPile
             | Self::ShowSunburst
             | Self::ShowTreemap
@@ -77,8 +81,10 @@ impl Command {
 }
 
 /// Every command with a shortcut, most modifiers first.
-const SHORTCUT_COMMANDS: [Command; 15] = [
+const SHORTCUT_COMMANDS: [Command; 17] = [
     Command::ToggleInspector,
+    Command::ExportSnapshot,
+    Command::ImportSnapshot,
     Command::RescanEntireScan,
     Command::AddSelectionToPile,
     Command::RedoPile,
@@ -140,6 +146,14 @@ pub fn menu_bar(ui: &mut egui::Ui, state: MenuState) -> Option<Command> {
         };
         let explorable = state.has_scan && !state.is_scanning;
         ui.menu_button("File", |ui| {
+            item(
+                ui,
+                "Import Snapshot…",
+                Command::ImportSnapshot,
+                !state.is_scanning,
+            );
+            item(ui, "Export Snapshot…", Command::ExportSnapshot, explorable);
+            ui.separator();
             item(ui, "Rescan Current Folder", Command::Rescan, explorable);
             item(ui, "Rescan Entire Scan", Command::RescanEntireScan, explorable);
             item(ui, "Stop Scan", Command::StopScan, state.is_scanning);
@@ -222,6 +236,8 @@ mod tests {
     #[test]
     fn every_shortcut_is_listed_once_and_shift_variants_come_first() {
         let all = [
+            Command::ExportSnapshot,
+            Command::ImportSnapshot,
             Command::Rescan,
             Command::RescanEntireScan,
             Command::StopScan,

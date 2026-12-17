@@ -2962,6 +2962,8 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "libc",
+ "radix-archive",
  "radix-charts",
  "radix-core",
  "radix-fs",

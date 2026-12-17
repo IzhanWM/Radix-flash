@@ -189,7 +189,10 @@ impl DiscardPile {
     /// `FileNodeActionAvailability.canMoveToTrash` and its notices).
     #[must_use]
     pub fn refusal(&self, node: &FileNodeRecord, snapshot: &ScanSnapshot) -> Option<&'static str> {
-        if node.is_synthetic {
+        if snapshot.source.is_imported() {
+            // Swift `InspectorAvailabilityNoticeKind.savedScan`.
+            Some("This selection comes from a saved scan. Removal actions are unavailable.")
+        } else if node.is_synthetic {
             Some("This item does not represent a regular file path.")
         } else if node.id == snapshot.root().id {
             Some("The scanned folder or volume itself cannot be added to the Discard Pile.")

@@ -5,6 +5,7 @@
 //! With a path, scanning starts at launch.
 
 mod app;
+mod archive;
 mod build_info;
 mod chart_view;
 mod discard_pile;

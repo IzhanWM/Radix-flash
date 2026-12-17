@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 radix-core = { path = "crates/radix-core" }
 radix-platform = { path = "crates/radix-platform" }
+radix-archive = { path = "crates/radix-archive" }
 radix-fs = { path = "crates/radix-fs" }
 radix-scan = { path = "crates/radix-scan" }
 radix-charts = { path = "crates/radix-charts" }

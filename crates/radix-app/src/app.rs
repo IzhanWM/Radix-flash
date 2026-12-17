@@ -10,6 +10,7 @@ use radix_core::navigation::NavigationState;
 use radix_core::record::FileNodeRecord;
 use radix_core::snapshot::ScanSnapshot;
 
+use crate::archive::{ArchiveController, ArchiveOutcome, ArchiveRequest, ArchiveSheet};
 use crate::chart_view::{ChartAction, ChartKind, ChartSettings, ChartView};
 use crate::discard_pile::{DiscardPile, PileDrag, PileEvent, TrashOutcome};
 use crate::file_table::{FileTable, SearchScope, TableAction};
@@ -80,6 +81,10 @@ pub struct RadixApp {
     restore_navigation: Option<RestoredNavigation>,
     /// The folder being rescanned, when the running scan is one.
     folder_rescan: Option<FolderRescan>,
+    archive: ArchiveController,
+    archive_sheet: ArchiveSheet,
+    /// Whether the running archive operation is an import.
+    archive_is_import: bool,
 }
 
 /// A rescan of one folder of the explored scan, spliced into it when done
@@ -147,6 +152,9 @@ impl RadixApp {
             show_inspector: true,
             restore_navigation: None,
             folder_rescan: None,
+            archive: ArchiveController::default(),
+            archive_sheet: ArchiveSheet::default(),
+            archive_is_import: false,
         };
         if let Some(path) = initial_path {
             app.start_scan(&creation.egui_ctx, scan_target(&path));
@@ -174,6 +182,29 @@ impl RadixApp {
             && let Err(error) = self.preferences.save(path)
         {
             self.status = Some(format!("Could not save preferences: {error}"));
+        }
+    }
+
+    fn poll_archive(&mut self) {
+        match self.archive.poll() {
+            Some(ArchiveOutcome::Exported(path)) => {
+                self.status = Some(format!("Exported the snapshot to {}.", path.display()));
+            }
+            Some(ArchiveOutcome::Imported(snapshot)) => {
+                let snapshot: Arc<ScanSnapshot> = Arc::from(snapshot);
+                self.path_input.clone_from(&snapshot.target.path);
+                self.active_path = Some(snapshot.target.path.clone());
+                self.restore_navigation = None;
+                self.folder_rescan = None;
+                self.loaded = Some(Loaded::new(snapshot, &NavigationState::empty()));
+                self.chart.reset();
+                self.table.reset();
+                self.status = Some("Opened a saved scan. Removal actions are unavailable.".to_owned());
+            }
+            Some(ArchiveOutcome::Failed(message)) => {
+                self.archive_sheet.show_failure(self.archive_is_import, message);
+            }
+            Some(ArchiveOutcome::Cancelled) | None => {}
         }
     }
 
@@ -355,6 +386,7 @@ impl eframe::App for RadixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
+        self.poll_archive();
         let mut actions: Vec<AppAction> = Vec::new();
 
         actions.extend(menus::consume_shortcuts(&ctx).into_iter().map(AppAction::Command));
@@ -498,6 +530,10 @@ impl eframe::App for RadixApp {
             });
         }
         self.about(&ctx);
+        if let Some(request) = self.archive_sheet.show(&ctx) {
+            actions.push(AppAction::Archive(request));
+        }
+        self.archive.show_progress(&ctx);
         if self.settings.show(&ctx, &mut self.preferences) {
             actions.push(AppAction::SettingsChanged);
         }
@@ -544,6 +580,7 @@ enum AppAction {
     Chart(ChartAction),
     Trashed(TrashOutcome),
     Command(Command),
+    Archive(ArchiveRequest),
     SettingsChanged,
     WentToPath(GoToPathAction),
 }
@@ -657,6 +694,19 @@ impl RadixApp {
             Command::Back => self.apply_navigation(Some(Navigation::Back)),
             Command::Forward => self.apply_navigation(Some(Navigation::Forward)),
             Command::Settings => self.settings.is_open = !self.settings.is_open,
+            Command::ExportSnapshot => {
+                if let Some(loaded) = &self.loaded
+                    && !self.scan.is_running()
+                    && !self.archive.is_running()
+                {
+                    self.archive_sheet.open_export(&loaded.snapshot);
+                }
+            }
+            Command::ImportSnapshot => {
+                if !self.scan.is_running() && !self.archive.is_running() {
+                    self.archive_sheet.open_import();
+                }
+            }
             Command::About => self.show_about = !self.show_about,
         }
     }
@@ -780,6 +830,22 @@ impl RadixApp {
             AppAction::Inspector(InspectorAction::RemoveFromPile(id)) => self.pile.remove(&id),
             AppAction::Trashed(outcome) => self.apply_trash(&outcome),
             AppAction::Command(command) => self.run(ctx, command),
+            AppAction::Archive(ArchiveRequest::Export(path)) => {
+                if let Some(loaded) = &self.loaded {
+                    let repaint = ctx.clone();
+                    self.archive_is_import = false;
+                    self.archive.export(Arc::clone(&loaded.snapshot), path, move || {
+                        repaint.request_repaint()
+                    });
+                }
+            }
+            AppAction::Archive(ArchiveRequest::Import(path)) => {
+                // The imported snapshot replaces whatever is being scanned.
+                self.scan.cancel();
+                let repaint = ctx.clone();
+                self.archive_is_import = true;
+                self.archive.import(path, move || repaint.request_repaint());
+            }
             AppAction::WentToPath(GoToPathAction::Focus(id)) => {
                 self.table.show_current_contents();
                 self.apply_navigation(Some(Navigation::Focus(id)));

@@ -9,9 +9,12 @@ use std::thread::JoinHandle;
 use radix_core::Cancelled;
 use radix_core::progress::ScanMetrics;
 use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget};
+use radix_scan::ScanError;
 use radix_scan::engine::{
     ScanDirectoryMaterialization, ScanEngine, ScanProgressEvent, default_mounted_file_systems,
 };
+use radix_scan::incremental::{IncrementalScanService, NoEventHistory};
+use radix_scan::summary::SharedCancellationCheck;
 
 /// What a running scan reports.
 #[derive(Debug)]
@@ -75,6 +78,55 @@ impl ScanController {
         behavior_target: ScanTarget,
         notify: impl Fn() + Send + Sync + 'static,
     ) {
+        self.spawn(
+            move |events, check| {
+                platform_engine().scan_preserving(
+                    &target,
+                    &options,
+                    &behavior_target,
+                    ScanDirectoryMaterialization::Automatic,
+                    events,
+                    move || check(),
+                )
+            },
+            notify,
+        );
+    }
+
+    /// Scans `target` again from `baseline` through the incremental scan
+    /// service (Swift `ScanCoordinator.startScan` with a baseline): changed
+    /// folders are relisted and unchanged ones reused where the event
+    /// history allows, and everything else falls back to a full scan that
+    /// keeps the baseline's expanded folders.
+    pub fn start_rescan(
+        &mut self,
+        target: ScanTarget,
+        options: ScanOptions,
+        baseline: Arc<ScanSnapshot>,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.spawn(
+            move |events, check| {
+                let service = IncrementalScanService::new(platform_engine(), Arc::new(NoEventHistory));
+                let no_relists: &[&str] = &[];
+                service.rescan(&target, &options, &baseline, no_relists, events, &check)
+            },
+            notify,
+        );
+    }
+
+    /// Runs `job` on a scan thread, forwarding its progress. `job` gets the
+    /// event sink and the cancellation check.
+    fn spawn(
+        &mut self,
+        job: impl FnOnce(
+            &mut dyn FnMut(ScanProgressEvent),
+            SharedCancellationCheck,
+        ) -> Result<ScanSnapshot, ScanError>
+        + Send
+        + 'static,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) {
         self.cancel();
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
@@ -82,28 +134,21 @@ impl ScanController {
         let thread = std::thread::Builder::new()
             .name("radix-scan".to_owned())
             .spawn(move || {
-                let engine = platform_engine();
-                let check = move || {
+                let check: SharedCancellationCheck = Arc::new(move || {
                     if thread_cancel.load(Ordering::Relaxed) {
                         Err(Cancelled)
                     } else {
                         Ok(())
                     }
-                };
+                });
                 let progress_sender = sender.clone();
-                let result = engine.scan_preserving(
-                    &target,
-                    &options,
-                    &behavior_target,
-                    ScanDirectoryMaterialization::Automatic,
-                    |event| {
-                        if let ScanProgressEvent::Progress(metrics) = event {
-                            let _ = progress_sender.send(Update::Progress(Box::new(metrics)));
-                            notify();
-                        }
-                    },
-                    check,
-                );
+                let mut events = |event: ScanProgressEvent| {
+                    if let ScanProgressEvent::Progress(metrics) = event {
+                        let _ = progress_sender.send(Update::Progress(Box::new(metrics)));
+                        notify();
+                    }
+                };
+                let result = job(&mut events, check);
                 let _ = sender.send(Update::Finished(
                     result.map(Box::new).map_err(|error| error.to_string()),
                 ));

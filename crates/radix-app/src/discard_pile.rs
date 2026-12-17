@@ -116,9 +116,17 @@ const fn cloud_message(kind: CloudActionKind, impact: CloudStorageImpact) -> &'s
     }
 }
 
+/// Swift `FileActionError.readOnlyMode` (also the inspector's
+/// `InspectorAvailabilityNoticeKind.readOnlyMode` message).
+pub const READ_ONLY_MODE_MESSAGE: &str =
+    "Read-only mode is enabled. Turn it off in Settings to use file cleanup actions.";
+
 pub struct DiscardPile {
     history: DiscardPileHistory,
     policy: TrashSafetyPolicy,
+    /// Swift `TrashFlowController.isReadOnlyMode`: no marking, undo, redo
+    /// or Trash moves; removing marks still works.
+    read_only: bool,
     pub shows_review: bool,
     confirming_clear: bool,
     confirming_trash: bool,
@@ -143,6 +151,7 @@ impl Default for DiscardPile {
         Self {
             history: DiscardPileHistory::new(DiscardPileState::default()),
             policy: TrashSafetyPolicy::live(&mounts),
+            read_only: false,
             shows_review: false,
             confirming_clear: false,
             confirming_trash: false,
@@ -153,6 +162,24 @@ impl Default for DiscardPile {
 }
 
 impl DiscardPile {
+    /// Swift `TrashFlowController.setReadOnlyMode`: turning it on drops a
+    /// waiting Trash or cloud confirmation.
+    pub fn set_read_only(&mut self, is_enabled: bool) {
+        if is_enabled == self.read_only {
+            return;
+        }
+        self.read_only = is_enabled;
+        if is_enabled {
+            self.confirming_trash = false;
+            self.pending_cloud = None;
+        }
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// IDs of marks that apply to `snapshot` (Swift `matchingNodeIDs`).
     #[must_use]
     pub fn root_ids(&self, snapshot: &ScanSnapshot) -> HashSet<String> {
@@ -198,6 +225,9 @@ impl DiscardPile {
             Some("The scanned folder or volume itself cannot be added to the Discard Pile.")
         } else if self.policy.block_reason(&node.path).is_some() {
             Some("This location is protected from removal.")
+        } else if self.read_only {
+            // Swift `SelectionInspectorView.availabilityNotice(for:)`.
+            Some(READ_ONLY_MODE_MESSAGE)
         } else {
             None
         }
@@ -274,27 +304,33 @@ impl DiscardPile {
         self.history.change(pile, "Remove from Discard Pile");
     }
 
+    /// Swift `canUndoDiscardPileChange` (off in read-only mode).
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        self.history.can_undo()
+        !self.read_only && self.history.can_undo()
     }
 
+    /// Swift `canRedoDiscardPileChange` (off in read-only mode).
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        self.history.can_redo()
+        !self.read_only && self.history.can_redo()
     }
 
     pub fn undo(&mut self) -> bool {
-        self.history.undo()
+        !self.read_only && self.history.undo()
     }
 
     pub fn redo(&mut self) -> bool {
-        self.history.redo()
+        !self.read_only && self.history.redo()
     }
 
     /// Moves the marked items (top-level ones only) to the Trash and drops
     /// their marks.
     fn move_to_trash(&mut self, snapshot: &ScanSnapshot) -> TrashOutcome {
+        if self.read_only {
+            self.report = Some(READ_ONLY_MODE_MESSAGE.to_owned());
+            return TrashOutcome::default();
+        }
         let nodes = top_level_trash_nodes(&self.nodes(snapshot), Some(&snapshot.tree_store));
         let mut outcome = TrashOutcome::default();
         for node in nodes {
@@ -376,7 +412,11 @@ impl DiscardPile {
                         if ui.button("Remove All Marks…").clicked() {
                             self.confirming_clear = true;
                         }
-                        if ui.button("Move to Trash…").clicked() {
+                        // Swift `canMoveDiscardPileToTrash`.
+                        if ui
+                            .add_enabled(!self.read_only, egui::Button::new("Move to Trash…"))
+                            .clicked()
+                        {
                             self.confirming_trash = true;
                         }
                     });

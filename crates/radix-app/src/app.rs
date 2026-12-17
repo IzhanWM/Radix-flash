@@ -398,7 +398,9 @@ impl eframe::App for RadixApp {
             if let Some(PileEvent::Trashed(outcome)) = self.pile.show_review(&ctx, &loaded.snapshot) {
                 actions.push(AppAction::Trashed(outcome));
             }
-            if let Some(PileEvent::Trashed(outcome)) = self.pile.show_cloud_confirmation(&ctx, &loaded.snapshot) {
+            if let Some(PileEvent::Trashed(outcome)) =
+                self.pile.show_cloud_confirmation(&ctx, &loaded.snapshot)
+            {
                 actions.push(AppAction::Trashed(outcome));
             }
             if let Some(action) = self.go_to_path.show(&ctx, &loaded.snapshot) {
@@ -534,7 +536,10 @@ impl RadixApp {
                 }
             }
             Command::BackToScanRoot => {
-                let root = self.loaded.as_ref().map(|loaded| loaded.snapshot.root().id.clone());
+                let root = self
+                    .loaded
+                    .as_ref()
+                    .map(|loaded| loaded.snapshot.root().id.clone());
                 if let Some(root) = root {
                     self.apply_navigation(Some(Navigation::Focus(root)));
                 }
@@ -609,7 +614,11 @@ impl RadixApp {
         let fallback_focus = ids
             .iter()
             .find(|id| store.is_ancestor(id, &loaded.focus_id))
-            .map(|id| store.parent_id(id).map_or_else(|| loaded.snapshot.root().id.clone(), str::to_owned));
+            .map(|id| {
+                store
+                    .parent_id(id)
+                    .map_or_else(|| loaded.snapshot.root().id.clone(), str::to_owned)
+            });
         if let Ok(Some(updated)) = loaded.snapshot.removing_nodes(&ids, || Ok(())) {
             loaded.snapshot = Arc::new(updated);
             if let Some(focus) = fallback_focus {

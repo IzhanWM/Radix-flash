@@ -136,7 +136,12 @@ pub fn menu_bar(ui: &mut egui::Ui, state: MenuState) -> Option<Command> {
             item(ui, "Rescan Entire Scan", Command::RescanEntireScan, explorable);
             item(ui, "Stop Scan", Command::StopScan, state.is_scanning);
             ui.separator();
-            item(ui, "Add to Discard Pile", Command::AddSelectionToPile, state.has_selection);
+            item(
+                ui,
+                "Add to Discard Pile",
+                Command::AddSelectionToPile,
+                state.has_selection,
+            );
             item(ui, "Review Discard Pile…", Command::ReviewPile, state.has_scan);
             ui.separator();
             item(ui, "Settings…", Command::Settings, true);
@@ -145,13 +150,33 @@ pub fn menu_bar(ui: &mut egui::Ui, state: MenuState) -> Option<Command> {
             item(ui, "Undo", Command::UndoPile, state.can_undo);
             item(ui, "Redo", Command::RedoPile, state.can_redo);
             ui.separator();
-            item(ui, "Search Current Contents", Command::SearchCurrentContents, state.has_scan);
-            item(ui, "Search Entire Scan", Command::SearchEntireScan, state.has_scan);
+            item(
+                ui,
+                "Search Current Contents",
+                Command::SearchCurrentContents,
+                state.has_scan,
+            );
+            item(
+                ui,
+                "Search Entire Scan",
+                Command::SearchEntireScan,
+                state.has_scan,
+            );
         });
         ui.menu_button("View", |ui| {
             // The current chart's item is disabled, like a checked item.
-            item(ui, "Sunburst", Command::ShowSunburst, state.has_scan && state.shows_treemap);
-            item(ui, "Treemap", Command::ShowTreemap, state.has_scan && !state.shows_treemap);
+            item(
+                ui,
+                "Sunburst",
+                Command::ShowSunburst,
+                state.has_scan && state.shows_treemap,
+            );
+            item(
+                ui,
+                "Treemap",
+                Command::ShowTreemap,
+                state.has_scan && !state.shows_treemap,
+            );
             ui.separator();
             let inspector = if state.shows_inspector {
                 "Hide Inspector"
@@ -164,7 +189,12 @@ pub fn menu_bar(ui: &mut egui::Ui, state: MenuState) -> Option<Command> {
             item(ui, "Go to Path…", Command::GoToPath, explorable);
             item(ui, "Go to Parent", Command::GoToParent, state.has_scan);
             ui.separator();
-            item(ui, "Zoom Into Selection", Command::ZoomIntoSelection, state.has_selection);
+            item(
+                ui,
+                "Zoom Into Selection",
+                Command::ZoomIntoSelection,
+                state.has_selection,
+            );
             item(ui, "Back to Scan Root", Command::BackToScanRoot, state.has_scan);
         });
         ui.menu_button("Help", |ui| {
@@ -201,7 +231,10 @@ mod tests {
             Command::About,
         ];
         for command in all {
-            let listed = SHORTCUT_COMMANDS.iter().filter(|listed| **listed == command).count();
+            let listed = SHORTCUT_COMMANDS
+                .iter()
+                .filter(|listed| **listed == command)
+                .count();
             assert_eq!(listed, usize::from(command.shortcut().is_some()), "{command:?}");
         }
         let position = |command| SHORTCUT_COMMANDS.iter().position(|listed| *listed == command);

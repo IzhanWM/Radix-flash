@@ -420,7 +420,11 @@ impl DiscardPile {
 impl DiscardPile {
     /// The cloud-storage confirmation, shown whether or not the review
     /// window is open; returns what the app must apply.
-    pub fn show_cloud_confirmation(&mut self, ctx: &egui::Context, snapshot: &ScanSnapshot) -> Option<PileEvent> {
+    pub fn show_cloud_confirmation(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot: &ScanSnapshot,
+    ) -> Option<PileEvent> {
         let pending = self.pending_cloud.as_ref()?;
         let title = cloud_title(pending.kind, pending.count == 1);
         let message = cloud_message(pending.kind, pending.impact);
@@ -429,7 +433,9 @@ impl DiscardPile {
             CloudActionKind::MoveToTrash => "Move to Trash",
         };
         let mut decision = None;
-        modal(ctx, title, message, action, |confirmed| decision = Some(confirmed));
+        modal(ctx, title, message, action, |confirmed| {
+            decision = Some(confirmed)
+        });
         let confirmed = decision?;
         let pending = self.pending_cloud.take()?;
         if !confirmed {
@@ -476,7 +482,10 @@ mod tests {
     fn stored_in_cloud_wins_over_containing_cloud_storage() {
         assert_eq!(cloud_storage_impact(["/tmp/radix-not-cloud"]), None);
         assert_eq!(
-            cloud_storage_impact(["/tmp/radix-not-cloud", "/Users/someone/Library/CloudStorage/Drive/a"]),
+            cloud_storage_impact([
+                "/tmp/radix-not-cloud",
+                "/Users/someone/Library/CloudStorage/Drive/a"
+            ]),
             Some(CloudStorageImpact::StoredInCloud)
         );
     }

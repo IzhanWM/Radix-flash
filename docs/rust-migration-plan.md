@@ -218,6 +218,7 @@ So Intel numbers gate releases, not just Apple silicon numbers.
 - **Every PR, macOS Apple silicon (`macos-15`):** full tests, universal `xtask bundle`, parity on fixtures.
 - **Nightly, `macos-15-intel`:** full tests on the Intel slice. GitHub says this is its last Intel image, supported until about August 2027. After that, Intel tests move to the Intel reference Mac as a self-hosted runner.
 - **Performance gates** run on the two physical reference Macs (see [Measuring](#measuring)), not on CI VMs.
+- **Current setting (2026-12-17, at the user's request):** pushes run only the Apple silicon job, which now also runs fmt and clippy and builds the arm64 app alone. The Linux job and the universal bundle run only when the workflow is started by hand, and the Intel job and its nightly schedule are paused.
 
 The existing Swift `tests.yml` stays until cutover.
 

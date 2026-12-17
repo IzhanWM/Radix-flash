@@ -55,6 +55,11 @@ pub struct ScanSettings {
     /// Disk map rings or nesting levels (3–10).
     pub max_rendered_depth: usize,
     pub show_free_space: bool,
+    /// Swift `snapshotAutosaveFolder`: where a snapshot is saved after each
+    /// full scan; `None` turns autosave off.
+    pub snapshot_autosave_folder: Option<String>,
+    /// Swift `autosaveVolumesOnly`.
+    pub autosave_volumes_only: bool,
 }
 
 impl Default for ScanSettings {
@@ -71,6 +76,8 @@ impl Default for ScanSettings {
                 .collect(),
             max_rendered_depth: 6,
             show_free_space: false,
+            snapshot_autosave_folder: None,
+            autosave_volumes_only: false,
         }
     }
 }

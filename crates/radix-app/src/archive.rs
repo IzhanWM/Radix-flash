@@ -214,7 +214,7 @@ pub struct ArchiveSheet {
 }
 
 /// The local time zone's offset from UTC in seconds, now.
-fn local_utc_offset_seconds() -> i64 {
+pub fn local_utc_offset_seconds() -> i64 {
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return 0;
     };

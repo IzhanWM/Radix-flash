@@ -82,6 +82,8 @@ pub struct RadixApp {
     /// The folder being rescanned, when the running scan is one.
     folder_rescan: Option<FolderRescan>,
     archive: ArchiveController,
+    /// Saves a snapshot after each full scan, without a progress window.
+    autosave: ArchiveController,
     archive_sheet: ArchiveSheet,
     /// Whether the running archive operation is an import.
     archive_is_import: bool,
@@ -153,6 +155,7 @@ impl RadixApp {
             restore_navigation: None,
             folder_rescan: None,
             archive: ArchiveController::default(),
+            autosave: ArchiveController::default(),
             archive_sheet: ArchiveSheet::default(),
             archive_is_import: false,
         };
@@ -185,7 +188,50 @@ impl RadixApp {
         }
     }
 
+    /// Swift `autosaveSnapshot`: after a complete full scan, saves a
+    /// snapshot to the autosave folder, keeping earlier ones.
+    fn autosave_snapshot(&mut self, ctx: &egui::Context, snapshot: &Arc<ScanSnapshot>) {
+        let scan = &self.preferences.scan;
+        let Some(folder) = scan
+            .snapshot_autosave_folder
+            .as_deref()
+            .map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let volume = snapshot.target.kind == radix_core::snapshot::ScanTargetKind::Volume;
+        if !snapshot.is_complete || (scan.autosave_volumes_only && !volume) || self.autosave.is_running() {
+            return;
+        }
+        if !folder.is_dir() {
+            self.status = Some(format!(
+                "The snapshot folder “{}” is unavailable. Reconnect the drive or choose another folder in Settings.",
+                folder.display()
+            ));
+            return;
+        }
+        let destination = radix_archive::autosave_destination(
+            &folder,
+            snapshot,
+            radix_core::snapshot::now(),
+            crate::archive::local_utc_offset_seconds(),
+        );
+        let repaint = ctx.clone();
+        self.autosave.export(Arc::clone(snapshot), destination, move || {
+            repaint.request_repaint()
+        });
+    }
+
     fn poll_archive(&mut self) {
+        match self.autosave.poll() {
+            Some(ArchiveOutcome::Exported(path)) => {
+                self.status = Some(format!("Snapshot saved to {}.", path.display()));
+            }
+            Some(ArchiveOutcome::Failed(message)) => {
+                self.status = Some(format!("Snapshot autosave failed: {message}"));
+            }
+            _ => {}
+        }
         match self.archive.poll() {
             Some(ArchiveOutcome::Exported(path)) => {
                 self.status = Some(format!("Exported the snapshot to {}.", path.display()));
@@ -222,6 +268,7 @@ impl RadixApp {
                     .take()
                     .filter(|restore| restore.target_id == snapshot.target.id);
                 let snapshot: Arc<ScanSnapshot> = Arc::from(snapshot);
+                self.autosave_snapshot(ctx, &snapshot);
                 self.loaded = Some(match restored {
                     // A missing focus moves to its nearest surviving
                     // ancestor; history is cleared.

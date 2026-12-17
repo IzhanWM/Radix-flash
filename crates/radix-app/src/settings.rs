@@ -20,6 +20,18 @@ pub struct SettingsWindow {
     tab: Tab,
     new_pattern: String,
     confirming_reset: bool,
+    /// The snapshot folder being typed, applied when the field loses focus.
+    autosave_folder_text: String,
+    autosave_error: Option<String>,
+}
+
+/// Where autosave starts when it is turned on (Swift asks with a folder
+/// panel; that arrives with the native panels in M7).
+fn default_snapshot_folder() -> String {
+    std::env::home_dir().map_or_else(
+        || "/".to_owned(),
+        |home| home.join("Desktop").display().to_string(),
+    )
 }
 
 /// Swift `SettingsToggle`: a switch with a line of explanation.
@@ -85,6 +97,49 @@ impl SettingsWindow {
             "Summarize large folders",
             "Group folders with thousands of tiny files.",
         );
+        ui.add_space(6.0);
+        ui.strong("Snapshots");
+        let mut autosaves = scan.snapshot_autosave_folder.is_some();
+        if toggle(
+            ui,
+            &mut autosaves,
+            "Save a snapshot after each scan",
+            "Partial rescans and automatic refreshes are skipped.",
+        ) {
+            scan.snapshot_autosave_folder = autosaves.then(default_snapshot_folder);
+            self.autosave_folder_text = scan.snapshot_autosave_folder.clone().unwrap_or_default();
+            self.autosave_error = None;
+            changed = true;
+        }
+        if let Some(folder) = scan.snapshot_autosave_folder.clone() {
+            changed |= ui
+                .checkbox(&mut scan.autosave_volumes_only, "Only save volume scans")
+                .changed();
+            if self.autosave_folder_text.is_empty() {
+                self.autosave_folder_text.clone_from(&folder);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Folder");
+                let field =
+                    ui.add(egui::TextEdit::singleline(&mut self.autosave_folder_text).desired_width(300.0));
+                if field.lost_focus() {
+                    let entered = self.autosave_folder_text.trim().to_owned();
+                    if entered != folder {
+                        if std::path::Path::new(&entered).is_dir() {
+                            scan.snapshot_autosave_folder = Some(entered);
+                            self.autosave_error = None;
+                            changed = true;
+                        } else {
+                            self.autosave_error = Some(format!("The folder “{entered}” does not exist."));
+                        }
+                    }
+                }
+            });
+            if let Some(error) = &self.autosave_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
+
         ui.add_space(6.0);
         ui.strong("Exclusions");
         changed |= toggle(
@@ -180,6 +235,8 @@ impl SettingsWindow {
             ui.horizontal(|ui| {
                 if ui.button("Reset Settings").clicked() {
                     preferences.scan = ScanSettings::default();
+                    self.autosave_folder_text.clear();
+                    self.autosave_error = None;
                     preferences.appearance = Appearance::default();
                     self.confirming_reset = false;
                     changed = true;

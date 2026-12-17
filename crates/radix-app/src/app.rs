@@ -375,6 +375,9 @@ impl eframe::App for RadixApp {
             if let Some(PileEvent::Trashed(outcome)) = self.pile.show_review(&ctx, &loaded.snapshot) {
                 actions.push(AppAction::Trashed(outcome));
             }
+            if let Some(PileEvent::Trashed(outcome)) = self.pile.show_cloud_confirmation(&ctx, &loaded.snapshot) {
+                actions.push(AppAction::Trashed(outcome));
+            }
             if let Some(action) = self.go_to_path.show(&ctx, &loaded.snapshot) {
                 actions.push(AppAction::WentToPath(action));
             }
@@ -441,7 +444,11 @@ impl RadixApp {
     /// other sheet open.
     fn open_go_to_path(&mut self) {
         let Some(loaded) = &self.loaded else { return };
-        if self.scan.is_running() || self.pile.shows_review || self.go_to_path.is_open() {
+        if self.scan.is_running()
+            || self.pile.shows_review
+            || self.pile.has_pending_dialog()
+            || self.go_to_path.is_open()
+        {
             return;
         }
         self.go_to_path

@@ -3,9 +3,10 @@
 //! `DiscardPileReviewSheet`). Marks are undoable; moving to the Trash asks
 //! first and never touches protected locations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui;
+use radix_core::cloud::{self, CloudStorageImpact};
 use radix_core::discard::{DiscardPileHistory, DiscardPileState, top_level_trash_nodes};
 use radix_core::format;
 use radix_core::record::FileNodeRecord;
@@ -28,12 +29,80 @@ pub enum PileEvent {
     Trashed(TrashOutcome),
 }
 
+/// What a cloud-storage confirmation is for (Swift
+/// `PendingCloudFileAction.Kind`, without Delete Permanently yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloudActionKind {
+    AddToDiscardPile,
+    MoveToTrash,
+}
+
+/// An action waiting for the cloud-storage confirmation.
+#[derive(Debug)]
+struct PendingCloudAction {
+    kind: CloudActionKind,
+    /// The nodes to mark; empty for a Trash move, which takes the marks.
+    nodes: Vec<FileNodeRecord>,
+    count: usize,
+    impact: CloudStorageImpact,
+}
+
+/// Swift `AppModel.cloudStorageImpact(of:)`: any item stored in the cloud
+/// wins over items that contain cloud storage. Each cloud root is checked
+/// on disk at most once.
+fn cloud_storage_impact<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<CloudStorageImpact> {
+    let mut existence: HashMap<String, bool> = HashMap::new();
+    let mut contains_cloud_storage = false;
+    for path in paths {
+        let impact = cloud::impact(path, |root| {
+            *existence
+                .entry(root.to_owned())
+                .or_insert_with(|| std::path::Path::new(root).exists())
+        });
+        match impact {
+            Some(CloudStorageImpact::StoredInCloud) => return Some(CloudStorageImpact::StoredInCloud),
+            Some(CloudStorageImpact::ContainsCloudStorage) => contains_cloud_storage = true,
+            None => {}
+        }
+    }
+    contains_cloud_storage.then_some(CloudStorageImpact::ContainsCloudStorage)
+}
+
+/// Swift `ContentView.cloudFileConfirmationTitle`.
+const fn cloud_title(kind: CloudActionKind, single: bool) -> &'static str {
+    match (kind, single) {
+        (CloudActionKind::AddToDiscardPile, true) => "Add Cloud Item to Discard Pile?",
+        (CloudActionKind::AddToDiscardPile, false) => "Add Cloud Items to Discard Pile?",
+        (CloudActionKind::MoveToTrash, true) => "Move Cloud Item to Trash?",
+        (CloudActionKind::MoveToTrash, false) => "Move Cloud Items to Trash?",
+    }
+}
+
+/// Swift `ContentView.cloudFileConfirmationMessage`.
+const fn cloud_message(kind: CloudActionKind, impact: CloudStorageImpact) -> &'static str {
+    match (kind, impact) {
+        (CloudActionKind::AddToDiscardPile, CloudStorageImpact::StoredInCloud) => {
+            "This selection is stored in cloud storage. If you later move it to the Trash, it may also be deleted from the cloud and other synced devices."
+        }
+        (CloudActionKind::MoveToTrash, CloudStorageImpact::StoredInCloud) => {
+            "This selection is stored in cloud storage. Moving it to the Trash may also delete it from the cloud and other synced devices."
+        }
+        (CloudActionKind::AddToDiscardPile, CloudStorageImpact::ContainsCloudStorage) => {
+            "This selection contains a cloud storage folder. If you later move it to the Trash, cloud files inside it may also be deleted from the cloud and other synced devices."
+        }
+        (CloudActionKind::MoveToTrash, CloudStorageImpact::ContainsCloudStorage) => {
+            "This selection contains a cloud storage folder. Moving it to the Trash may also delete cloud files inside it from the cloud and other synced devices."
+        }
+    }
+}
+
 pub struct DiscardPile {
     history: DiscardPileHistory,
     policy: TrashSafetyPolicy,
     pub shows_review: bool,
     confirming_clear: bool,
     confirming_trash: bool,
+    pending_cloud: Option<PendingCloudAction>,
     report: Option<String>,
 }
 
@@ -57,6 +126,7 @@ impl Default for DiscardPile {
             shows_review: false,
             confirming_clear: false,
             confirming_trash: false,
+            pending_cloud: None,
             report: None,
         }
     }
@@ -124,7 +194,24 @@ impl DiscardPile {
     }
 
     /// Marks the nodes that may be marked; returns how many were added.
+    /// Items in or containing cloud storage wait for a confirmation first
+    /// and count as none added until then.
     pub fn add(&mut self, nodes: &[FileNodeRecord], snapshot: &ScanSnapshot) -> usize {
+        self.add_checked(nodes, snapshot, false)
+    }
+
+    /// Whether a confirmation of the pile's is waiting for the user.
+    #[must_use]
+    pub const fn has_pending_dialog(&self) -> bool {
+        self.pending_cloud.is_some() || self.confirming_clear || self.confirming_trash
+    }
+
+    fn add_checked(
+        &mut self,
+        nodes: &[FileNodeRecord],
+        snapshot: &ScanSnapshot,
+        cloud_warning_accepted: bool,
+    ) -> usize {
         let allowed: Vec<FileNodeRecord> = nodes
             .iter()
             .filter(|node| self.refusal(node, snapshot).is_none())
@@ -135,6 +222,23 @@ impl DiscardPile {
         }
         let addition = self.history.current().adding(&allowed, snapshot);
         let added = addition.added_node_ids.len();
+        if !cloud_warning_accepted {
+            let impact = cloud_storage_impact(
+                allowed
+                    .iter()
+                    .filter(|node| addition.added_node_ids.contains(&node.id))
+                    .map(|node| node.path.as_str()),
+            );
+            if let Some(impact) = impact {
+                self.pending_cloud = Some(PendingCloudAction {
+                    kind: CloudActionKind::AddToDiscardPile,
+                    count: allowed.len(),
+                    nodes: allowed,
+                    impact,
+                });
+                return 0;
+            }
+        }
         if added > 0 {
             self.history.change(addition.pile, "Add to Discard Pile");
         }
@@ -285,10 +389,49 @@ impl DiscardPile {
                 self.confirming_trash = false;
             });
             if confirmed_trash {
-                event = Some(PileEvent::Trashed(self.move_to_trash(snapshot)));
+                // Swift asks a second time before moving cloud items.
+                let top_level = top_level_trash_nodes(&nodes, Some(&snapshot.tree_store));
+                if let Some(impact) = cloud_storage_impact(top_level.iter().map(|node| node.path.as_str())) {
+                    self.pending_cloud = Some(PendingCloudAction {
+                        kind: CloudActionKind::MoveToTrash,
+                        nodes: Vec::new(),
+                        count: top_level.len(),
+                        impact,
+                    });
+                } else {
+                    event = Some(PileEvent::Trashed(self.move_to_trash(snapshot)));
+                }
             }
         }
         event
+    }
+}
+
+impl DiscardPile {
+    /// The cloud-storage confirmation, shown whether or not the review
+    /// window is open; returns what the app must apply.
+    pub fn show_cloud_confirmation(&mut self, ctx: &egui::Context, snapshot: &ScanSnapshot) -> Option<PileEvent> {
+        let pending = self.pending_cloud.as_ref()?;
+        let title = cloud_title(pending.kind, pending.count == 1);
+        let message = cloud_message(pending.kind, pending.impact);
+        let action = match pending.kind {
+            CloudActionKind::AddToDiscardPile => "Add to Discard Pile",
+            CloudActionKind::MoveToTrash => "Move to Trash",
+        };
+        let mut decision = None;
+        modal(ctx, title, message, action, |confirmed| decision = Some(confirmed));
+        let confirmed = decision?;
+        let pending = self.pending_cloud.take()?;
+        if !confirmed {
+            return None;
+        }
+        match pending.kind {
+            CloudActionKind::AddToDiscardPile => {
+                self.add_checked(&pending.nodes, snapshot, true);
+                None
+            }
+            CloudActionKind::MoveToTrash => Some(PileEvent::Trashed(self.move_to_trash(snapshot))),
+        }
     }
 }
 
@@ -312,5 +455,31 @@ fn modal(ctx: &egui::Context, title: &str, message: &str, action: &str, done: im
     });
     if let Some(confirmed) = result {
         done(confirmed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_in_cloud_wins_over_containing_cloud_storage() {
+        assert_eq!(cloud_storage_impact(["/tmp/radix-not-cloud"]), None);
+        assert_eq!(
+            cloud_storage_impact(["/tmp/radix-not-cloud", "/Users/someone/Library/CloudStorage/Drive/a"]),
+            Some(CloudStorageImpact::StoredInCloud)
+        );
+    }
+
+    #[test]
+    fn cloud_texts_follow_the_count() {
+        assert_eq!(
+            cloud_title(CloudActionKind::MoveToTrash, true),
+            "Move Cloud Item to Trash?"
+        );
+        assert_eq!(
+            cloud_title(CloudActionKind::AddToDiscardPile, false),
+            "Add Cloud Items to Discard Pile?"
+        );
     }
 }

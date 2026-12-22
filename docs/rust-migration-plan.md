@@ -2,6 +2,22 @@
 
 Status: decisions made, ready to start M0 · Scope: full rewrite of the macOS app in Rust, shipped as one cutover release.
 
+
+## Change of direction (2026-12-22)
+
+**The interface is Radix's SwiftUI app, with the Rust engine underneath.** The user chose this over an AppKit interface in Rust and over restyling egui, because Radix Flash is macOS first and has to match the original interface. This replaces every decision below that says egui, "full rewrite", or that the Swift code is deleted at cutover (M8). `crates/radix-app` stays in the tree for now but is retired.
+
+How it works:
+- `crates/radix-ffi` builds `libradix_engine.dylib`: one blocking scan call, a cancellation flag, JSON events, and the finished tree as one binary block (`tree.rs`).
+- `ScanEngine.scan` uses it through `RustScanEngine.swift` and `RustScanTree.swift` when the library is in the app's Frameworks folder. Otherwise the Swift engine runs, so `swift test` and plain Xcode builds need no Rust.
+- `cargo xtask mac-app` builds the Xcode project unchanged, adds the library, gives the app its own name and bundle ID, and removes Radix's update feed.
+
+Still Swift: rescans of changed folders, expanding grouped folders, charts, comparison, search and snapshot files. Each moves only if measuring shows Rust is faster *including* the hand-over of its data. Upstream's rescan, comparison and snapshot code is newer than the Rust ports (see M3 progress), so those ports are not needed for parity any more.
+
+Not verified: the Swift files were written without a Swift compiler, and nothing here has been linked or run on a Mac. `RustScanEngineTests` compares the two engines item by item.
+
+Next: build and run on a Mac; fix what the comparison test finds; benchmark a full scan in both engines, hand-over included; then decide what moves next.
+
 ## Decisions taken
 
 | Question | Decision |

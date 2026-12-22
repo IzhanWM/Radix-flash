@@ -14,7 +14,7 @@ For manual UI testing, stop other instances and launch `.build/xcode-derived-dat
 
 ## Rust rewrite (Radix Flash)
 
-The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`. The Swift code is the parity reference (`4325316`, upstream `colinvkim/Radix` main as of 2026-12-22; the plan lists what the Rust code has not caught up with) and is not modified for the rewrite.
+The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`. The Swift code is the parity reference (`4325316`, upstream `colinvkim/Radix` main as of 2026-12-22; the plan lists what the Rust code has not caught up with). The app's interface is Radix's own SwiftUI code, not a copy: the Rust engine runs underneath it. Swift changes for Radix Flash stay in new files (`Radix/Services/Rust*.swift`) and small hooks, so upstream still merges.
 
     cargo test --workspace                     # all Rust tests (Linux or macOS)
     cargo clippy --workspace --all-targets -- -D warnings
@@ -23,9 +23,10 @@ The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`.
     cargo fmt --all
     cargo run -p radix-cli --release -- scan PATH [--bench-json]
     cargo xtask bench --path PATH [--swift-checkout .]   # alternating Swift/Rust benchmark
-    cargo xtask bundle                                   # universal Radix Flash.app (macOS only)
-    cargo run -p radix-app                               # the app (on Linux, under Xvfb)
+    cargo xtask mac-app --open                           # Radix Flash: the SwiftUI app with the Rust engine (macOS, Xcode 27)
 
+- `crates/radix-ffi` is the library the SwiftUI app loads. Changing a function, a message or the tree layout there means changing `RustScanEngine.swift` or `RustScanTree.swift` and both ABI version numbers.
+- `crates/radix-app` (egui) is retired: don't add features to it.
 - `crates/radix-core` and `crates/radix-charts` must stay free of macOS-only dependencies so they build and test on Linux. `radix-charts` produces plain shapes and must not depend on egui.
 - macOS-only code goes behind `#[cfg(target_os = "macos")]`. On Linux it can be type-checked with the Apple-target clippy commands, but not linked or run.
 - Per-CPU tuning (`x86-64-v3` for Intel, `apple-m1` for Apple silicon) is set in `.cargo/config.toml`; do not override it in code.

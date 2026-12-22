@@ -35,6 +35,8 @@ pub struct SharedAllocationClaim {
     pub allocated_size: i64,
     /// The data-fork allocation, clamped to `0..=max(allocated_size, 0)`.
     pub clone_allocated_size: i64,
+    /// How many paths the file has; 1 unless [`Self::with_link_count`] says.
+    pub link_count: u64,
 }
 
 impl SharedAllocationClaim {
@@ -55,7 +57,15 @@ impl SharedAllocationClaim {
             path: path.into(),
             allocated_size,
             clone_allocated_size: clone_allocated_size.max(0).min(allocated_size.max(0)),
+            link_count: 1,
         }
+    }
+
+    /// The claim of a file with `link_count` paths.
+    #[must_use]
+    pub const fn with_link_count(mut self, link_count: u64) -> Self {
+        self.link_count = link_count;
+        self
     }
 }
 
@@ -123,6 +133,9 @@ pub struct SharedAllocationOwnerAccumulator {
     /// those partials (never scan-wide): even a zero-byte hard link can grow
     /// through a hidden alias after the scan.
     summarized_member_paths: HashSet<String>,
+    /// The same members' claims, so another implementation can rebuild this
+    /// state from them (the Swift app, through `radix-ffi`).
+    summarized_members: Vec<SharedAllocationClaim>,
     hard_link_winner_by_identity: HashMap<FileIdentity, SharedAllocationClaim>,
     standalone_clone_winner_by_identity: HashMap<CloneIdentity, CloneWinner>,
     hard_link_duplicate_by_owner: HashMap<String, i64>,
@@ -158,9 +171,16 @@ impl SharedAllocationOwnerAccumulator {
         &self.summarized_member_paths
     }
 
+    /// Claims of summarized members, in no particular order.
+    #[must_use]
+    pub fn summarized_members(&self) -> &[SharedAllocationClaim] {
+        &self.summarized_members
+    }
+
     /// Records a claim of an entry hidden inside a summarized directory.
     pub fn record_summarized_member(&mut self, claim: SharedAllocationClaim) {
         self.summarized_member_paths.insert(claim.path.clone());
+        self.summarized_members.push(claim.clone());
         self.record(claim);
     }
 
@@ -168,6 +188,8 @@ impl SharedAllocationOwnerAccumulator {
     pub fn merge_summary_partial(&mut self, other: &Self) {
         self.summarized_member_paths
             .extend(other.summarized_member_paths.iter().cloned());
+        self.summarized_members
+            .extend(other.summarized_members.iter().cloned());
         self.merge(other);
     }
 
@@ -299,14 +321,17 @@ pub fn claim_for_entry(
     if hard_link_identity.is_none() && entry.clone_identity.is_none() {
         return None;
     }
-    Some(SharedAllocationClaim::new(
-        hard_link_identity,
-        entry.clone_identity,
-        owner_node_id,
-        path(),
-        entry.allocated_size,
-        entry.data_allocated_size,
-    ))
+    Some(
+        SharedAllocationClaim::new(
+            hard_link_identity,
+            entry.clone_identity,
+            owner_node_id,
+            path(),
+            entry.allocated_size,
+            entry.data_allocated_size,
+        )
+        .with_link_count(entry.link_count),
+    )
 }
 
 /// The claim of a tree node, if it can share storage. Uses the node's
@@ -324,14 +349,17 @@ pub fn claim_for_node(node: &FileNodeRecord) -> Option<SharedAllocationClaim> {
     if hard_link_identity.is_none() && node.clone_identity.is_none() {
         return None;
     }
-    Some(SharedAllocationClaim::new(
-        hard_link_identity,
-        node.clone_identity,
-        node.id.as_str(),
-        node.path.as_str(),
-        node.unduplicated_allocated_size,
-        node.data_allocated_size,
-    ))
+    Some(
+        SharedAllocationClaim::new(
+            hard_link_identity,
+            node.clone_identity,
+            node.id.as_str(),
+            node.path.as_str(),
+            node.unduplicated_allocated_size,
+            node.data_allocated_size,
+        )
+        .with_link_count(node.link_count),
+    )
 }
 
 /// `node` with `duplicate_allocated_size` removed, never below `minimum_allocated_size`.

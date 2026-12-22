@@ -29,7 +29,7 @@ pub enum Arch {
 }
 
 impl Arch {
-    const fn targets(self) -> &'static [&'static str] {
+    pub const fn targets(self) -> &'static [&'static str] {
         match self {
             Self::Universal => &[APPLE_SILICON, INTEL],
             Self::Arm64 => &[APPLE_SILICON],
@@ -129,7 +129,7 @@ pub fn run(args: &BundleArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn run_command(command: &mut Command, what: &str) -> Result<(), String> {
+pub fn run_command(command: &mut Command, what: &str) -> Result<(), String> {
     let status = command.status().map_err(|error| format!("{what}: {error}"))?;
     if status.success() {
         Ok(())

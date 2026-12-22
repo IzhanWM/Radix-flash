@@ -3023,6 +3023,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "radix-ffi"
+version = "0.1.0"
+dependencies = [
+ "radix-core",
+ "radix-fs",
+ "radix-platform",
+ "radix-scan",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "radix-fs"
 version = "0.1.0"
 dependencies = [

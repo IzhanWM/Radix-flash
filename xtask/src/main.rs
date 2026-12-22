@@ -1,10 +1,12 @@
 //! Project automation: `cargo xtask <command>`.
 //!
 //! - `bench`: alternate Swift and Rust benchmark runs and compare them.
-//! - `bundle`: build the universal macOS app bundle (macOS only).
+//! - `bundle`: build the egui prototype's app bundle (macOS only).
+//! - `mac-app`: build the SwiftUI app with the Rust engine inside (macOS only).
 
 mod bench;
 mod bundle;
+mod mac_app;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,14 +24,17 @@ struct Cli {
 enum Command {
     /// Benchmark full scans, alternating Swift and Rust runs.
     Bench(bench::BenchArgs),
-    /// Build `Radix Flash.app` as a universal (Apple silicon + Intel) bundle.
+    /// Build the egui prototype as a universal (Apple silicon + Intel) bundle.
     Bundle(bundle::BundleArgs),
+    /// Build Radix Flash: Radix's SwiftUI app with the Rust scan engine.
+    MacApp(mac_app::MacAppArgs),
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Bench(args) => bench::run(&args),
         Command::Bundle(args) => bundle::run(&args),
+        Command::MacApp(args) => mac_app::run(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

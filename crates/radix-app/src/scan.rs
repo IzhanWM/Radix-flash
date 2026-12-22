@@ -13,7 +13,7 @@ use radix_scan::ScanError;
 use radix_scan::engine::{
     ScanDirectoryMaterialization, ScanEngine, ScanProgressEvent, default_mounted_file_systems,
 };
-use radix_scan::incremental::{IncrementalScanService, NoEventHistory};
+use radix_scan::incremental::IncrementalScanService;
 use radix_scan::summary::SharedCancellationCheck;
 
 /// What a running scan reports.
@@ -64,8 +64,20 @@ impl ScanController {
         options: ScanOptions,
         notify: impl Fn() + Send + Sync + 'static,
     ) {
-        let behavior_target = target.clone();
-        self.start_preserving(target, options, behavior_target, notify);
+        self.spawn(
+            move |events, check| {
+                // The service records the event checkpoint that a later
+                // rescan replays from.
+                scan_service().scan(
+                    &target,
+                    &options,
+                    ScanDirectoryMaterialization::Automatic,
+                    events,
+                    &check,
+                )
+            },
+            notify,
+        );
     }
 
     /// Starts scanning `target`, a folder inside the scan of
@@ -107,9 +119,8 @@ impl ScanController {
     ) {
         self.spawn(
             move |events, check| {
-                let service = IncrementalScanService::new(platform_engine(), Arc::new(NoEventHistory));
                 let no_relists: &[&str] = &[];
-                service.rescan(&target, &options, &baseline, no_relists, events, &check)
+                scan_service().rescan(&target, &options, &baseline, no_relists, events, &check)
             },
             notify,
         );
@@ -226,6 +237,15 @@ impl Drop for ScanController {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+#[cfg(target_os = "macos")]
+type PlatformFileSystem = radix_fs::macos::MacFileSystem;
+#[cfg(not(target_os = "macos"))]
+type PlatformFileSystem = radix_fs::posix::PosixFileSystem;
+
+fn scan_service() -> IncrementalScanService<PlatformFileSystem> {
+    IncrementalScanService::new(platform_engine(), radix_platform::event_history_provider())
 }
 
 #[cfg(target_os = "macos")]

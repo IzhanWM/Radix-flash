@@ -9,6 +9,7 @@
 //! | Available capacity including purgeable space | `NSURLVolumeAvailableCapacityForImportantUsageKey` | [`radix_scan::metadata::ImportantUsageCapacityProvider`] |
 //! | The volume root of a path | `NSURLVolumeURLKey` | [`volume_root`] |
 //! | Low Power Mode and thermal state | `NSProcessInfo` | [`radix_scan::policy::SystemConditions`] |
+//! | What changed since a scan (`FSEvents`, not Foundation) | `FSEventStreamCreateRelativeToDevice` | [`radix_scan::incremental`] via [`event_history_provider`] |
 //! | Sizes, dates and percentages in the user's locale | `ByteCountFormatter`, `DateFormatter`, `NumberFormatter` | [`radix_core::format`] via [`install_formatting`] |
 //!
 //! Elsewhere every answer is "unknown", which the scanner treats exactly as
@@ -17,6 +18,7 @@
 
 use std::sync::Arc;
 
+use radix_scan::incremental::FileSystemEventHistoryProvider;
 use radix_scan::metadata::ScanMetadataLoader;
 use radix_scan::package::PackageClassifier;
 use radix_scan::policy::SystemConditions;
@@ -31,9 +33,13 @@ pub use trash::move_to_trash;
 mod formatting;
 #[cfg(target_os = "macos")]
 mod foundation;
+#[cfg(target_os = "macos")]
+mod fsevents;
 
 #[cfg(target_os = "macos")]
 pub use formatting::FoundationFormatting;
+#[cfg(target_os = "macos")]
+pub use fsevents::FsEventHistoryProvider;
 
 /// Installs Foundation's formatting for [`radix_core::format`] on macOS
 /// (elsewhere its English fallback stays). Call once at start-up, before
@@ -61,6 +67,20 @@ pub fn scan_metadata_loader() -> ScanMetadataLoader {
     #[cfg(not(target_os = "macos"))]
     let loader = loader.with_package_classifier(PackageClassifier::new(Arc::new(|_: &str| None)));
     loader
+}
+
+/// The event history incremental rescans read: FSEvents on macOS, none
+/// elsewhere (rescans are then full scans).
+#[must_use]
+pub fn event_history_provider() -> Arc<dyn FileSystemEventHistoryProvider> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(FsEventHistoryProvider::default())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(radix_scan::incremental::NoEventHistory)
+    }
 }
 
 /// The current system conditions, including Low Power Mode and the thermal

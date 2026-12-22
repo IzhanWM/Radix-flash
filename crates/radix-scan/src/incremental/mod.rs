@@ -46,8 +46,8 @@ use radix_core::store::{FileTreeStore, StoreError, SubtreeSource};
 use radix_fs::FileSystem;
 
 pub use history::{
-    FileSystemEventFlags, FileSystemEventHistory, FileSystemEventHistoryError,
-    FileSystemEventHistoryProvider, FileSystemEventRecord, NoEventHistory,
+    EventHistoryCollector, EventPathProjection, FileSystemEventFlags, FileSystemEventHistory,
+    FileSystemEventHistoryError, FileSystemEventHistoryProvider, FileSystemEventRecord, NoEventHistory,
 };
 pub use planner::{IncrementalRescanPlan, IncrementalRescanPlanner};
 

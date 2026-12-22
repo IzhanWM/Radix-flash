@@ -13,7 +13,7 @@ Status: decisions made, ready to start M0 · Scope: full rewrite of the macOS ap
 | GUI | **egui / eframe on the wgpu (Metal) backend** |
 | `.radixscan` | **Read v3–v5, write v5**, byte-compatible with the Swift app. LZFSE goes through Apple's system `libcompression` |
 | Identity | **Own identity**: app name "Radix Flash", bundle ID `io.github.izhanwm.radixflash`, own Sparkle feed and EdDSA key. Settings, recents and stats are imported once from `com.colinkim.Radix` |
-| Swift reference | **Pinned at commit `ab8568d`** (upstream `main`, 2026-12-14; first pin `6c287da`). Upstream changes are not merged during the rewrite unless picked deliberately |
+| Swift reference | **Pinned at commit `4325316`** (upstream `main`, 2026-12-22; earlier pins `6c287da`, `ab8568d`). Upstream changes are not merged during the rewrite unless picked deliberately |
 | macOS testing | **GitHub-hosted runners for correctness**: Apple silicon on every PR, `macos-15-intel` nightly. **Physical Macs, one Intel and one Apple silicon, for performance gates** |
 
 Why each choice was made is under [Decisions and rationale](#decisions-and-rationale).
@@ -311,6 +311,11 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
     - The row query skips filtering when nothing filters.
     - The cloud-storage check sees `/System/Volumes/Data` paths through their firmlink; firmlinks now live in `radix_core::firmlinks`.
     - Not ported yet, because the code they touch isn't ported yet: app models (browser search scheduling, drag, sidebar, preferences), the discard overlay cache, incremental rescans, and localization. Each picks up the `ab8568d` behavior when it is ported.
+  - Swift reference moved from `ab8568d` to `4325316` (5 upstream commits; 54 files, +7,313/−3,631 lines). Written without builds.
+    - Ported: paths are split by byte, not `Character` (`path::remainder_below`, Swift `FilePathContainment.remainder`), in containment, exclusions, and comparison paths and filters, so files whose names start with a combining mark are no longer lost; the root may use an equivalent Unicode spelling. The allocation-overlap warning is refreshed after a folder rescan.
+    - **Not ported: snapshot format v6** (`ScanArchiveTreeCodec`, `ScanArchiveTreeIO`, `ScanArchiveJSONScanner`; parallel binary frames, exact dates). Rust reads v3–v5 and writes v5, so it rejects snapshots from the current Swift app, which writes v6.
+    - Not ported: comparison matching by node index (`ScanComparisonMatch`, faster).
+    - Not ported: `IncrementalRescan` and `UnloggedFileChanges`, which replace `IncrementalRescanPlanner` and most of `IncrementalScanService`. Rust's `radix_scan::incremental` is a port of the replaced design. The new one also follows clones and hard links, finds changes FSEvents doesn't log, reads everything at least once a day, and rescans a folder with linked or cloned files on its own.
   - Warning texts checked against Foundation on both runners. For the scanner's `NSPOSIXErrorDomain` errors, `localizedDescription` is "The operation couldn’t be completed. " followed by Darwin's `strerror` text, for every code from 1 to 106. Rust warnings had only the `strerror` part; they now match.
   - Swift parity runs on the reference Macs.
   - More of the performance work in the plan. First pass done on Linux (4-CPU VM, warm `/usr/share`, 30,215 nodes, best of 15 in-process runs with `cargo run -p radix-scan --release --example repeat`):
@@ -443,7 +448,7 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 
 M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and M4 depend on M2.
 
-**Swift reference:** the parity oracle is the Swift app at commit `ab8568d` (moved from `6c287da` on 2026-12-14; see below). Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
+**Swift reference:** the parity oracle is the Swift app at commit `4325316` (moved from `ab8568d` on 2026-12-22, and to that from `6c287da` on 2026-12-14; see below). Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
 
 ## Risks and mitigations
 
@@ -465,7 +470,7 @@ M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and 
 
 1. **`.radixscan`: read v3–v5, write v5.** Users keep their autosaved history, and Swift and Rust builds open each other's files during the beta. Swift golden files also become test data for free. A new format would buy little: LZFSE through Apple's `libcompression` is already fast on both CPUs, and the main cost (JSON node lines) is decoded in parallel. A faster v6 can come later if benchmarks show the archive is a bottleneck.
 2. **Own identity ("Radix Flash", `io.github.izhanwm.radixflash`).** Upstream's bundle ID, update feed and signing key aren't ours to use. A distinct name avoids confusion with the upstream app at tryradix.app. The name and ID are easy to change before M7.
-3. **Pinned Swift reference (now `ab8568d`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
+3. **Pinned Swift reference (now `4325316`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
 4. **macOS 14+, universal binary with per-CPU tuning.** macOS 14 is the newest release that still runs on every 2018+ Intel Mac, so it keeps the most Intel machines. Raising the minimum would drop them. Each slice gets its own CPU flags, so Intel users get AVX2 code and Apple silicon users get M1-tuned code, with no generic lowest-common-denominator build.
 5. **GitHub-hosted runners for correctness, physical Macs for performance.** Hosted runners are cheap and need no upkeep, but their timings are noisy. Performance gates need real hardware, and an Intel Mac with integrated graphics is the machine most likely to expose regressions. **Action needed: name the two reference Macs before M0 ends.**
 

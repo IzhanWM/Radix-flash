@@ -34,7 +34,7 @@ use std::collections::{BTreeSet, HashSet};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::path::{has_character_prefix, is_grapheme_boundary, standardized_path};
+use crate::path::{has_character_prefix, remainder_below, standardized_path};
 
 /// Patterns offered as presets in Settings.
 pub const COMMON_PRESET_PATTERNS: [&str; 5] =
@@ -106,20 +106,10 @@ impl ScanExclusionMatcher {
         if self.is_empty() && include_hidden_files {
             return false;
         }
-        let owned_prefix;
-        let prefix = if scan_root_path == "/" {
-            scan_root_path
-        } else {
-            owned_prefix = format!("{scan_root_path}/");
-            &owned_prefix
-        };
-        if !has_character_prefix(path, prefix) {
+        let Some(remainder) = remainder_below(path, scan_root_path) else {
             return false;
-        }
-        let components: Vec<&str> = path[prefix.len()..]
-            .split('/')
-            .filter(|c| !c.is_empty())
-            .collect();
+        };
+        let components: Vec<&str> = remainder.split('/').filter(|c| !c.is_empty()).collect();
         let mut component_path = scan_root_path.to_owned();
         for (index, component) in components.iter().enumerate() {
             if !include_hidden_files && has_character_prefix(component, ".") {
@@ -191,12 +181,14 @@ impl ScanExclusionMatcher {
         } else if self.root.matches_whole(path) {
             return Some("");
         }
+        if let Some(remainder) = remainder_below(path, &self.root_path) {
+            return Some(remainder);
+        }
         if self.root_path == "/" {
-            return Some(path.strip_prefix('/').unwrap_or(path));
+            return Some(path);
         }
         if self.case_sensitive {
-            return has_character_prefix(path, &self.root_prefix.text)
-                .then(|| &path[self.root_prefix.text.len()..]);
+            return None;
         }
         self.root_prefix.matched_prefix_len(path).map(|end| &path[end..])
     }
@@ -267,14 +259,7 @@ fn basename(path: &str) -> &str {
         path.len()
     };
     let trimmed = &path[..end];
-    let mut search_end = end;
-    while let Some(index) = trimmed[..search_end].rfind('/') {
-        if is_grapheme_boundary(trimmed, index + 1) {
-            return &trimmed[index + 1..];
-        }
-        search_end = index;
-    }
-    trimmed
+    trimmed.rfind('/').map_or(trimmed, |index| &trimmed[index + 1..])
 }
 
 #[derive(Debug, Clone)]
@@ -869,6 +854,23 @@ mod tests {
         }
     }
 
+    /// Swift `testExclusionSeparatesNamesStartingWithCombiningMark`.
+    #[test]
+    fn names_starting_with_a_combining_mark_are_separate_components() {
+        let matcher = ScanExclusionMatcher::new(&["p*x"], "/scan", None);
+        let excludes =
+            |path| matcher.excludes_known_normalized_path_or_ancestor(path, "/scan", Some(true), true);
+        assert!(!excludes("/scan/p/\u{301}x"));
+        assert!(excludes("/scan/a/pqx"));
+        assert!(excludes("/scan/pax/\u{301}y"));
+        for case_sensitive in [true, false] {
+            let matcher = ScanExclusionMatcher::new(&["*/x"], "/scan", Some(case_sensitive));
+            assert!(matcher.excludes_known_normalized_path("/scan/\u{301}d/x", false));
+            assert!(matcher.excludes_known_normalized_path("/scan/d/x", false));
+            assert!(!matcher.excludes_known_normalized_path("/other/d/x", false));
+        }
+    }
+
     #[test]
     fn unicode_matching_preserves_original_wildcard_characters() {
         let cases = [
@@ -1045,12 +1047,12 @@ mod tests {
     }
 
     #[test]
-    fn basename_ignores_trailing_slash_and_attached_marks() {
+    fn basename_ignores_trailing_slash_and_splits_by_byte() {
         assert_eq!(basename("/a/b"), "b");
         assert_eq!(basename("/a/b/"), "b");
         assert_eq!(basename("/"), "");
         assert_eq!(basename("name"), "name");
-        assert_eq!(basename("/a/b/\u{301}c"), "b/\u{301}c");
+        assert_eq!(basename("/a/b/\u{301}c"), "\u{301}c");
     }
 
     #[test]

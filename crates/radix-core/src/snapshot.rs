@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cancel::Cancelled;
-use crate::path::{has_character_prefix, standardized_path};
+use crate::path::{has_character_prefix, remainder_below, standardized_path};
 use crate::record::{FileIdentity, FileNodeRecord, ScanWarning, Timestamp, UNIX_TO_REFERENCE_DATE_SECONDS};
 use crate::stats::AggregateStats;
 use crate::store::FileTreeStore;
@@ -37,7 +37,7 @@ pub fn now() -> Timestamp {
 /// Whether `path` is `root_path` or inside it; everything is inside `/`.
 #[must_use]
 pub fn path_is_contained_in(path: &str, root_path: &str) -> bool {
-    root_path == "/" || path == root_path || has_character_prefix(path, &format!("{root_path}/"))
+    root_path == "/" || path == root_path || remainder_below(path, root_path).is_some()
 }
 
 /// Folder or whole volume.
@@ -661,7 +661,8 @@ impl ScanSnapshot {
         } else {
             self.tree_store.clone()
         };
-        let mut spec = self.respec(store, self.scan_warnings.clone());
+        let warnings = volume::updated_warnings(&self.scan_warnings, &store, &self.target, capacity.as_ref());
+        let mut spec = self.respec(store, warnings);
         spec.finished_at = Some(finished_at);
         spec.volume_capacity = capacity;
         Self::new(spec)
@@ -747,6 +748,7 @@ mod tests {
         assert!(path_is_contained_in("/a/b", "/a"));
         assert!(path_is_contained_in("/a", "/a"));
         assert!(!path_is_contained_in("/ab", "/a"));
+        assert!(path_is_contained_in("/a/\u{301}b", "/a"));
     }
 
     #[test]

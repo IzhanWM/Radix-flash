@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::browser::{SortOrder, normalize};
 use crate::cancel::{Cancelled, check_every_256};
 use crate::collation::localized_standard_compare;
-use crate::path::has_character_prefix;
+use crate::path::remainder_below;
 use crate::sort::sorted_by_index;
 use crate::text::swift_string_cmp;
 
@@ -245,7 +245,6 @@ impl ScanComparisonRowQuery {
             }
             return ScanComparisonRowComparator::sorted(rows.to_vec(), &self.sort_order, &mut check);
         }
-        let descendant_prefix = format!("{prefix}/");
         let mut filtered_rows = Vec::with_capacity(rows.len());
         for (offset, row) in rows.iter().enumerate() {
             check_every_256(offset, &mut check)?;
@@ -254,7 +253,7 @@ impl ScanComparisonRowQuery {
             }
             if !prefix.is_empty()
                 && row.relative_path != prefix
-                && !has_character_prefix(&row.relative_path, &descendant_prefix)
+                && remainder_below(&row.relative_path, prefix).is_none()
             {
                 continue;
             }

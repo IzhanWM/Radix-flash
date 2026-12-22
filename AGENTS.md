@@ -14,7 +14,7 @@ For manual UI testing, stop other instances and launch `.build/xcode-derived-dat
 
 ## Rust rewrite (Radix Flash)
 
-The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`. The Swift code is the parity reference (pinned at `ab8568d`, upstream `colinvkim/Radix` main as of 2026-12-14) and is not modified for the rewrite.
+The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`. The Swift code is the parity reference (`4325316`, upstream `colinvkim/Radix` main as of 2026-12-22; the plan lists what the Rust code has not caught up with) and is not modified for the rewrite.
 
     cargo test --workspace                     # all Rust tests (Linux or macOS)
     cargo clippy --workspace --all-targets -- -D warnings

@@ -1,52 +1,22 @@
-//! Relative-path helpers with Swift `Character` semantics.
-//!
-//! Swift splits and searches these paths by `Character` (extended grapheme
-//! cluster), so a `/` only counts as a separator when it is a cluster of its
-//! own. For ASCII paths every `/` is one.
+//! Relative-path helpers. Paths are split at `/` bytes (Swift
+//! `FilePathContainment` and `String.pathComponents`), so a file whose name
+//! starts with a combining mark is not joined to its folder.
 
-use crate::path::{has_character_prefix, is_grapheme_boundary};
+use crate::path::remainder_below;
 
-/// Whether the `/` byte at `offset` is a whole `Character`.
-fn is_slash_character(s: &str, offset: usize) -> bool {
-    s.is_ascii() || (is_grapheme_boundary(s, offset) && is_grapheme_boundary(s, offset + 1))
-}
-
-/// Byte offsets of the `/` characters of `s`, in order.
+/// Byte offsets of the separators of `s`, in order.
 pub(crate) fn slash_offsets(s: &str) -> impl Iterator<Item = usize> + '_ {
-    s.match_indices('/')
-        .map(|(offset, _)| offset)
-        .filter(move |&offset| is_slash_character(s, offset))
+    s.match_indices('/').map(|(offset, _)| offset)
 }
 
-/// The byte offset of the last `/` character (Swift `lastIndex(of: "/")`).
+/// The byte offset of the last separator.
 pub(crate) fn last_slash_offset(s: &str) -> Option<usize> {
-    s.rmatch_indices('/')
-        .map(|(offset, _)| offset)
-        .find(|&offset| is_slash_character(s, offset))
+    s.rfind('/')
 }
 
-/// Swift `split(separator: "/", omittingEmptySubsequences: true)`.
+/// The non-empty components of `s`.
 pub(crate) fn components(s: &str) -> impl Iterator<Item = &str> + '_ {
-    let mut start = 0;
-    let mut offsets = slash_offsets(s);
-    std::iter::from_fn(move || {
-        loop {
-            if start > s.len() {
-                return None;
-            }
-            let end = offsets.next().unwrap_or(s.len());
-            let component = &s[start..end];
-            start = end + 1;
-            if !component.is_empty() {
-                return Some(component);
-            }
-        }
-    })
-}
-
-/// Swift `hasSuffix("/")`.
-fn has_slash_suffix(s: &str) -> bool {
-    s.ends_with('/') && is_slash_character(s, s.len() - 1)
+    s.split('/').filter(|component| !component.is_empty())
 }
 
 /// `URL(filePath: path).lastPathComponent` for a relative path.
@@ -72,28 +42,7 @@ pub fn relative_path<'a>(node_id: &'a str, root_id: &str) -> Option<&'a str> {
     if node_id == root_id {
         return None;
     }
-    let relative = if root_id == "/" {
-        if has_character_prefix(node_id, "/") {
-            &node_id[1..]
-        } else {
-            node_id
-        }
-    } else if has_slash_suffix(root_id) {
-        if !has_character_prefix(node_id, root_id) {
-            return None;
-        }
-        &node_id[root_id.len()..]
-    } else {
-        let prefix_length = root_id.len() + 1;
-        if !(node_id.starts_with(root_id)
-            && node_id.as_bytes().get(root_id.len()) == Some(&b'/')
-            && is_grapheme_boundary(node_id, prefix_length))
-        {
-            return None;
-        }
-        &node_id[prefix_length..]
-    };
-    (!relative.is_empty()).then_some(relative)
+    remainder_below(node_id, root_id).filter(|relative| !relative.is_empty())
 }
 
 /// The node ID of `relative_path` below `root_id`.
@@ -101,7 +50,7 @@ pub(crate) fn node_id(relative_path: &str, root_id: &str) -> String {
     if root_id == "/" {
         return format!("/{relative_path}");
     }
-    let separator = if has_slash_suffix(root_id) { "" } else { "/" };
+    let separator = if root_id.ends_with('/') { "" } else { "/" };
     format!("{root_id}{separator}{relative_path}")
 }
 
@@ -118,17 +67,18 @@ mod tests {
     }
 
     #[test]
-    fn slash_with_combining_mark_is_not_a_separator() {
+    fn slash_before_a_combining_mark_is_a_separator() {
         assert_eq!(
             components("a/\u{301}b/c").collect::<Vec<_>>(),
-            ["a/\u{301}b", "c"]
+            ["a", "\u{301}b", "c"]
         );
-        assert_eq!(last_slash_offset("a/b/\u{301}"), Some(1));
+        assert_eq!(last_slash_offset("a/b/\u{301}"), Some(3));
     }
 
     #[test]
     fn relative_paths() {
         assert_eq!(relative_path("/root/a/b", "/root"), Some("a/b"));
+        assert_eq!(relative_path("/root/\u{301}a", "/root"), Some("\u{301}a"));
         assert_eq!(relative_path("/root", "/root"), None);
         assert_eq!(relative_path("/rootx/a", "/root"), None);
         assert_eq!(relative_path("/a/b", "/"), Some("a/b"));

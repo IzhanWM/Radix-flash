@@ -7,7 +7,7 @@
 //! map adds up to the used capacity.
 
 use crate::collation::display_order;
-use crate::record::{DirectorySpec, FileNodeRecord, RecordSpec};
+use crate::record::{DirectorySpec, FileNodeRecord, RecordSpec, ScanWarning, WarningCategory};
 use crate::snapshot::{ScanTarget, ScanTargetKind};
 use crate::stats::AggregateStats;
 use crate::store::FileTreeStore;
@@ -53,6 +53,46 @@ pub fn overlapping_allocated_bytes(
         .allocated_size
         .saturating_sub(capacity?.used_capacity());
     (overlap >= MINIMUM_NEW_REMAINDER).then_some(overlap)
+}
+
+/// Swift `makeAllocationOverlapWarning(for:overlappingBytes:)`; it does not
+/// affect coverage.
+#[must_use]
+pub fn make_allocation_overlap_warning(path: &str, overlapping_bytes: i64) -> ScanWarning {
+    let mut warning = ScanWarning::new(
+        path,
+        format!(
+            "File allocations overlap by {overlapping_bytes} bytes; APFS clones or files changed \
+             during the scan may share physical storage."
+        ),
+        WarningCategory::FileSystem,
+    );
+    warning.affects_coverage = false;
+    warning
+}
+
+/// Replaces the warning about overlapping allocations, which depends on both
+/// the tree and the capacity. One about access to the root itself is kept
+/// (Swift `updatedWarnings(_:in:target:capacity:)`).
+#[must_use]
+pub fn updated_warnings(
+    warnings: &[ScanWarning],
+    store: &FileTreeStore,
+    target: &ScanTarget,
+    capacity: Option<&VolumeCapacitySnapshot>,
+) -> Vec<ScanWarning> {
+    if target.kind != ScanTargetKind::Volume {
+        return warnings.to_vec();
+    }
+    let mut updated: Vec<ScanWarning> = warnings
+        .iter()
+        .filter(|warning| warning.path != target.id || warning.affects_coverage)
+        .cloned()
+        .collect();
+    if let Some(overlapping_bytes) = overlapping_allocated_bytes(store, capacity) {
+        updated.push(make_allocation_overlap_warning(&target.path, overlapping_bytes));
+    }
+    updated
 }
 
 fn is_unattributed_node(node: &FileNodeRecord) -> bool {

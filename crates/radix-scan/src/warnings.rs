@@ -11,6 +11,7 @@
 use std::io;
 
 use radix_core::record::{ScanWarning, WarningCategory};
+pub use radix_core::volume::make_allocation_overlap_warning;
 
 /// Darwin's `strerror` text for the codes file-system calls return.
 ///
@@ -147,22 +148,6 @@ pub fn make_duplicate_node_warning(path: &str) -> ScanWarning {
         "A duplicate filesystem path was collapsed in the scan results.",
         WarningCategory::FileSystem,
     )
-}
-
-/// Swift `makeAllocationOverlapWarning(for:overlappingBytes:)`; it does not
-/// affect coverage.
-#[must_use]
-pub fn make_allocation_overlap_warning(path: &str, overlapping_bytes: i64) -> ScanWarning {
-    let mut warning = ScanWarning::new(
-        path,
-        format!(
-            "File allocations overlap by {overlapping_bytes} bytes; APFS clones or files changed \
-             during the scan may share physical storage."
-        ),
-        WarningCategory::FileSystem,
-    );
-    warning.affects_coverage = false;
-    warning
 }
 
 /// Swift `diagnosticErrorDescription(_:)`: `domain:code`.

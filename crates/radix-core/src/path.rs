@@ -3,9 +3,14 @@
 //! Swift's `String.hasPrefix` compares `Character`s (extended grapheme
 //! clusters), so a byte prefix only counts when it ends on a grapheme
 //! boundary. [`has_character_prefix`] reproduces that for the ASCII prefixes
-//! used here (`"/"`-terminated roots and `"."`).
+//! used here. Containment is different: [`remainder_below`] separates
+//! components by byte, as Swift does since upstream `b03c380`.
+
+use std::cmp::Ordering;
 
 use unicode_segmentation::GraphemeCursor;
+
+use crate::text::swift_string_cmp;
 
 /// Whether `offset` (a char boundary of `s`) is an extended grapheme cluster boundary.
 pub(crate) fn is_grapheme_boundary(s: &str, offset: usize) -> bool {
@@ -32,6 +37,29 @@ pub fn has_character_prefix(s: &str, prefix: &str) -> bool {
     s.starts_with(prefix) && is_grapheme_boundary(s, prefix.len())
 }
 
+/// The part of `path` below `root_path`, or `None` when it lies elsewhere
+/// (Swift `FilePathContainment.remainder(of:below:)`; empty when `path` is
+/// the root plus a slash).
+///
+/// Separators are bytes, not `Character`s: a slash followed by a combining
+/// mark forms one `Character`, which would hide a file whose name starts
+/// with that mark from its own folder. The two may spell the root
+/// differently, as long as the spellings are canonically equivalent.
+#[must_use]
+pub fn remainder_below<'a>(path: &'a str, root_path: &str) -> Option<&'a str> {
+    let root = root_path.strip_suffix('/').unwrap_or(root_path);
+    if let Some(remainder) = path.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) {
+        return Some(remainder);
+    }
+    if path.is_ascii() && root.is_ascii() {
+        // ASCII text has only one spelling.
+        return None;
+    }
+    let depth = root.bytes().filter(|&byte| byte == b'/').count();
+    let (separator, _) = path.match_indices('/').nth(depth)?;
+    (swift_string_cmp(&path[..separator], root) == Ordering::Equal).then(|| &path[separator + 1..])
+}
+
 /// Port of `FilePathContainment.isSafeSubpath(_:of:)`.
 ///
 /// `path` is `root_path` itself, or lies below it with every remaining
@@ -40,17 +68,10 @@ pub fn is_safe_subpath(path: &str, root_path: &str) -> bool {
     if path == root_path {
         return true;
     }
-    let owned_prefix;
-    let root_prefix = if root_path.ends_with('/') {
-        root_path
-    } else {
-        owned_prefix = format!("{root_path}/");
-        &owned_prefix
-    };
-    if !has_character_prefix(path, root_prefix) {
+    let Some(remainder) = remainder_below(path, root_path) else {
         return false;
-    }
-    path[root_prefix.len()..].split('/').all(|component| {
+    };
+    remainder.split('/').all(|component| {
         let length = component.len();
         length > 0 && !(length <= 2 && component.bytes().all(|byte| byte == b'.'))
     })
@@ -118,6 +139,26 @@ mod tests {
         for (path, root, expected) in cases {
             assert_eq!(is_safe_subpath(path, root), expected, "{path} under {root}");
         }
+    }
+
+    #[test]
+    fn remainder_separates_components_by_byte() {
+        assert_eq!(remainder_below("/scan/a/b", "/scan"), Some("a/b"));
+        assert_eq!(remainder_below("/scan/a/b", "/scan/"), Some("a/b"));
+        assert_eq!(remainder_below("/a", "/"), Some("a"));
+        assert_eq!(remainder_below("/scan", "/scan"), None);
+        assert_eq!(remainder_below("/scanned/a", "/scan"), None);
+        assert_eq!(remainder_below("/other/a", "/scan"), None);
+        assert_eq!(remainder_below("/scan/\u{301}a", "/scan"), Some("\u{301}a"));
+        assert!(is_safe_subpath("/scan/\u{301}a", "/scan"));
+    }
+
+    #[test]
+    fn remainder_accepts_an_equivalent_spelling_of_the_root() {
+        assert_eq!(remainder_below("/caf\u{e9}/x", "/cafe\u{301}"), Some("x"));
+        assert_eq!(remainder_below("/cafe\u{301}/x/y", "/caf\u{e9}/"), Some("x/y"));
+        assert_eq!(remainder_below("/caf\u{e9}s/x", "/cafe\u{301}"), None);
+        assert_eq!(remainder_below("/caf\u{e9}", "/cafe\u{301}"), None);
     }
 
     #[test]

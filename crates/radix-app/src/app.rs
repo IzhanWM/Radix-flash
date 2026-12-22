@@ -964,6 +964,7 @@ impl RadixApp {
             || self.pile.shows_review
             || self.pile.has_pending_dialog()
             || self.go_to_path.is_open()
+            || self.archive_sheet.is_open()
         {
             return;
         }

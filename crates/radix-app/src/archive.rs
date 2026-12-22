@@ -141,12 +141,6 @@ impl ArchiveController {
         });
     }
 
-    pub fn cancel(&self) {
-        if let Some(running) = &self.running {
-            running.cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
     /// Takes the updates that arrived; the outcome once the work ends.
     pub fn poll(&mut self) -> Option<ArchiveOutcome> {
         let running = self.running.as_mut()?;
@@ -227,11 +221,7 @@ pub fn local_utc_offset_seconds() -> i64 {
     // SAFETY: both pointers are to live locals for the duration of the
     // call; `localtime_r` writes only into `fields`.
     let result = unsafe { libc::localtime_r(&raw const time, &raw mut fields) };
-    if result.is_null() {
-        0
-    } else {
-        i64::from(fields.tm_gmtoff)
-    }
+    if result.is_null() { 0 } else { fields.tm_gmtoff }
 }
 
 /// `~/Desktop/<Swift default name>.radixscan`.

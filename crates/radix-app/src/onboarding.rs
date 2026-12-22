@@ -87,7 +87,7 @@ impl Onboarding {
         };
         let status = full_disk_access_status();
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20));
-        let mut next = egui::Modal::new(egui::Id::new("onboarding"))
+        let mut next = egui::Modal::new(egui::Id::unique("onboarding"))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(WIDTH);

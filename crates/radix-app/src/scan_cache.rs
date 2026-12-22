@@ -190,7 +190,7 @@ impl CompletedScanCache {
             .find(|&key| {
                 self.snapshots_by_key
                     .get(key)
-                    .is_some_and(|snapshot| predicate(key, &**snapshot))
+                    .is_some_and(|snapshot| predicate(key, snapshot))
             })
             .cloned()
     }
@@ -862,10 +862,9 @@ mod tests {
     }
 
     fn hidden_files() -> ScanOptions {
-        ScanOptions {
-            include_hidden_files: true,
-            ..ScanOptions::default()
-        }
+        let mut options = ScanOptions::default();
+        options.include_hidden_files = true;
+        options
     }
 
     fn held_cache(max_total_node_count: usize) -> CompletedScanCache {

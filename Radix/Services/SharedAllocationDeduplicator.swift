@@ -22,7 +22,8 @@ nonisolated struct SharedAllocationDeduplicator {
             ownerNodeID: ownerNodeID,
             path: path(),
             allocatedSize: metadata.allocatedSize,
-            cloneAllocatedSize: metadata.dataAllocatedSize
+            cloneAllocatedSize: metadata.dataAllocatedSize,
+            linkCount: metadata.linkCount
         )
     }
 
@@ -39,29 +40,13 @@ nonisolated struct SharedAllocationDeduplicator {
         return node.replacingAllocatedSize(allocatedSize)
     }
 
-    nonisolated static func rebalancedStore(
-        _ store: FileTreeStore,
-        cancellationCheck: () throws -> Void
-    ) throws -> FileTreeStore {
-        var allocations = Rebalancer()
-        for (offset, nodeIndex) in store.indexedNodeIndices().enumerated() {
-            if offset.isMultiple(of: 256) {
-                try cancellationCheck()
-            }
-            if let node = store.node(at: nodeIndex) {
-                allocations.include(node, at: nodeIndex, summaries: store.summarizedAllocations)
-            }
-        }
-        return try allocations.rebalancedStore(store, cancellationCheck: cancellationCheck)
-    }
-
     /// Retains only the claims hidden inside an opaque directory and its own allocation floor.
-    nonisolated struct Summary: Sendable {
+    nonisolated struct Summary: Equatable, Sendable {
         let claims: SharedAllocationOwnerAccumulator
         let minimumAllocatedSize: Int64
 
         init?(claims: SharedAllocationOwnerAccumulator, minimumAllocatedSize: Int64?) {
-            guard !claims.summarizedMemberPaths.isEmpty, let minimumAllocatedSize else { return nil }
+            guard claims.hasSummarizedMembers, let minimumAllocatedSize else { return nil }
             self.claims = claims
             self.minimumAllocatedSize = minimumAllocatedSize
         }
@@ -146,21 +131,23 @@ nonisolated struct SharedAllocationDeduplicator {
             hardLinkIdentity: hardLinkIdentity,
             cloneIdentity: node.cloneIdentity,
             ownerNodeID: node.id,
-            path: node.url.path,
+            path: node.explicitURL?.path ?? node.id,
             allocatedSize: node.unduplicatedAllocatedSize,
-            cloneAllocatedSize: node.dataAllocatedSize
+            cloneAllocatedSize: node.dataAllocatedSize,
+            linkCount: node.linkCount
         )
     }
 
 }
 
-nonisolated struct SharedAllocationClaim: Sendable {
+nonisolated struct SharedAllocationClaim: Equatable, Sendable {
     let hardLinkIdentity: FileIdentity?
     let cloneIdentity: CloneIdentity?
     let ownerNodeID: String
     let path: String
     let allocatedSize: Int64
     let cloneAllocatedSize: Int64
+    let linkCount: UInt64
 
     init(
         hardLinkIdentity: FileIdentity?,
@@ -168,13 +155,15 @@ nonisolated struct SharedAllocationClaim: Sendable {
         ownerNodeID: String,
         path: String,
         allocatedSize: Int64,
-        cloneAllocatedSize: Int64
+        cloneAllocatedSize: Int64,
+        linkCount: UInt64 = 1
     ) {
         self.hardLinkIdentity = hardLinkIdentity
         self.cloneIdentity = cloneIdentity
         self.ownerNodeID = ownerNodeID
         self.path = path
         self.allocatedSize = allocatedSize
+        self.linkCount = linkCount
         self.cloneAllocatedSize = min(max(cloneAllocatedSize, 0), max(allocatedSize, 0))
     }
 }

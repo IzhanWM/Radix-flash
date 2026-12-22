@@ -315,7 +315,7 @@ struct ScanModelTests {
         let treeStore = FileTreeStore(root: root)
         let snapshot = makeSnapshot(root: root, treeStore: treeStore)
 
-        #expect(try snapshot.replacingNode(id: "/root/missing", with: treeStore, cancellationCheck: {}) == nil)
+        #expect(try snapshot.replacingNode(id: "/root/missing", with: treeStore, cancellation: ParallelCancellation()) == nil)
     }
 
     @Test
@@ -365,6 +365,29 @@ struct ScanModelTests {
         #expect(updated.volumeCapacity == refreshedCapacity)
         #expect(updated.root.allocatedSize == 40)
         #expect(updated.treeStore.children(of: root.id).map(\.id) == [file.id])
+    }
+
+    @Test(arguments: [100_000_000, 400_000_000])
+    func testFolderRescanUpdatesOverlapWarning(usedCapacity: Int64) {
+        let target = ScanTarget(url: URL(filePath: "/disk", directoryHint: .isDirectory), kind: .volume)
+        let file = makeNode(
+            id: "/disk/file", isDirectory: false, isSynthetic: false, isAccessible: true, allocatedSize: 300_000_000)
+        let root = makeTestDirectoryNode(id: target.id, name: "disk", children: [file])
+        let coverage = ScanWarning(path: target.id, message: "Unreadable", category: .permissionDenied)
+        let outdated = ScanWarningFactory.makeAllocationOverlapWarning(for: target.url, overlappingBytes: 1)
+        let updated = ScanSnapshot(
+            target: target, treeStore: FileTreeStore(root: root, childrenByID: [root.id: [file]]),
+            startedAt: .now, finishedAt: .now, scanWarnings: [coverage, outdated], isComplete: true
+        ).updatedAfterSubtreeRescan(
+            finishedAt: .now,
+            volumeCapacity: VolumeCapacitySnapshot(
+                totalCapacity: 1_000_000_000, availableCapacity: 1_000_000_000 - usedCapacity),
+            reconcilesVolumeCapacity: true
+        )
+
+        let current = ScanWarningFactory.makeAllocationOverlapWarning(for: target.url, overlappingBytes: 200_000_000)
+        #expect(updated.scanWarnings.map(\.message)
+            == [coverage.message] + (usedCapacity < 300_000_000 ? [current.message] : []))
     }
 
     @Test
@@ -538,9 +561,11 @@ struct ScanModelTests {
                 docs.id: [docsFile],
                 library.id: [cacheFile],
             ])
+        // A slash followed by a combining mark forms one `Character`.
+        let markWarning = ScanWarning(path: "/root/Documents/\u{301}private", message: "mark", category: .permissionDenied)
         let docsWarning = ScanWarning(path: "/root/Documents/private", message: "docs", category: .permissionDenied)
         let libraryWarning = ScanWarning(path: "/root/Library/private", message: "library", category: .permissionDenied)
-        let snapshot = makeSnapshot(root: root, treeStore: treeStore, warnings: [docsWarning, libraryWarning])
+        let snapshot = makeSnapshot(root: root, treeStore: treeStore, warnings: [docsWarning, markWarning, libraryWarning])
         let docsTarget = ScanTarget(url: docs.url)
 
         let scopedSnapshot = try #require(snapshot.scoped(to: docsTarget))
@@ -554,7 +579,7 @@ struct ScanModelTests {
         #expect(scopedSnapshot.treeStore.node(id: library.id) == nil)
         #expect(scopedSnapshot.aggregateStats.totalAllocatedSize == docs.allocatedSize)
         #expect(scopedSnapshot.aggregateStats.fileCount == 1)
-        #expect(scopedSnapshot.scanWarnings.map(\.path) == [docsWarning.path])
+        #expect(scopedSnapshot.scanWarnings.map(\.path) == [docsWarning.path, markWarning.path])
     }
 
     @Test
@@ -576,7 +601,7 @@ struct ScanModelTests {
     }
 
     @Test
-    func testSnapshotReplacingSubtreesPrunesStaleWarningsAndMergesReplacementWarnings() throws {
+    func testSnapshotReplacingNodesPrunesStaleWarningsAndMergesReplacementWarnings() throws {
         let oldA = makeNode(
             id: "/root/A", isDirectory: false, isSynthetic: false, isAccessible: false, allocatedSize: 5)
         let oldB = makeNode(
@@ -606,13 +631,10 @@ struct ScanModelTests {
             path: newWarning.path, message: newWarning.message, category: newWarning.category)
 
         let updated = try #require(
-            try snapshot.replacingSubtrees(
-                [
-                    oldA.id: FileTreeStore(root: newA),
-                    oldB.id: FileTreeStore(root: newB),
-                ],
-                additionalWarnings: [newWarning, duplicateNewWarning, otherWarning],
-                cancellationCheck: {}
+            snapshot.replacingNode(id: oldA.id, with: FileTreeStore(root: newA))?.replacingNode(
+                id: oldB.id,
+                with: FileTreeStore(root: newB),
+                additionalWarnings: [newWarning, duplicateNewWarning, otherWarning]
             ))
 
         #expect(updated.id == snapshot.id)

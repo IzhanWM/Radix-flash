@@ -11,16 +11,31 @@ import Foundation
 /// Standalone clone claims are reduced without retaining per-file identities.
 /// Callers must therefore record each standalone filesystem entry once and
 /// merge only accumulators whose standalone entries are disjoint.
-nonisolated struct SharedAllocationOwnerAccumulator: Sendable {
-    private struct CloneWinner: Sendable {
+nonisolated struct SharedAllocationOwnerAccumulator: Equatable, Sendable {
+    struct HardLinkPaths: Equatable, Sendable {
+        var linkCount: UInt64
+        var knownPathCount = 0
+
+        var missingPathCount: Int { Int(clamping: linkCount) - knownPathCount }
+
+        mutating func add(_ other: Self) {
+            linkCount = max(linkCount, other.linkCount)
+            knownPathCount += other.knownPathCount
+        }
+    }
+
+    private struct CloneWinner: Equatable, Sendable {
         let ownerNodeID: String
         let path: String
         let cloneAllocatedSize: Int64
     }
 
-    // Even a zero-byte hard link can grow through a hidden alias after the scan.
-    // Keep the paths only in package/auto-summary partials, never in the scan-wide accumulator.
-    private(set) var summarizedMemberPaths: Set<String> = []
+    /// Whether this holds claims from inside a package or auto-summary, rather than those
+    /// of the whole scan.
+    private(set) var hasSummarizedMembers = false
+    /// How many of the summarized paths belong to each hard-linked file. Even an empty one
+    /// can grow through another path after the scan.
+    private(set) var summarizedHardLinks: [FileIdentity: HardLinkPaths] = [:]
     private var hardLinkWinnerByIdentity: [FileIdentity: SharedAllocationClaim] = [:]
     private var standaloneCloneWinnerByIdentity: [CloneIdentity: CloneWinner] = [:]
     private var hardLinkDuplicateAllocatedSizeByOwner: [String: Int64] = [:]
@@ -72,13 +87,26 @@ nonisolated struct SharedAllocationOwnerAccumulator: Sendable {
         hardLinkWinnerByIdentity.isEmpty && standaloneCloneWinnerByIdentity.isEmpty
     }
 
+    nonisolated var cloneIdentities: Set<CloneIdentity> {
+        Set(standaloneCloneWinnerByIdentity.keys).union(hardLinkWinnerByIdentity.values.lazy.compactMap(\.cloneIdentity))
+    }
+
     nonisolated mutating func recordSummarizedMember(_ claim: SharedAllocationClaim) {
-        summarizedMemberPaths.insert(claim.path)
+        hasSummarizedMembers = true
+        if let identity = claim.hardLinkIdentity {
+            summarizedHardLinks[identity, default: HardLinkPaths(linkCount: 0)]
+                .add(HardLinkPaths(linkCount: claim.linkCount, knownPathCount: 1))
+        }
         record(claim)
     }
 
     nonisolated mutating func mergeSummaryPartial(_ other: Self) {
-        summarizedMemberPaths.formUnion(other.summarizedMemberPaths)
+        hasSummarizedMembers = hasSummarizedMembers || other.hasSummarizedMembers
+        summarizedHardLinks.merge(other.summarizedHardLinks) { paths, others in
+            var paths = paths
+            paths.add(others)
+            return paths
+        }
         merge(other)
     }
 

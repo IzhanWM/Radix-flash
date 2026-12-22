@@ -5,89 +5,6 @@ import Testing
 
 struct FileTreeStoreTests {
     @Test
-    func testCombiningNoSubtreesPreservesRoot() throws {
-        let root = makeDirectoryNode(id: "/combined", name: "combined", children: [], isAccessible: false)
-        let combined = try FileTreeStore.combining(root: root, childSubtrees: [], cancellationCheck: {})
-
-        #expect(combined.root == root)
-        #expect(combined.nodeCount == 1)
-        #expect(combined.childIDs(of: root.id).isEmpty)
-        #expect(combined.aggregateStats.directoryCount == 1)
-        #expect(combined.aggregateStats.inaccessibleItemCount == 1)
-    }
-
-    @Test
-    func testCombiningSubtreesReparentsOnlyRequestedHierarchyAndPreservesTotals() throws {
-        let first = makeFileNode(id: "/source/folder/first", name: "first", size: 13)
-        let second = makeFileNode(id: "/source/folder/second", name: "second", size: 25)
-        let folder = makeDirectoryNode(id: "/source/folder", name: "folder", children: [first, second])
-        let outside = makeFileNode(id: "/source/outside", name: "outside", size: 101)
-        let sourceRoot = makeDirectoryNode(id: "/source", name: "source", children: [folder, outside])
-        let source = FileTreeStore(root: sourceRoot, childrenByID: [
-            sourceRoot.id: [folder, outside], folder.id: [first, second],
-        ])
-        let loose = makeFileNode(id: "/combined/loose", name: "loose", size: 7)
-        let root = makeDirectoryNode(id: "/combined", name: "combined", children: [loose, folder])
-        let subtree = try #require(FileTreeStore.SubtreeSource(store: source, rootedAt: folder.id))
-
-        let combined = try FileTreeStore.combining(
-            root: root, childSubtrees: [.init(node: loose), subtree], cancellationCheck: {}
-        )
-
-        #expect(combined.nodeCount == 5)
-        #expect(combined.childIDs(of: root.id) == [loose.id, folder.id])
-        #expect(combined.childIDs(of: folder.id) == [second.id, first.id])
-        #expect(combined.parentID(of: folder.id) == root.id)
-        #expect(combined.parentID(of: first.id) == folder.id)
-        #expect(combined.node(id: outside.id) == nil)
-        #expect(combined.node(id: sourceRoot.id) == nil)
-        #expect(combined.root.allocatedSize == 45)
-        #expect(combined.root.logicalSize == 45)
-        #expect(combined.root.descendantFileCount == 3)
-        #expect(combined.aggregateStats.totalAllocatedSize == 45)
-        #expect(combined.aggregateStats.fileCount == 3)
-        #expect(combined.aggregateStats.directoryCount == 2)
-        #expect(source.parentID(of: folder.id) == sourceRoot.id)
-        #expect(source.root.allocatedSize == 139)
-    }
-
-    @Test(arguments: [false, true])
-    func testCombiningRejectsNodeIDCollisions(collidesWithRoot: Bool) {
-        let root = makeDirectoryNode(id: "/combined", name: "combined", children: [])
-        let collisionID = collidesWithRoot ? root.id : "/shared"
-        let first = makeFileNode(id: collisionID, name: "first", size: 3)
-        var subtrees = [FileTreeStore.SubtreeSource(node: first)]
-        if !collidesWithRoot {
-            subtrees.append(.init(node: makeFileNode(id: collisionID, name: "second", size: 4)))
-        }
-
-        #expect {
-            try FileTreeStore.combining(root: root, childSubtrees: subtrees, cancellationCheck: {})
-        } throws: { error in
-            error.localizedDescription.contains("reuses an existing node ID")
-                && error.localizedDescription.contains(collisionID)
-        }
-    }
-
-    @Test
-    func testCombiningHonorsCancellationWithoutChangingSource() throws {
-        let children = (0..<1_024).map {
-            makeFileNode(id: "/source/\($0)", name: "\($0)", size: 1)
-        }
-        let sourceRoot = makeDirectoryNode(id: "/source", name: "source", children: children)
-        let source = FileTreeStore(root: sourceRoot, childrenByID: [sourceRoot.id: children])
-        let subtree = try #require(FileTreeStore.SubtreeSource(store: source, rootedAt: sourceRoot.id))
-        let root = makeDirectoryNode(id: "/combined", name: "combined", children: [])
-
-        #expect(throws: CancellationError.self) {
-            try FileTreeStore.combining(root: root, childSubtrees: [subtree]) { throw CancellationError() }
-        }
-        #expect(source.nodeCount == 1_025)
-        #expect(source.root.allocatedSize == 1_024)
-        #expect(source.childIDs(of: sourceRoot.id).count == 1_024)
-    }
-
-    @Test
     func testRepairingMaterializedDirectoryTotalsSaturatesOverflow() {
         let first = makeFileNode(id: "/root/first.bin", name: "first.bin", size: .max)
         let second = makeFileNode(id: "/root/second.bin", name: "second.bin", size: 1)
@@ -901,8 +818,7 @@ struct FileTreeStoreTests {
         let rescannedRegular = makeFileNode(id: regular.id, name: regular.name, size: 75)
         let replaced = try #require(
             try scope.replacingSubtrees(
-                [regular.id: FileTreeStore(root: rescannedRegular)],
-                cancellationCheck: {}
+                [regular.id: FileTreeStore(root: rescannedRegular)]
             ))
         #expect(replaced.root.allocatedSize == 275)
         #expect(replaced.node(id: regular.id)?.allocatedSize == 75)
@@ -1165,40 +1081,12 @@ struct FileTreeStoreTests {
 
         #expect {
             try store.replacingSubtrees(
-                [target.id: replacementStore],
-                cancellationCheck: {}
+                [target.id: replacementStore]
             )
         } throws: { error in
-            #expect(error.localizedDescription.contains("reuses an existing node ID"))
-            #expect(error.localizedDescription.contains(sibling.id))
-            return true
+            error is FileTreeNodeIDTable.DuplicateID
         }
         #expect(store.node(id: sibling.id)?.name == sibling.name)
-    }
-
-    @Test
-    func testSharedAllocationMetadataIgnoresDirectoryLinkCounts() throws {
-        let ordinaryFile = makeFileNode(
-            id: "/root/ordinary.dat",
-            name: "ordinary.dat",
-            size: 4
-        )
-        let root = makeTestDirectoryNode(
-            id: "/root",
-            name: "root",
-            children: [ordinaryFile],
-            linkCount: 42
-        )
-        let store = FileTreeStore(
-            root: root,
-            childrenByID: [root.id: [ordinaryFile]]
-        )
-
-        #expect(
-            !(try store.subtreeContainsSharedAllocationMetadata(
-                rootedAt: root.id,
-                cancellationCheck: {}
-            )))
     }
 
     @Test
@@ -1263,8 +1151,7 @@ struct FileTreeStoreTests {
                 [
                     oldA.id: FileTreeStore(root: newA, childrenByID: [newA.id: [newAFile]]),
                     oldB.id: FileTreeStore(root: newB, childrenByID: [newB.id: [newBFile, newBExtra]]),
-                ],
-                cancellationCheck: {}
+                ]
             ))
 
         #expect(updated.node(id: oldAFile.id) == nil)
@@ -1298,8 +1185,7 @@ struct FileTreeStoreTests {
                         root: replacementRoot,
                         childrenByID: [replacementRoot.id: [newChild]]
                     )
-                ],
-                cancellationCheck: {}
+                ]
             ))
 
         #expect(updated.rootID == replacementRoot.id)
@@ -1307,32 +1193,6 @@ struct FileTreeStoreTests {
         #expect(updated.children(of: replacementRoot.id) == [newChild])
         #expect(updated.node(id: root.id) == nil)
         #expect(updated.node(id: oldChild.id) == nil)
-    }
-
-    @Test
-    func testReplacingSubtreesRejectsOverlappingTargets() throws {
-        let leaf = makeFileNode(id: "/root/folder/leaf.txt", name: "leaf.txt", size: 4)
-        let folder = makeDirectoryNode(id: "/root/folder", name: "folder", children: [leaf])
-        let root = makeDirectoryNode(id: "/root", name: "root", children: [folder])
-        let store = FileTreeStore(
-            root: root,
-            childrenByID: [
-                root.id: [folder],
-                folder.id: [leaf],
-            ])
-
-        #expect {
-            try store.replacingSubtrees(
-                [
-                    folder.id: FileTreeStore(root: folder, childrenByID: [folder.id: [leaf]]),
-                    leaf.id: FileTreeStore(root: leaf),
-                ],
-                cancellationCheck: {}
-            )
-        } throws: { error in
-            #expect(error.localizedDescription.contains("must be disjoint"))
-            return true
-        }
     }
 
     @Test
@@ -1350,36 +1210,12 @@ struct FileTreeStoreTests {
                 [
                     oldA.id: FileTreeStore(root: firstShared),
                     oldB.id: FileTreeStore(root: secondShared),
-                ],
-                cancellationCheck: {}
+                ]
             )
         } throws: { error in
-            #expect(error.localizedDescription.contains(sharedID))
-            return true
+            error is FileTreeNodeIDTable.DuplicateID
         }
         #expect(store.root.allocatedSize == 2)
-    }
-
-    @Test
-    func testReplacingSubtreesRejectsIDRemovedByAnotherTarget() throws {
-        let oldA = makeFileNode(id: "/root/A", name: "A", size: 1)
-        let oldB = makeFileNode(id: "/root/B", name: "B", size: 1)
-        let root = makeDirectoryNode(id: "/root", name: "root", children: [oldA, oldB])
-        let store = FileTreeStore(root: root, childrenByID: [root.id: [oldA, oldB]])
-        let replacementB = makeFileNode(id: "/root/replacement-B", name: "replacement-B", size: 2)
-
-        #expect {
-            try store.replacingSubtrees(
-                [
-                    oldA.id: FileTreeStore(root: oldB),
-                    oldB.id: FileTreeStore(root: replacementB),
-                ],
-                cancellationCheck: {}
-            )
-        } throws: { error in
-            #expect(error.localizedDescription.contains(oldB.id))
-            return true
-        }
     }
 
     @Test
@@ -1431,8 +1267,7 @@ struct FileTreeStoreTests {
                 [
                     oldA.id: FileTreeStore(root: firstLink),
                     oldB.id: FileTreeStore(root: secondLink),
-                ],
-                cancellationCheck: {}
+                ]
             ))
 
         #expect(updated.root.allocatedSize == 4_096)

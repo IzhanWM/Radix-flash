@@ -3110,17 +3110,7 @@ struct ScanEngineTests {
         }
         let originalMetadata = try loader.metadata(for: original)
         let packageBytes = originalMetadata.dataAllocatedSize + forkBytes
-        let ownerScan = try await finishedSnapshot(target: ScanTarget(url: owner), options: ScanOptions())
-        let otherScan = try await finishedSnapshot(target: ScanTarget(url: other), options: ScanOptions())
-        let combinedRoot = makeTestDirectoryNode(id: root.path, name: root.lastPathComponent, children: [
-            ownerScan.root, otherScan.root,
-        ])
-        let combined = try FileTreeStore.combining(
-            root: combinedRoot, childSubtrees: [
-                try #require(FileTreeStore.SubtreeSource(store: ownerScan.treeStore, rootedAt: owner.path)),
-                try #require(FileTreeStore.SubtreeSource(store: otherScan.treeStore, rootedAt: other.path)),
-            ], cancellationCheck: {}
-        )
+        let combined = try await finishedSnapshot(target: ScanTarget(url: root), options: ScanOptions()).treeStore
         #expect(combined.root.allocatedSize == originalMetadata.allocatedSize + forkBytes)
         #expect(combined.node(id: package.path)?.allocatedSize == forkBytes)
         #expect(combined.childIDs(of: package.path).isEmpty)
@@ -3501,7 +3491,7 @@ struct ScanEngineTests {
     }
 
     enum SnapshotTransform: CaseIterable {
-        case removingNodes, replacingSubtrees, updatedAfterSubtreeRescan, scoped
+        case removingNodes, replacingNode, updatedAfterSubtreeRescan, scoped
     }
 
     @Test(arguments: SnapshotTransform.allCases)
@@ -3529,9 +3519,11 @@ struct ScanEngineTests {
         switch transform {
         case .removingNodes:
             updated = try snapshot.removingNodes(ids: [fileURL.path], cancellationCheck: {})
-        case .replacingSubtrees:
+        case .replacingNode:
             let folder = try #require(try snapshot.treeStore.logicalScope(rootedAt: folderURL.path, cancellationCheck: {}))
-            updated = try snapshot.replacingSubtrees([folderURL.path: folder], cancellationCheck: {})
+            updated = try snapshot.replacingNode(
+                id: folderURL.path, with: folder, cancellation: ParallelCancellation()
+            )
         case .updatedAfterSubtreeRescan:
             updated = snapshot.updatedAfterSubtreeRescan(
                 finishedAt: .now, volumeCapacity: nil, reconcilesVolumeCapacity: true

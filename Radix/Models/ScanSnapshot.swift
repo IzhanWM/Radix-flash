@@ -29,16 +29,34 @@ nonisolated struct ScanAggregateStats: Sendable {
 
         @inline(__always)
         mutating func include(_ node: FileNodeRecord, hasMaterializedChildren: Bool) {
-            if node.isDirectory {
+            include(
+                isDirectory: node.isDirectory,
+                isOpaqueDirectory: !hasMaterializedChildren && (node.isPackage || node.isAutoSummarized),
+                isRegularFile: !node.isSymbolicLink && !node.isSynthetic,
+                descendantFileCount: node.descendantFileCount,
+                isAccessible: node.isAccessible
+            )
+        }
+
+        /// Counts a node whose record has not been built yet.
+        @inline(__always)
+        mutating func include(
+            isDirectory: Bool,
+            isOpaqueDirectory: Bool,
+            isRegularFile: Bool,
+            descendantFileCount: Int,
+            isAccessible: Bool
+        ) {
+            if isDirectory {
                 directoryCount = ScanIntegerMath.addingClamped(directoryCount, 1)
-                if !hasMaterializedChildren && (node.isPackage || node.isAutoSummarized) {
-                    fileCount = ScanIntegerMath.addingClamped(fileCount, node.descendantFileCount)
+                if isOpaqueDirectory {
+                    fileCount = ScanIntegerMath.addingClamped(fileCount, descendantFileCount)
                 }
-            } else if !node.isSymbolicLink && !node.isSynthetic {
+            } else if isRegularFile {
                 fileCount = ScanIntegerMath.addingClamped(fileCount, 1)
             }
 
-            if node.isAccessible {
+            if isAccessible {
                 accessibleItemCount = ScanIntegerMath.addingClamped(accessibleItemCount, 1)
             } else {
                 inaccessibleItemCount = ScanIntegerMath.addingClamped(inaccessibleItemCount, 1)
@@ -60,9 +78,13 @@ nonisolated struct ScanAggregateStats: Sendable {
         }
 
         func stats(root: FileNodeRecord) -> ScanAggregateStats {
+            stats(totalAllocatedSize: root.allocatedSize, totalLogicalSize: root.logicalSize)
+        }
+
+        func stats(totalAllocatedSize: Int64, totalLogicalSize: Int64) -> ScanAggregateStats {
             ScanAggregateStats(
-                totalAllocatedSize: root.allocatedSize,
-                totalLogicalSize: root.logicalSize,
+                totalAllocatedSize: totalAllocatedSize,
+                totalLogicalSize: totalLogicalSize,
                 fileCount: fileCount,
                 directoryCount: directoryCount,
                 accessibleItemCount: accessibleItemCount,
@@ -345,60 +367,47 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
         return updatedSnapshot.reconcilingVolumeCapacity()
     }
 
-    /// Applies disjoint subtree rescans as one snapshot update. Warnings from
-    /// replaced paths are stale and are pruned before the replacement scans'
-    /// warnings are merged and deduplicated.
-    nonisolated func replacingSubtrees(
-        _ replacements: [String: FileTreeStore],
+    /// Puts a finished scan of one item in its place. Warnings from inside that item are
+    /// stale and give way to `additionalWarnings`.
+    nonisolated func replacingNode(
+        id targetID: String,
+        with replacement: FileTreeStore,
         additionalWarnings: [ScanWarning] = [],
-        cancellationCheck: () throws -> Void
+        cancellation: ParallelCancellation
     ) throws -> ScanSnapshot? {
-        try cancellationCheck()
-        guard !replacements.isEmpty else { return self }
-        guard let updatedStore = try treeStore.replacingSubtrees(
-            replacements,
-            cancellationCheck: cancellationCheck
-        ) else { return nil }
-
-        var retainedWarnings: [ScanWarning] = []
-        retainedWarnings.reserveCapacity(scanWarnings.count)
-        for warning in scanWarnings {
-            try cancellationCheck()
-            guard !replacements.keys.contains(where: { replacedRootPath in
-                Self.path(warning.path, isContainedIn: replacedRootPath)
-            }) else {
-                continue
-            }
-            retainedWarnings.append(warning)
+        try cancellation.check()
+        let updatedStore: FileTreeStore
+        if targetID == treeStore.rootID {
+            updatedStore = replacement
+        } else {
+            let tree = try treeStore.materialized(cancellationCheck: cancellation.check)
+            guard let index = tree.nodeIndex(id: targetID) else { return nil }
+            updatedStore = try tree.applying([index: .subtree(replacement)], cancellation: cancellation)
         }
+        return replacingTree(
+            with: updatedStore,
+            warnings: Self.mergedWarnings(
+                existing: scanWarnings.filter { !Self.path($0.path, isContainedIn: targetID) },
+                additional: additionalWarnings
+            )
+        )
+    }
 
-        return ScanSnapshot(
+    nonisolated func replacingTree(with treeStore: FileTreeStore, warnings: [ScanWarning]) -> ScanSnapshot {
+        ScanSnapshot(
             id: id,
             target: target,
-            treeStore: updatedStore,
+            treeStore: treeStore,
             startedAt: startedAt,
             treeReadStartedAt: treeReadStartedAt,
             finishedAt: finishedAt,
-            scanWarnings: Self.mergedWarnings(existing: retainedWarnings, additional: additionalWarnings),
+            scanWarnings: warnings,
             isComplete: isComplete,
             scanOptions: scanOptions,
             volumeCapacity: volumeCapacity,
             source: source,
             incrementalCheckpoint: incrementalCheckpoint,
             preservingExpansionsFrom: self
-        )
-    }
-
-    nonisolated func replacingNode(
-        id targetID: String,
-        with replacement: FileTreeStore,
-        additionalWarnings: [ScanWarning] = [],
-        cancellationCheck: () throws -> Void
-    ) throws -> ScanSnapshot? {
-        try replacingSubtrees(
-            [targetID: replacement],
-            additionalWarnings: additionalWarnings,
-            cancellationCheck: cancellationCheck
         )
     }
 
@@ -433,7 +442,9 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
             startedAt: startedAt,
             treeReadStartedAt: treeReadStartedAt,
             finishedAt: finishedAt,
-            scanWarnings: scanWarnings,
+            scanWarnings: VolumeCapacityAccounting.updatedWarnings(
+                scanWarnings, in: updatedStore, target: target, capacity: updatedCapacity
+            ),
             isComplete: isComplete,
             scanOptions: scanOptions,
             volumeCapacity: updatedCapacity,
@@ -501,7 +512,7 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
 
     private nonisolated static func path(_ path: String, isContainedIn rootPath: String) -> Bool {
         guard rootPath != "/" else { return true }
-        return path == rootPath || path.hasPrefix(rootPath + "/")
+        return path == rootPath || FilePathContainment.remainder(of: path, below: rootPath) != nil
     }
 
     private nonisolated func reconcilingVolumeCapacity() -> ScanSnapshot {

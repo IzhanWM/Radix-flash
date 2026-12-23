@@ -31,12 +31,18 @@ The user asked for everything below the interface to move to Rust. Rust keeps th
 | Comparing scans | Rust, rows and change tree included. Filtering, sorting and the Significant view work on the finished rows in Swift, for the screen |
 | Discard Pile marks in the charts | Rust |
 | Saved scans | Rust: reads versions 3 to 6, writes 6. An opened scan's tree is a Rust tree too, so everything above applies to it. Details inside error messages are only in English |
-| Permanent deletion | Rust (`radix_platform::deletion`), on the branch `claude/rust-deletion` until `claude/rust-core` has passed on a Mac. What may be deleted at all, and whether the item is the scanned one, is still checked in Swift |
-| Live folder refresh | Rust watches and interprets the events; what to refresh is app state in Swift. Same branch |
+| Permanent deletion | Rust (`radix_platform::deletion`). What may be deleted at all, and whether the item is the scanned one, is still checked in Swift |
+| Live folder refresh | Rust watches and interprets the events; what to refresh is app state in Swift |
 | Trash, access checks, preferences, recent items | Swift: thin layers over macOS frameworks and app state |
 | The Swift engine | Stays as the fallback for builds without the library, and so that upstream still merges |
 
-On 2026-12-23 all Rust tests passed on Linux. Not verified: anything on a Mac. The Swift here has not been compiled, and the macOS-only Rust (FSEvents, open files, `/.vol` lookups, LZFSE through `libcompression`) has only been type-checked.
+The app builds on a Mac, and all Rust tests and the engine comparison tests pass there (2026-12-23). The scanner's fault tests (`engine_faults.rs`, `rescan_faults.rs`: folders that fail, vanish or are swapped during a scan, cancellation, links between folders) are ported from Swift, whose own versions use fakes that Rust can't see.
+
+Two of Swift's saved-scan tests fail on the Rust engine on purpose:
+- `testRejectsDuplicateNodes`: Rust opens a scan that holds one name in both spellings of an accent. Some network volumes really have such files, and Rust can scan and save them, so refusing to open the result would lose it.
+- `testRoundTripPreservesDirectoryURLOfFiles`: Rust keeps paths, not URLs, and so not whether the URL of a link was marked as a folder's.
+
+Not tried yet: a scan of a whole disk, an Intel Mac, permanent deletion by hand in the app, and the speed since the tree moved to Rust.
 
 ## Decisions taken
 

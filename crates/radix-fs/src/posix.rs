@@ -148,7 +148,12 @@ fn metadata_from_stat(
         is_readable,
         file_identity: Some(identity_of(status)),
         is_mount_point: directory && parent_device.is_some_and(|device| device != status.st_dev as u64),
-        link_count: (status.st_nlink as u64).max(1),
+        // Folders have no other links; macOS listings don't count theirs, either.
+        link_count: if directory {
+            1
+        } else {
+            (status.st_nlink as u64).max(1)
+        },
         clone_identity: None,
         may_share_data_blocks: false,
         finder_package_flag: None,

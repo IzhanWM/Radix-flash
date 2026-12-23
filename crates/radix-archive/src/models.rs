@@ -304,7 +304,7 @@ impl ScanArchiveDocument {
                 topology: info.topology_checksum,
                 warnings: info.warnings_checksum,
                 stats: info.stats_checksum,
-                domain: (format_version == 5).then_some(ScanArchiveIntegrityDomain::DecodedSectionBytes),
+                domain: ScanArchiveIntegrityDomain::for_version(format_version),
             },
         }
     }
@@ -456,7 +456,8 @@ impl ScanArchiveTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ScanArchiveSections {
     pub nodes: String,
-    pub topology: String,
+    /// Absent since version 6, where the node order implies the hierarchy.
+    pub topology: Option<String>,
     pub warnings: String,
     pub stats: String,
 }
@@ -465,7 +466,7 @@ impl ScanArchiveSections {
     fn to_json(&self) -> Json {
         ObjectBuilder::new()
             .field("nodes", &self.nodes)
-            .field("topology", &self.topology)
+            .optional("topology", self.topology.as_ref())
             .field("warnings", &self.warnings)
             .field("stats", &self.stats)
             .build()
@@ -478,6 +479,9 @@ impl ScanArchiveSections {
 pub enum ScanArchiveSectionEncoding {
     Identity,
     Lzfse,
+    /// Independently compressed frames of binary columns.
+    #[serde(rename = "columnar-lzfse")]
+    ColumnarLzfse,
 }
 
 impl ScanArchiveSectionEncoding {
@@ -486,6 +490,7 @@ impl ScanArchiveSectionEncoding {
         match self {
             Self::Identity => "identity",
             Self::Lzfse => "lzfse",
+            Self::ColumnarLzfse => "columnar-lzfse",
         }
     }
 }
@@ -493,7 +498,7 @@ impl ScanArchiveSectionEncoding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct ScanArchiveSectionEncodings {
     pub nodes: ScanArchiveSectionEncoding,
-    pub topology: ScanArchiveSectionEncoding,
+    pub topology: Option<ScanArchiveSectionEncoding>,
     pub warnings: ScanArchiveSectionEncoding,
     pub stats: ScanArchiveSectionEncoding,
 }
@@ -501,14 +506,21 @@ pub struct ScanArchiveSectionEncodings {
 impl ScanArchiveSectionEncodings {
     pub const IDENTITY: Self = Self {
         nodes: ScanArchiveSectionEncoding::Identity,
-        topology: ScanArchiveSectionEncoding::Identity,
+        topology: Some(ScanArchiveSectionEncoding::Identity),
         warnings: ScanArchiveSectionEncoding::Identity,
         stats: ScanArchiveSectionEncoding::Identity,
     };
 
     pub const VERSION_FIVE: Self = Self {
         nodes: ScanArchiveSectionEncoding::Lzfse,
-        topology: ScanArchiveSectionEncoding::Lzfse,
+        topology: Some(ScanArchiveSectionEncoding::Lzfse),
+        warnings: ScanArchiveSectionEncoding::Identity,
+        stats: ScanArchiveSectionEncoding::Identity,
+    };
+
+    pub const VERSION_SIX: Self = Self {
+        nodes: ScanArchiveSectionEncoding::ColumnarLzfse,
+        topology: None,
         warnings: ScanArchiveSectionEncoding::Identity,
         stats: ScanArchiveSectionEncoding::Identity,
     };
@@ -516,7 +528,10 @@ impl ScanArchiveSectionEncodings {
     fn to_json(self) -> Json {
         ObjectBuilder::new()
             .field("nodes", self.nodes.raw_value())
-            .field("topology", self.topology.raw_value())
+            .optional(
+                "topology",
+                self.topology.map(ScanArchiveSectionEncoding::raw_value),
+            )
             .field("warnings", self.warnings.raw_value())
             .field("stats", self.stats.raw_value())
             .build()
@@ -526,21 +541,24 @@ impl ScanArchiveSectionEncodings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct ScanArchiveSectionByteCounts {
     pub nodes: i64,
-    pub topology: i64,
+    pub topology: Option<i64>,
     pub warnings: i64,
     pub stats: i64,
 }
 
 impl ScanArchiveSectionByteCounts {
     #[must_use]
-    pub const fn are_valid(&self) -> bool {
-        self.nodes >= 0 && self.topology >= 0 && self.warnings >= 0 && self.stats >= 0
+    pub fn are_valid(&self) -> bool {
+        self.nodes >= 0
+            && (self.topology.is_none_or(|count| count >= 0))
+            && self.warnings >= 0
+            && self.stats >= 0
     }
 
     fn to_json(self) -> Json {
         ObjectBuilder::new()
             .field("nodes", self.nodes)
-            .field("topology", self.topology)
+            .optional("topology", self.topology)
             .field("warnings", self.warnings)
             .field("stats", self.stats)
             .build()
@@ -551,6 +569,27 @@ impl ScanArchiveSectionByteCounts {
 pub enum ScanArchiveIntegrityDomain {
     #[serde(rename = "decoded-section-bytes")]
     DecodedSectionBytes,
+    /// Checksums cover files as stored, so they are verified before decoding.
+    #[serde(rename = "stored-section-bytes")]
+    StoredSectionBytes,
+}
+
+impl ScanArchiveIntegrityDomain {
+    #[must_use]
+    pub const fn for_version(format_version: i64) -> Option<Self> {
+        match format_version {
+            5 => Some(Self::DecodedSectionBytes),
+            6 => Some(Self::StoredSectionBytes),
+            _ => None,
+        }
+    }
+
+    const fn raw_value(self) -> &'static str {
+        match self {
+            Self::DecodedSectionBytes => "decoded-section-bytes",
+            Self::StoredSectionBytes => "stored-section-bytes",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -571,11 +610,7 @@ impl ScanArchiveIntegrity {
             .optional("topology", self.topology.as_ref())
             .optional("warnings", self.warnings.as_ref())
             .optional("stats", self.stats.as_ref())
-            .optional(
-                "domain",
-                self.domain
-                    .map(|ScanArchiveIntegrityDomain::DecodedSectionBytes| "decoded-section-bytes"),
-            )
+            .optional("domain", self.domain.map(ScanArchiveIntegrityDomain::raw_value))
             .build()
     }
 }

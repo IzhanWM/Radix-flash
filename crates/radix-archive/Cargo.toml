@@ -1,6 +1,6 @@
 [package]
 name = "radix-archive"
-description = "Import and export of .radixscan scan snapshot archives (format v3-v5) for Radix Flash."
+description = "Import and export of .radixscan scan snapshot archives (format v3-v6) for Radix Flash."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

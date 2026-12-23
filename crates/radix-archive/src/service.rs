@@ -29,16 +29,18 @@ use crate::models::{
 };
 use crate::node_io;
 use crate::section::{self, ScanArchiveSectionReader, SectionFailure, io_description};
+use crate::tree_io;
 
 /// The package extension, without the dot.
 pub const FILE_EXTENSION: &str = "radixscan";
 /// The format version written by default.
-pub const CURRENT_FORMAT_VERSION: i64 = 5;
+pub const CURRENT_FORMAT_VERSION: i64 = 6;
 const OLDEST_SUPPORTED_FORMAT_VERSION: i64 = 3;
 
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const NODES_FILE_NAME: &str = "nodes.jsonl";
 const COMPRESSED_NODES_FILE_NAME: &str = "nodes.jsonl.lzfse";
+const TREE_FILE_NAME: &str = "tree.bin";
 const TOPOLOGY_FILE_NAME: &str = "topology.json";
 const COMPRESSED_TOPOLOGY_FILE_NAME: &str = "topology.json.lzfse";
 const WARNINGS_FILE_NAME: &str = "warnings.json";
@@ -169,7 +171,7 @@ pub struct ScanArchiveExportOptions {
     pub path_mode: ScanArchivePathMode,
     /// Recorded in the manifest; `"unknown"` when `None`.
     pub app_version: Option<String>,
-    /// 4 or 5.
+    /// 4 to 6.
     pub format_version: i64,
     /// Keep an existing package and add a ` (n)` suffix instead of replacing it.
     pub keep_both: bool,
@@ -464,15 +466,22 @@ fn validate_manifest(manifest: &ScanArchiveDocument) -> Result<(), ScanArchiveEr
             integrity.algorithm
         )));
     }
-    if manifest.format_version == 5 {
-        if integrity.domain != Some(ScanArchiveIntegrityDomain::DecodedSectionBytes) {
+    // Only versions 3 to 5 store the hierarchy in its own section.
+    let has_topology = manifest.format_version <= 5;
+    if manifest.sections.topology.is_some() != has_topology {
+        return Err(ScanArchiveError::Manifest(
+            "invalid topology section path".to_owned(),
+        ));
+    }
+    if manifest.format_version >= 5 {
+        if integrity.domain != ScanArchiveIntegrityDomain::for_version(manifest.format_version) {
             return Err(ScanArchiveError::Integrity(
                 "unsupported or missing integrity domain".to_owned(),
             ));
         }
         let present = |value: &Option<String>| value.as_deref().is_some_and(|text| !text.is_empty());
         if integrity.nodes.is_empty()
-            || !present(&integrity.topology)
+            || has_topology && !present(&integrity.topology)
             || !present(&integrity.warnings)
             || !present(&integrity.stats)
         {
@@ -482,7 +491,7 @@ fn validate_manifest(manifest: &ScanArchiveDocument) -> Result<(), ScanArchiveEr
         }
         if !manifest
             .section_byte_counts
-            .is_some_and(|counts| counts.are_valid())
+            .is_some_and(|counts| counts.are_valid() && counts.topology.is_some() == has_topology)
         {
             return Err(ScanArchiveError::Integrity(
                 "snapshot section byte counts are incomplete or invalid".to_owned(),
@@ -495,18 +504,18 @@ fn validate_manifest(manifest: &ScanArchiveDocument) -> Result<(), ScanArchiveEr
 fn resolved_section_encodings(
     manifest: &ScanArchiveDocument,
 ) -> Result<ScanArchiveSectionEncodings, ScanArchiveError> {
-    match manifest.format_version {
-        3 | 4 => Ok(ScanArchiveSectionEncodings::IDENTITY),
-        5 => {
-            if manifest.section_encodings == Some(ScanArchiveSectionEncodings::VERSION_FIVE) {
-                Ok(ScanArchiveSectionEncodings::VERSION_FIVE)
-            } else {
-                Err(ScanArchiveError::Manifest(
-                    "snapshot section encodings are unsupported or incomplete".to_owned(),
-                ))
-            }
-        }
-        other => Err(ScanArchiveError::UnsupportedVersion(other)),
+    let expected = match manifest.format_version {
+        3 | 4 => return Ok(ScanArchiveSectionEncodings::IDENTITY),
+        5 => ScanArchiveSectionEncodings::VERSION_FIVE,
+        6 => ScanArchiveSectionEncodings::VERSION_SIX,
+        other => return Err(ScanArchiveError::UnsupportedVersion(other)),
+    };
+    if manifest.section_encodings == Some(expected) {
+        Ok(expected)
+    } else {
+        Err(ScanArchiveError::Manifest(
+            "snapshot section encodings are unsupported or incomplete".to_owned(),
+        ))
     }
 }
 
@@ -757,6 +766,7 @@ impl ScanArchiveService {
         let encodings = match options.format_version {
             4 => ScanArchiveSectionEncodings::IDENTITY,
             5 => ScanArchiveSectionEncodings::VERSION_FIVE,
+            6 => ScanArchiveSectionEncodings::VERSION_SIX,
             other => return Err(ScanArchiveError::UnsupportedVersion(other)),
         };
         validate_archive_extension(destination)?;
@@ -766,25 +776,27 @@ impl ScanArchiveService {
             installed: false,
         };
         let archive = package.path.clone();
-        let is_version_five = options.format_version == 5;
+        let has_integrity = options.format_version >= 5;
         let sections = ScanArchiveSections {
-            nodes: if encodings.nodes == ScanArchiveSectionEncoding::Lzfse {
-                COMPRESSED_NODES_FILE_NAME
-            } else {
-                NODES_FILE_NAME
+            nodes: match encodings.nodes {
+                ScanArchiveSectionEncoding::Identity => NODES_FILE_NAME,
+                ScanArchiveSectionEncoding::Lzfse => COMPRESSED_NODES_FILE_NAME,
+                ScanArchiveSectionEncoding::ColumnarLzfse => TREE_FILE_NAME,
             }
             .to_owned(),
-            topology: if encodings.topology == ScanArchiveSectionEncoding::Lzfse {
-                COMPRESSED_TOPOLOGY_FILE_NAME
-            } else {
-                TOPOLOGY_FILE_NAME
-            }
-            .to_owned(),
+            topology: encodings.topology.map(|encoding| {
+                if encoding == ScanArchiveSectionEncoding::Lzfse {
+                    COMPRESSED_TOPOLOGY_FILE_NAME
+                } else {
+                    TOPOLOGY_FILE_NAME
+                }
+                .to_owned()
+            }),
             warnings: WARNINGS_FILE_NAME.to_owned(),
             stats: STATS_FILE_NAME.to_owned(),
         };
         let nodes_path = archive.join(&sections.nodes);
-        let topology_path = archive.join(&sections.topology);
+        let topology_path = sections.topology.as_ref().map(|name| archive.join(name));
         let warnings_path = archive.join(&sections.warnings);
         let stats_path = archive.join(&sections.stats);
         let manifest_path = archive.join(MANIFEST_FILE_NAME);
@@ -793,16 +805,24 @@ impl ScanArchiveService {
             ScanArchiveProgressPhase::Preparing,
             "Preparing archive",
         ));
-        let node_checksum =
-            node_io::write_nodes(&snapshot.tree_store, &nodes_path, encodings.nodes, &mut op)?;
-        op.check()?;
-
-        op.report(ScanArchiveProgress::new(
-            ScanArchiveProgressPhase::WritingTopology,
-            "Writing topology",
-        ));
-        let topology_checksum =
-            node_io::write_topology(&snapshot.tree_store, &topology_path, encodings.topology, &mut op)?;
+        let (node_checksum, topology_checksum) = match (&topology_path, encodings.topology) {
+            (Some(topology_path), Some(encoding)) => {
+                let nodes =
+                    node_io::write_nodes(&snapshot.tree_store, &nodes_path, encodings.nodes, &mut op)?;
+                op.check()?;
+                op.report(ScanArchiveProgress::new(
+                    ScanArchiveProgressPhase::WritingTopology,
+                    "Writing topology",
+                ));
+                let topology =
+                    node_io::write_topology(&snapshot.tree_store, topology_path, encoding, &mut op)?;
+                (nodes, Some(topology))
+            }
+            _ => (
+                tree_io::write_tree(&snapshot.tree_store, &nodes_path, &mut op)?,
+                None,
+            ),
+        };
 
         op.report(ScanArchiveProgress::new(
             ScanArchiveProgressPhase::WritingMetadata,
@@ -820,13 +840,13 @@ impl ScanArchiveService {
             &ScanArchiveStats::new(snapshot.aggregate_stats()).to_json(),
             &stats_path,
         )?;
-        let section_byte_counts = if is_version_five {
+        let section_byte_counts = if has_integrity {
             let count = |path: &Path| -> Result<i64, ScanArchiveError> {
                 file_byte_count(path).map_err(|error| ScanArchiveError::io(&error))?
             };
             Some(crate::models::ScanArchiveSectionByteCounts {
                 nodes: count(&nodes_path)?,
-                topology: count(&topology_path)?,
+                topology: topology_path.as_deref().map(count).transpose()?,
                 warnings: count(&warnings_path)?,
                 stats: count(&stats_path)?,
             })
@@ -843,10 +863,10 @@ impl ScanArchiveService {
             ManifestSectionInfo {
                 sections,
                 node_checksum,
-                topology_checksum: is_version_five.then_some(topology_checksum),
-                warnings_checksum: is_version_five.then_some(warnings_checksum),
-                stats_checksum: is_version_five.then_some(stats_checksum),
-                section_encodings: is_version_five.then_some(encodings),
+                topology_checksum: topology_checksum.filter(|_| has_integrity),
+                warnings_checksum: has_integrity.then_some(warnings_checksum),
+                stats_checksum: has_integrity.then_some(stats_checksum),
+                section_encodings: has_integrity.then_some(encodings),
                 section_byte_counts,
             },
         );
@@ -939,12 +959,19 @@ impl ScanArchiveService {
         let encodings = resolved_section_encodings(&manifest)?;
 
         let nodes_path = section_path(&manifest.sections.nodes, source, "nodes")?;
-        let topology_path = section_path(&manifest.sections.topology, source, "topology")?;
+        let topology_path = manifest
+            .sections
+            .topology
+            .as_ref()
+            .map(|name| section_path(name, source, "topology"))
+            .transpose()?;
         let warnings_path = section_path(&manifest.sections.warnings, source, "warnings")?;
         let stats_path = section_path(&manifest.sections.stats, source, "stats")?;
         if let Some(counts) = manifest.section_byte_counts {
             validate_section_byte_count(counts.nodes, &nodes_path, "nodes")?;
-            validate_section_byte_count(counts.topology, &topology_path, "topology")?;
+            if let (Some(count), Some(path)) = (counts.topology, &topology_path) {
+                validate_section_byte_count(count, path, "topology")?;
+            }
             validate_section_byte_count(counts.warnings, &warnings_path, "warnings")?;
             validate_section_byte_count(counts.stats, &stats_path, "stats")?;
         }
@@ -961,40 +988,53 @@ impl ScanArchiveService {
         )?;
         archived_stats.validate()?;
 
-        op.report(ScanArchiveProgress::new(
-            ScanArchiveProgressPhase::ReadingTopology,
-            "Reading topology",
-        ));
-        let archived_topology: ScanArchiveTopology = read_json(
-            &JsonSection {
-                path: &topology_path,
-                maximum_byte_count: maximum_topology_size(manifest.snapshot.node_count),
-                encoding: encodings.topology,
-                expected_checksum: manifest.integrity.topology.as_deref(),
-                description: "topology",
-            },
-            &ScanArchiveError::Topology,
-            op.checker(),
-        )?;
-        op.finish_profile(
-            ScanArchiveImportProfilePhase::ReadArchiveMetadata,
-            metadata_started_at,
-        );
-
         // Validated against `u32::MAX` above.
         let expected_node_count = usize::try_from(manifest.snapshot.node_count).unwrap_or(usize::MAX);
-        let tree_store = node_io::read_tree_store(
-            &node_io::NodeSection {
-                path: &nodes_path,
-                expected_checksum: &manifest.integrity.nodes,
+        let tree_store = if let (Some(topology_path), Some(encoding)) = (&topology_path, encodings.topology) {
+            op.report(ScanArchiveProgress::new(
+                ScanArchiveProgressPhase::ReadingTopology,
+                "Reading topology",
+            ));
+            let archived_topology: ScanArchiveTopology = read_json(
+                &JsonSection {
+                    path: topology_path,
+                    maximum_byte_count: maximum_topology_size(manifest.snapshot.node_count),
+                    encoding,
+                    expected_checksum: manifest.integrity.topology.as_deref(),
+                    description: "topology",
+                },
+                &ScanArchiveError::Topology,
+                op.checker(),
+            )?;
+            op.finish_profile(
+                ScanArchiveImportProfilePhase::ReadArchiveMetadata,
+                metadata_started_at,
+            );
+            node_io::read_tree_store(
+                &node_io::NodeSection {
+                    path: &nodes_path,
+                    expected_checksum: &manifest.integrity.nodes,
+                    expected_node_count,
+                    encoding: encodings.nodes,
+                },
+                manifest.format_version,
+                &archived_topology,
+                &manifest.snapshot.root_id,
+                &mut op,
+            )?
+        } else {
+            op.finish_profile(
+                ScanArchiveImportProfilePhase::ReadArchiveMetadata,
+                metadata_started_at,
+            );
+            tree_io::read_tree(
+                &nodes_path,
+                &manifest.snapshot.root_id,
                 expected_node_count,
-                encoding: encodings.nodes,
-            },
-            manifest.format_version,
-            &archived_topology,
-            &manifest.snapshot.root_id,
-            &mut op,
-        )?;
+                &manifest.integrity.nodes,
+                &mut op,
+            )?
+        };
 
         let finalization_started_at = op.profile_start();
         op.report(ScanArchiveProgress::new(

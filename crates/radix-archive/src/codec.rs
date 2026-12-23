@@ -8,9 +8,9 @@
 //! memory and is not meant for production imports.
 
 #[cfg(target_os = "macos")]
-pub(crate) use apple::{LzfseDecoder, LzfseEncoder};
+pub(crate) use apple::{LzfseDecoder, LzfseEncoder, decode_exactly, encode_smaller};
 #[cfg(not(target_os = "macos"))]
-pub(crate) use portable::{LzfseDecoder, LzfseEncoder};
+pub(crate) use portable::{LzfseDecoder, LzfseEncoder, decode_exactly, encode_smaller};
 
 #[cfg(target_os = "macos")]
 mod apple {
@@ -51,6 +51,75 @@ mod apple {
         ) -> c_int;
         fn compression_stream_process(stream: *mut CompressionStream, flags: c_int) -> c_int;
         fn compression_stream_destroy(stream: *mut CompressionStream) -> c_int;
+        fn compression_encode_buffer(
+            destination: *mut u8,
+            destination_size: usize,
+            source: *const u8,
+            source_size: usize,
+            scratch: *mut c_void,
+            algorithm: c_int,
+        ) -> usize;
+    }
+
+    /// `bytes` compressed, or `None` if that doesn't make them smaller.
+    pub(crate) fn encode_smaller(bytes: &[u8]) -> Option<Vec<u8>> {
+        let limit = bytes.len().checked_sub(1).filter(|&limit| limit > 0)?;
+        let mut encoded = vec![0; limit];
+        // SAFETY: both pointers come from live buffers of the given sizes; a
+        // null scratch buffer lets the library allocate its own.
+        let count = unsafe {
+            compression_encode_buffer(
+                encoded.as_mut_ptr(),
+                limit,
+                bytes.as_ptr(),
+                bytes.len(),
+                std::ptr::null_mut(),
+                COMPRESSION_LZFSE,
+            )
+        };
+        encoded.truncate(count);
+        (count > 0).then_some(encoded)
+    }
+
+    /// Succeeds only when `source` is one complete stream that decodes to
+    /// exactly as many bytes as `destination` holds.
+    pub(crate) fn decode_exactly(source: &[u8], destination: &mut [u8]) -> bool {
+        let Some(last) = source.len().checked_sub(1) else {
+            return false;
+        };
+        let Ok(mut stream) = Stream::new(COMPRESSION_STREAM_DECODE) else {
+            return false;
+        };
+        let (mut read, mut written) = (0, 0);
+        // The decoder reads ahead, so it does not reveal bytes after the end marker.
+        // Withholding the last byte does: no complete stream can end without it.
+        while read < last {
+            let (status, consumed, produced) =
+                stream.process(&source[read..last], &mut destination[written..], 0);
+            if status != COMPRESSION_STATUS_OK {
+                return false;
+            }
+            read += consumed;
+            written += produced;
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+        // The destination may fill up before the decoder has read the end marker.
+        loop {
+            let (status, consumed, produced) = stream.process(
+                &source[read..],
+                &mut destination[written..],
+                COMPRESSION_STREAM_FINALIZE,
+            );
+            read += consumed;
+            written += produced;
+            match status {
+                COMPRESSION_STATUS_END => return written == destination.len(),
+                COMPRESSION_STATUS_OK if consumed > 0 || produced > 0 => {}
+                _ => return false,
+            }
+        }
     }
 
     /// An initialized `compression_stream`, boxed so its address is stable
@@ -339,6 +408,24 @@ mod portable {
     use crate::section::{
         CODEC_OUTPUT_BYTE_COUNT, ENCODED_READ_BYTE_COUNT, SectionFailure, SectionStreamError,
     };
+
+    /// `bytes` compressed, or `None` if that doesn't make them smaller.
+    pub(crate) fn encode_smaller(bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut encoded = Vec::new();
+        lzfse_rust::encode_bytes(bytes, &mut encoded).ok()?;
+        (encoded.len() < bytes.len()).then_some(encoded)
+    }
+
+    /// Succeeds only when `source` is one complete stream that decodes to
+    /// exactly as many bytes as `destination` holds.
+    pub(crate) fn decode_exactly(source: &[u8], destination: &mut [u8]) -> bool {
+        let mut decoded = Vec::new();
+        if lzfse_rust::decode_bytes(source, &mut decoded).is_err() || decoded.len() != destination.len() {
+            return false;
+        }
+        destination.copy_from_slice(&decoded);
+        true
+    }
 
     /// LZFSE encoder that compresses the whole section when it finishes.
     #[derive(Debug, Default)]

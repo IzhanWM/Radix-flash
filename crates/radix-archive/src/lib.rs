@@ -1,12 +1,13 @@
 //! Import and export of `.radixscan` scan snapshot packages (format
-//! versions 3–5 are read, version 5 is written), ported from the Swift
+//! versions 3–6 are read, version 6 is written), ported from the Swift
 //! `ScanArchive*` services at the pinned reference.
 //!
-//! A package is a directory holding `manifest.json` and four sections:
-//! compact node records (`nodes.jsonl[.lzfse]`), the ordinal topology
-//! (`topology.json[.lzfse]`), `warnings.json` and `stats.json`. Version 5
-//! compresses the node and topology sections with LZFSE and records SHA-256
-//! checksums of every decoded section plus stored byte counts.
+//! A package is a directory holding `manifest.json`, `warnings.json`,
+//! `stats.json` and the tree. Version 6 stores the tree in one binary section
+//! (`tree.bin`, see `tree_layout`). Older ones use compact node records
+//! (`nodes.jsonl[.lzfse]`) and the ordinal topology (`topology.json[.lzfse]`),
+//! which version 5 compresses with LZFSE. From version 5 on, the manifest
+//! holds SHA-256 checksums and byte counts of every section.
 
 mod codec;
 pub mod error;
@@ -16,6 +17,8 @@ pub mod models;
 mod node_io;
 pub mod section;
 pub mod service;
+mod tree_io;
+mod tree_layout;
 
 pub use error::ScanArchiveError;
 pub use models::{

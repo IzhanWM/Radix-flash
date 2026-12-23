@@ -130,6 +130,8 @@ impl ScanArchiveSectionWriter {
         let encoder = match encoding {
             ScanArchiveSectionEncoding::Lzfse => Some(LzfseEncoder::new()?),
             ScanArchiveSectionEncoding::Identity => None,
+            // Not a stream; see `tree_io`.
+            ScanArchiveSectionEncoding::ColumnarLzfse => return Err(SectionStreamError::Initialization),
         };
         Ok(Self {
             file,
@@ -221,6 +223,9 @@ impl ScanArchiveSectionReader {
                 decoder: None,
                 is_closed: false,
             },
+            ScanArchiveSectionEncoding::ColumnarLzfse => {
+                return Err(SectionStreamError::Initialization.into());
+            }
         })
     }
 

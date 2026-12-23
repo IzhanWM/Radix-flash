@@ -313,11 +313,17 @@ fn version_four_options(app_version: Option<&str>) -> ScanArchiveExportOptions {
     }
 }
 
+/// Version 5; `version_six.rs` tests the current one.
 fn options(app_version: Option<&str>) -> ScanArchiveExportOptions {
     ScanArchiveExportOptions {
         app_version: app_version.map(str::to_owned),
+        format_version: 5,
         ..ScanArchiveExportOptions::default()
     }
+}
+
+fn topology_section(manifest: &ScanArchiveDocument) -> &str {
+    manifest.sections.topology.as_deref().unwrap()
 }
 
 fn export(snapshot: &ScanSnapshot, path: &Path, options: &ScanArchiveExportOptions) -> PathBuf {
@@ -828,7 +834,7 @@ fn version_five_uses_compressed_body_sections_and_readable_manifest() {
 
     let manifest = read_manifest(&path);
     let nodes_size = file_size(&path.join(&manifest.sections.nodes));
-    let topology_size = file_size(&path.join(&manifest.sections.topology));
+    let topology_size = file_size(&path.join(topology_section(&manifest)));
 
     assert_eq!(manifest.format_version, 5);
     assert_eq!(manifest.created_by.swift_schema, "ScanArchiveV5");
@@ -841,11 +847,11 @@ fn version_five_uses_compressed_body_sections_and_readable_manifest() {
         Some(i64::try_from(nodes_size).unwrap())
     );
     assert_eq!(
-        manifest.section_byte_counts.map(|counts| counts.topology),
+        manifest.section_byte_counts.and_then(|counts| counts.topology),
         Some(i64::try_from(topology_size).unwrap())
     );
     assert_eq!(manifest.sections.nodes, "nodes.jsonl.lzfse");
-    assert_eq!(manifest.sections.topology, "topology.json.lzfse");
+    assert_eq!(topology_section(&manifest), "topology.json.lzfse");
 }
 
 #[test]
@@ -855,7 +861,7 @@ fn version_five_preview_does_not_read_compressed_tree_sections() {
     export(&snapshot, &path, &options(Some("Tests")));
     let manifest = read_manifest(&path);
     std::fs::remove_file(path.join(&manifest.sections.nodes)).unwrap();
-    std::fs::remove_file(path.join(&manifest.sections.topology)).unwrap();
+    std::fs::remove_file(path.join(topology_section(&manifest))).unwrap();
 
     let preview = preview(&path).unwrap();
 
@@ -988,7 +994,7 @@ fn version_five_rejects_damaged_compressed_tree_sections() {
             let section_name = if section == "nodes" {
                 &manifest.sections.nodes
             } else {
-                &manifest.sections.topology
+                topology_section(&manifest)
             };
             let section_path = path.join(section_name);
             let mut data = std::fs::read(&section_path).unwrap();
@@ -1037,9 +1043,9 @@ fn version_five_import_rejects_missing_compressed_tree_sections() {
         export(&make_archive_snapshot(), &path, &options(None));
         let manifest = read_manifest(&path);
         let name = if section == "nodes" {
-            manifest.sections.nodes
+            &manifest.sections.nodes
         } else {
-            manifest.sections.topology
+            topology_section(&manifest)
         };
         std::fs::remove_file(path.join(name)).unwrap();
 
@@ -1138,7 +1144,7 @@ fn version_five_decoded_topology_limit_applies_after_decompression() {
     let (_dir, path) = make_temporary_archive_path();
     export(&make_archive_snapshot(), &path, &options(None));
     let manifest = read_manifest(&path);
-    let topology_path = path.join(&manifest.sections.topology);
+    let topology_path = path.join(topology_section(&manifest));
     let section_checksum = write_section(
         &[0x20; 128 * 1_024],
         &topology_path,
@@ -1564,7 +1570,7 @@ fn export_rejects_wrong_archive_extension() {
 
 #[test]
 fn export_rejects_unsupported_internal_format_versions() {
-    for format_version in [3, 6] {
+    for format_version in [3, 7] {
         let (_dir, path) = make_temporary_archive_path();
         let result = try_export(
             &make_archive_snapshot(),
@@ -2021,7 +2027,7 @@ fn repaired_stats_warning_keeps_comparison_rows() {
 
 #[test]
 fn warning_coverage_round_trips_through_archive() {
-    for format_version in [4, 5] {
+    for format_version in [4, 5, 6] {
         let file = make_test_file_node("/scan/file", "file", 10);
         let root = make_test_directory_node("/scan", "scan", std::slice::from_ref(&file));
         let overlap = ScanWarning {

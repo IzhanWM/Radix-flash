@@ -44,7 +44,8 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
 
     private static func load() -> RustScanEngine? {
         var path = Bundle.main.privateFrameworksURL?.appending(path: libraryName).path
-        #if DEBUG
+        // `cargo xtask compare` defines the flag to test optimized builds.
+        #if DEBUG || RADIX_ENGINE_TESTING
         let environment = ProcessInfo.processInfo.environment
         if environment["RADIX_ENGINE"] == "swift" { return nil }
         path = environment["RADIX_ENGINE_LIBRARY"] ?? path

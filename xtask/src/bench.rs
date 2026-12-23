@@ -260,7 +260,7 @@ fn rust_command(binary: &Path, target: &Path, args: &BenchArgs, round: usize, se
     command
 }
 
-fn run_logged(command: &mut Command, log: &Path, timeout: Duration) -> Result<(), String> {
+pub fn run_logged(command: &mut Command, log: &Path, timeout: Duration) -> Result<(), String> {
     let file = fs::File::create(log).map_err(|error| format!("{}: {error}", log.display()))?;
     let stderr = file.try_clone().map_err(|error| error.to_string())?;
     let mut child = command
@@ -329,7 +329,7 @@ fn parity(reference: &[(Side, Vec<String>)]) -> Option<bool> {
     Some(swift.1 == rust.1)
 }
 
-fn median(values: &mut [f64]) -> f64 {
+pub fn median(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
     if values.len().is_multiple_of(2) {

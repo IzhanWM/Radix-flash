@@ -22,6 +22,7 @@ The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`.
     cargo clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings
     cargo fmt --all
     cargo run -p radix-cli --release -- scan PATH [--bench-json]
+    cargo xtask compare FOLDER                           # time both engines as the app runs them (macOS)
     cargo xtask bench --path PATH [--swift-checkout .]   # alternating Swift/Rust benchmark
     cargo xtask mac-app --open                           # Radix Flash: the SwiftUI app with the Rust engine (macOS, Xcode 27)
 

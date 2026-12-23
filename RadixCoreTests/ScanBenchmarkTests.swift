@@ -171,6 +171,7 @@ struct ScanBenchmarkTests {
         print(
             """
             RADIX_BENCH_RESULT path=\(targetURL.path)
+            engine=\(RustScanEngine.shared == nil ? "swift" : "rust")
             elapsed=\(String(format: "%.3f", elapsedSeconds))s
             include_hidden=\(options.includeHiddenFiles)
             auto_summarize=\(options.autoSummarizeDirectories)

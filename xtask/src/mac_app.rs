@@ -14,6 +14,13 @@ use crate::bundle::{APP_NAME, Arch, BUNDLE_ID, run_command};
 
 const LIBRARY: &str = "libradix_engine.dylib";
 
+/// This Mac's CPU.
+pub const NATIVE: Arch = if cfg!(target_arch = "aarch64") {
+    Arch::Arm64
+} else {
+    Arch::X86_64
+};
+
 #[derive(Debug, Args)]
 pub struct MacAppArgs {
     /// Which CPUs to build for. Defaults to this Mac's.
@@ -32,12 +39,7 @@ pub fn run(args: &MacAppArgs) -> Result<(), String> {
         return Err("mac-app needs macOS and Xcode 27".into());
     }
     let root = crate::workspace_root();
-    let native = if cfg!(target_arch = "aarch64") {
-        Arch::Arm64
-    } else {
-        Arch::X86_64
-    };
-    let targets = args.arch.unwrap_or(native).targets();
+    let targets = args.arch.unwrap_or(NATIVE).targets();
 
     let library = build_engine(&root, targets)?;
     let built = build_app(&root, targets, &args.configuration)?;
@@ -69,7 +71,7 @@ pub fn run(args: &MacAppArgs) -> Result<(), String> {
 }
 
 /// Builds the engine for each target and joins the results.
-fn build_engine(root: &Path, targets: &[&str]) -> Result<PathBuf, String> {
+pub fn build_engine(root: &Path, targets: &[&str]) -> Result<PathBuf, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut slices = Vec::new();
     for target in targets {

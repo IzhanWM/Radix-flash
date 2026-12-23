@@ -327,6 +327,8 @@ nonisolated enum RustMessage {
 nonisolated enum RustEngineError: LocalizedError {
     case cloudOnlyRoot
     case missingRootNode
+    /// The build has no engine, or one that does not fit.
+    case notLoaded
     case other(String)
 
     var errorDescription: String? {
@@ -335,6 +337,8 @@ nonisolated enum RustEngineError: LocalizedError {
             String(localized: "The selected item is stored only in cloud storage and has no on-disk data to scan.", comment: "Error shown when the user tries to scan a cloud-only placeholder.")
         case .missingRootNode:
             String(localized: "The scan could not assemble a root node.", comment: "Error shown when a completed scan has no root node.")
+        case .notLoaded:
+            String(localized: "The scan engine is missing. Install the app again.", comment: "Error shown when the app's scan engine library is missing or damaged.")
         case .other(let message):
             message
         }

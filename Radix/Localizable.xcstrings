@@ -3684,53 +3684,6 @@
         }
       }
     },
-    "A duplicate filesystem path was collapsed in the scan results." : {
-      "comment" : "Warning shown when duplicate filesystem paths are collapsed.",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ein doppelter Dateisystempfad wurde in den Scan-Ergebnissen zusammengeführt."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se consolidó una ruta del sistema de archivos duplicada en los resultados del análisis."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un chemin de système de fichiers en double a été regroupé dans les résultats de l’analyse."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un percorso del file system duplicato è stato raggruppato nei risultati della scansione."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "スキャン結果で重複していたファイルシステムのパスを1件にまとめました。"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Повторяющийся путь файловой системы был объединён в результатах сканирования."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "扫描结果中已合并重复的文件系统路径。"
-          }
-        }
-      }
-    },
     "About %@ reclaimable" : {
       "comment" : "Estimated additional disk space macOS could reclaim at scan time.",
       "localizations" : {
@@ -32596,6 +32549,53 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "扫描无法组装根节点。"
+          }
+        }
+      }
+    },
+    "The scan engine is missing. Install the app again." : {
+      "comment" : "Error shown when the app's scan engine library is missing or damaged.",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Scan-Engine fehlt. Installiere die App erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Falta el motor de análisis. Vuelve a instalar la app."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le moteur d’analyse est introuvable. Réinstallez l’app."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il motore di scansione non è presente. Installa di nuovo l’app."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "スキャンエンジンが見つかりません。アプリをもう一度インストールしてください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Модуль сканирования отсутствует. Установите приложение заново."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缺少扫描引擎。请重新安装 App。"
           }
         }
       }

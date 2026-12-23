@@ -1076,9 +1076,10 @@ struct ScanComparisonServiceTests {
 
         let loader = ScanMetadataLoader()
         let rootValues = try directoryURL.resourceValues(forKeys: [.isDirectoryKey, .fileResourceIdentifierKey])
-        let legacyRootIdentity = loader.atomicSummaryMetadata(
-            for: directoryURL, prefetchedResourceValues: rootValues
-        ).fileIdentity
+        let legacyRootIdentity = try (rootValues.fileResourceIdentifier as? Data).map {
+            FileIdentity(resourceIdentifier: $0)
+                .preservingScanDevice(from: try loader.fileSystemIdentity(at: directoryURL))
+        }
         let legacyMetadata = try loader.metadata(for: oldURL)
         guard case .resourceIdentifier = legacyRootIdentity,
             case .resourceIdentifier = legacyMetadata.fileIdentity

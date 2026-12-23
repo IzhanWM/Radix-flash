@@ -483,30 +483,6 @@ struct IncrementalRescanTests {
         try expectSameScan(updated, try await disk.fullScan())
     }
 
-    @Test
-    func testFolderVanishingDuringRescanIsLeftOut() async throws {
-        let disk = try TestDisk()
-        defer { disk.remove() }
-        try disk.write("a/file", bytes: 1_000)
-        let baseline = try await disk.fullScan()
-        try disk.write("a/new1/file", bytes: 1_000)
-        try disk.write("a/new2/file", bytes: 1_000)
-        let folder = disk.path("a")
-        // Reading the first new folder removes the second, which was listed already.
-        let engine = ScanEngine(directoryContents: { url, keys, options, cancellationCheck in
-            let contents = try ScanEngine.defaultDirectoryContents(
-                url: url, keys: keys, options: options, cancellationCheck: cancellationCheck)
-            if url.path == folder + "/new1" { try FileManager.default.removeItem(atPath: folder + "/new2") }
-            return contents.urls.sorted { $0.path < $1.path }
-        }, volumeFileSystemTypeProvider: { _ in "apfs" })
-
-        let (updated, modes) = try await disk.rescan(from: baseline, engine: engine)
-
-        #expect(modes == [.incremental])
-        #expect(updated.treeStore.node(id: folder + "/new1/file") != nil)
-        #expect(updated.treeStore.node(id: folder + "/new2") == nil)
-    }
-
     @Test(arguments: [ScanTargetKind.volume, .folder])
     func testUnchangedDiskReusesTree(kind: ScanTargetKind) async throws {
         let disk = try TestDisk(kind: kind)
@@ -591,73 +567,6 @@ struct IncrementalRescanTests {
         #expect(modes == [.incremental])
         #expect(updated.treeStore.node(id: disk.path("cache/new")) != nil)
         try expectSameScan(updated, try await disk.fullScan())
-    }
-
-    @Test
-    func testFolderVanishingAfterItsParentWasReadIsLeftOut() async throws {
-        let disk = try TestDisk()
-        defer { disk.remove() }
-        try disk.write("a/gone/file", bytes: 1_000)
-        let baseline = try await disk.fullScan()
-        try disk.write("a/new", bytes: 1_000)
-        try disk.write("a/gone/unlogged", bytes: 1_000, logs: false)
-        let gone = disk.path("a/gone")
-        // Its date in the listing of the parent leads here.
-        let engine = ScanEngine(directoryContents: { url, keys, options, cancellationCheck in
-            if url.path == gone { try? FileManager.default.removeItem(atPath: gone) }
-            return try ScanEngine.defaultDirectoryContents(
-                url: url, keys: keys, options: options, cancellationCheck: cancellationCheck).urls
-        }, volumeFileSystemTypeProvider: { _ in "apfs" })
-
-        let (updated, modes) = try await disk.rescan(from: baseline, engine: engine)
-
-        #expect(modes == [.incremental])
-        #expect(!FileManager.default.fileExists(atPath: gone))
-        #expect(updated.treeStore.node(id: gone) == nil)
-        #expect(updated.treeStore.node(id: disk.path("a/new")) != nil)
-    }
-
-    /// A rescan starts over once when that happens.
-    @Test(arguments: [1, 2])
-    func testFolderHiddenForAMomentIsReadAgain(times: Int) async throws {
-        let disk = try TestDisk()
-        defer { disk.remove() }
-        try disk.write("a/cache/file", bytes: 1_000)
-        let baseline = try await disk.fullScan()
-        try disk.write("a/cache/new", bytes: 1_000)
-        let (parent, cache, away) = (disk.path("a"), disk.path("a/cache"), disk.path("away"))
-        let readCount = OSAllocatedUnfairLock(initialState: 0)
-        let engine = ScanEngine(directoryContents: { url, keys, options, check in
-            if url.path == cache, readCount.withLock({ $0 += 1; return $0 }) <= times { rename(cache, away) }
-            if url.path == parent { rename(away, cache) }
-            return try ScanEngine.defaultDirectoryContents(
-                url: url, keys: keys, options: options, cancellationCheck: check).urls
-        }, volumeFileSystemTypeProvider: { _ in "apfs" })
-
-        let (updated, modes) = try await disk.rescan(from: baseline, engine: engine)
-
-        #expect(modes == (times == 1 ? [.incremental] : [.incremental, .fullFallback(.changedSubtreeUnavailable)]))
-        #expect(updated.treeStore.node(id: cache + "/new") != nil)
-    }
-
-    /// Folders that can't be read in bulk give their files another kind of identity.
-    @Test
-    func testFollowsLinkToFileReadThroughFoundation() async throws {
-        let disk = try TestDisk()
-        defer { disk.remove() }
-        try disk.write("src/data", bytes: 1_000)
-        for folder in ["b", "c", "d"] { try disk.link("src/data", folder + "/data") }
-        let baseline = try await disk.fullScan(engine: ScanEngine(directoryContents: { url, keys, options, check in
-            try ScanEngine.defaultDirectoryContents(url: url, keys: keys, options: options, cancellationCheck: check).urls
-        }, volumeFileSystemTypeProvider: { _ in "apfs" }))
-
-        try disk.write("src/data", bytes: 90_000)
-        let (updated, modes) = try await disk.rescan(from: baseline)
-
-        #expect(modes == [.incremental])
-        for folder in ["src", "b", "c", "d"] {
-            #expect(updated.treeStore.node(id: disk.path(folder + "/data"))?.logicalSize == 90_000)
-        }
     }
 
     @Test
@@ -760,32 +669,6 @@ struct IncrementalRescanTests {
         #expect(try await disk.rescan(from: old).modes == [.fullFallback(.outdatedBaseline)])
         let engine = ScanEngine(volumeFileSystemTypeProvider: { _ in "hfs" })
         #expect(try await disk.rescan(from: baseline, engine: engine).modes == [.fullFallback(.volumeTarget)])
-    }
-
-    @Test
-    func testStartupDiskHistoryUsesPathsOfTheScan() throws {
-        let volume = DarwinFileSystemEventHistoryProvider.VolumeContext(
-            deviceID: 1, uuid: "data", rootPath: "/System/Volumes/Data", relativeTargetPath: "",
-            scanTargetPath: "/", showsDataVolumeThroughFirmlinks: true
-        )
-        #expect(volume.scanPath(for: "private/var/log/x") == "/private/var/log/x")
-        #expect(volume.scanPath(for: "Users") == "/Users")
-        #expect(volume.scanPath(for: "Users/\u{301}name") == "/Users/\u{301}name")
-        #expect(volume.scanPath(for: "Users2/x") == nil)
-        // Paths in the log arrive as strings that don't store UTF-8.
-        for name in ["日本語", "é", "e\u{301}", "\u{301}x"] {
-            let path = CFStringCreateWithFileSystemRepresentation(nil, "Users/" + name) as String
-            #expect(volume.scanPath(for: path).map { Array($0.utf8) } == Array(("/Users/" + name).utf8))
-        }
-        #expect(volume.scanPath(for: ".Spotlight-V100/x") == nil)
-
-        // These events cover folders the scan shows, or a file that can have a path in it.
-        for folder in ["", "usr", "System/Library"] {
-            #expect(volume.eventPath(for: folder, flags: .mustScanSubdirectories) == "/")
-        }
-        #expect(volume.eventPath(for: ".Spotlight-V100", flags: .mustScanSubdirectories) == nil)
-        #expect(volume.eventPath(for: ".cache/x", flags: .itemIsHardLink) == "/System/Volumes/Data/.cache/x")
-        #expect(volume.eventPath(for: ".cache/x", flags: .itemModified) == nil)
     }
 
     /// Uses the change log of macOS instead of a simulated one.

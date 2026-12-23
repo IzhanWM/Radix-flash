@@ -18,12 +18,12 @@ nonisolated final class IncrementalScanService: ScanEventStreaming, Sendable {
 
     private let engine: ScanEngine
     private let eventHistoryProvider: any FileSystemEventHistoryProviding
-    private let filesOpenForWriting: IncrementalRescan.OpenFileProvider
+    private let filesOpenForWriting: IncrementalRescan.OpenFileProvider?
 
     init(
         engine: ScanEngine = ScanEngine(),
         eventHistoryProvider: any FileSystemEventHistoryProviding = DarwinFileSystemEventHistoryProvider(),
-        filesOpenForWriting: @escaping IncrementalRescan.OpenFileProvider = UnloggedFileChanges.filesOpenForWriting
+        filesOpenForWriting: IncrementalRescan.OpenFileProvider? = nil
     ) {
         self.engine = engine
         self.eventHistoryProvider = eventHistoryProvider
@@ -128,19 +128,11 @@ nonisolated final class IncrementalScanService: ScanEventStreaming, Sendable {
                     let history: FileSystemEventHistory
                     do {
                         cutoff = try self.eventHistoryProvider.currentCheckpoint(for: target.url)
-                        if IncrementalRescan.readsHistoryInRust(
-                            from: baseline, insteadOf: self.eventHistoryProvider
-                        ) {
-                            history = FileSystemEventHistory(
-                                since: previousCheckpoint, through: cutoff, events: [], isUnread: true
-                            )
-                        } else {
-                            history = try await self.eventHistoryProvider.history(
-                                for: target.url,
-                                since: previousCheckpoint,
-                                through: cutoff
-                            )
-                        }
+                        history = try await self.eventHistoryProvider.history(
+                            for: target.url,
+                            since: previousCheckpoint,
+                            through: cutoff
+                        )
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -183,7 +175,6 @@ nonisolated final class IncrementalScanService: ScanEventStreaming, Sendable {
         let target = baseline.target
         continuation.yield(.executionMode(.incremental))
         let outcome = try await IncrementalRescan.outcome(
-            engine: engine,
             baseline: baseline,
             options: options,
             history: history,

@@ -92,6 +92,16 @@ pub fn run(args: &MacAppArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Builds the library for this Mac and leaves it in `target/mac`.
+pub fn run_engine() -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("engine needs macOS".into());
+    }
+    let library = build_engine(&crate::workspace_root(), NATIVE.targets())?;
+    println!("built {}", library.display());
+    Ok(())
+}
+
 pub fn run_command(command: &mut Command, what: &str) -> Result<(), String> {
     let status = command.status().map_err(|error| format!("{what}: {error}"))?;
     if status.success() {

@@ -1,45 +1,6 @@
 import Foundation
 
 nonisolated struct SharedAllocationDeduplicator {
-    nonisolated static func claim(
-        for metadata: NodeMetadata,
-        ownerNodeID: String,
-        path: @autoclosure () -> String
-    ) -> SharedAllocationClaim? {
-        guard !metadata.isDirectory,
-              !metadata.isSymbolicLink else {
-            return nil
-        }
-
-        let hardLinkIdentity = metadata.linkCount > 1 ? metadata.fileIdentity : nil
-        guard hardLinkIdentity != nil || metadata.cloneIdentity != nil else {
-            return nil
-        }
-
-        return SharedAllocationClaim(
-            hardLinkIdentity: hardLinkIdentity,
-            cloneIdentity: metadata.cloneIdentity,
-            ownerNodeID: ownerNodeID,
-            path: path(),
-            allocatedSize: metadata.allocatedSize,
-            cloneAllocatedSize: metadata.dataAllocatedSize,
-            linkCount: metadata.linkCount
-        )
-    }
-
-    nonisolated static func deduplicatedNode(
-        _ node: FileNodeRecord,
-        duplicateAllocatedSize: Int64,
-        minimumAllocatedSize: Int64
-    ) -> FileNodeRecord {
-        let allocatedSize = max(
-            minimumAllocatedSize,
-            node.allocatedSize - duplicateAllocatedSize
-        )
-        guard allocatedSize != node.allocatedSize else { return node }
-        return node.replacingAllocatedSize(allocatedSize)
-    }
-
     /// Retains only the claims hidden inside an opaque directory and its own allocation floor.
     nonisolated struct Summary: Equatable, Sendable {
         let claims: SharedAllocationOwnerAccumulator

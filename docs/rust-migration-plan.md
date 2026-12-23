@@ -9,7 +9,7 @@ Status: decisions made, ready to start M0 · Scope: full rewrite of the macOS ap
 
 How it works:
 - `crates/radix-ffi` builds `libradix_engine.dylib`: one blocking scan call, a cancellation flag, JSON events, and the finished tree as one binary block (`tree.rs`).
-- `ScanEngine.scan` uses it through `RustScanEngine.swift` and `RustScanTree.swift` when the library is in the app's Frameworks folder. Otherwise the Swift engine runs, so `swift test` and plain Xcode builds need no Rust.
+- `ScanEngine.scan` uses it through `RustScanEngine.swift` and `RustScanTree.swift` when the library is in the app's Frameworks folder. Without the library nothing can be scanned, and the app says so. `swift test` and builds from Xcode load it from `target/mac`, where `cargo xtask engine` puts it.
 - `cargo xtask mac-app` builds the Xcode project unchanged, adds the library, gives the app its own name and bundle ID, and removes Radix's update feed.
 
 Measured (2026-12-23, the user's Mac, `cargo xtask compare`, a folder of 1,294,851 files, hand-over included, median of 3 rounds): Swift 14.98 s, Rust 10.89 s, **1.38x as fast**; Rust was faster in every round. The file counts differed by one file and 4,096 bytes. The tool was writing its logs inside the scanned folder, which accounts for exactly that; it now writes them elsewhere, and a run on a folder without the project still has to confirm identical results.
@@ -34,7 +34,8 @@ The user asked for everything below the interface to move to Rust. Rust keeps th
 | Permanent deletion | Rust (`radix_platform::deletion`). What may be deleted at all, and whether the item is the scanned one, is still checked in Swift |
 | Live folder refresh | Rust watches and interprets the events; what to refresh is app state in Swift |
 | Trash, access checks, preferences, recent items | Swift: thin layers over macOS frameworks and app state |
-| The Swift engine | Stays as the fallback for builds without the library, and so that upstream still merges |
+| The Swift scan engine | Removed on 2026-12-23 at the user's request: scanner, rescans, change log, folder watching and permanent deletion. `claude/rust-migration-plan` at `b80c984` is the last commit with it. Upstream's changes to it have to be ported by hand from now on |
+| What Swift still does with trees it holds itself | Saving and opening scans, comparing, search and chart layout, for the trees that tests and the settings preview build. The app's own scans never get there. Next to go; needs a way to hand such a tree to Rust |
 
 The app builds on a Mac, and all Rust tests and the engine comparison tests pass there (2026-12-23). The scanner's fault tests (`engine_faults.rs`, `rescan_faults.rs`: folders that fail, vanish or are swapped during a scan, cancellation, links between folders) are ported from Swift, whose own versions use fakes that Rust can't see.
 

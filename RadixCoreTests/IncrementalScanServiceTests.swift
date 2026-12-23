@@ -6,27 +6,6 @@ import Testing
 @testable import RadixCore
 
 struct IncrementalScanServiceTests {
-    @Test
-    func testFSEventFlagMappingPreservesCloneEvents() {
-        let rawFlags = FSEventStreamEventFlags(
-            kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemCloned
-        )
-
-        #expect(FileSystemEventFlags(fseventRawValue: rawFlags) == [.itemCreated, .itemIsFile, .itemCloned])
-    }
-
-    @Test
-    func testFSEventFlagMappingPreservesHardLinkEvents() {
-        let rawFlags = FSEventStreamEventFlags(
-            kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile
-                | kFSEventStreamEventFlagItemIsHardlink | kFSEventStreamEventFlagItemIsLastHardlink
-        )
-
-        #expect(
-            FileSystemEventFlags(fseventRawValue: rawFlags) == [
-                .itemCreated, .itemIsFile, .itemIsHardLink, .itemIsLastHardLink,
-            ])
-    }
 
     @Test
     func testLiveScanCapturesCheckpointForLocalDirectory() async throws {
@@ -65,147 +44,6 @@ struct IncrementalScanServiceTests {
                 && event.flags.contains(.itemCreated)
                 && event.flags.contains(.itemIsFile)
         })
-    }
-
-    @Test(arguments: ["/tmp/example", "/private/tmp/example", "/System/Volumes/Data/private/tmp/example", "/alias"])
-    func testHistoryPathsProjectIntoCapturedScanNamespace(scanPath: String) {
-        let volume = DarwinFileSystemEventHistoryProvider.VolumeContext(
-            deviceID: 1,
-            uuid: "volume",
-            rootPath: "/System/Volumes/Data",
-            relativeTargetPath: "private/tmp/example",
-            scanTargetPath: scanPath
-        )
-
-        #expect(volume.scanPath(for: "private/tmp/example") == scanPath)
-        #expect(volume.scanPath(for: "private/tmp/example/removed/é.dat") == scanPath + "/removed/é.dat")
-        #expect(volume.scanPath(for: "private/tmp/example-other/file") == "/System/Volumes/Data/private/tmp/example-other/file")
-        #expect(volume.scanPath(for: "private/tmp") == "/System/Volumes/Data/private/tmp")
-        #expect(volume.scanPath(for: "") == "/System/Volumes/Data")
-    }
-
-    @Test
-    func testHistoryVolumeRootProjectionPreservesScanRoot() {
-        let volume = DarwinFileSystemEventHistoryProvider.VolumeContext(
-            deviceID: 1,
-            uuid: "volume",
-            rootPath: "/System/Volumes/Data/Volumes/Recovery",
-            relativeTargetPath: "",
-            scanTargetPath: "/Volumes/Recovery"
-        )
-        #expect(volume.scanPath(for: "") == "/Volumes/Recovery")
-        #expect(volume.scanPath(for: "folder/deleted") == "/Volumes/Recovery/folder/deleted")
-        let root = DarwinFileSystemEventHistoryProvider.VolumeContext(
-            deviceID: 1,
-            uuid: "volume",
-            rootPath: "/",
-            relativeTargetPath: "",
-            scanTargetPath: "/"
-        )
-        #expect(root.scanPath(for: "") == "/")
-        #expect(root.scanPath(for: "folder/file") == "/folder/file")
-    }
-
-    @Test
-    func testHistoryCollectorPreservesUncertaintyAndUnmatchedPaths() async throws {
-        let collector = makeHistoryCollector()
-        try receiveHistoryEvents([
-            ("private/tmp/example/before", kFSEventStreamEventFlagItemModified, 10),
-            ("private/tmp/example/removed", kFSEventStreamEventFlagItemRenamed, 11),
-            ("private/tmp/example/later", kFSEventStreamEventFlagItemCreated, 21),
-            ("private/tmp/example", kFSEventStreamEventFlagKernelDropped, 0),
-            ("private/tmp/example", kFSEventStreamEventFlagEventIdsWrapped, 1),
-            ("private/tmp/example", kFSEventStreamEventFlagRootChanged, 0),
-            ("private/tmp", kFSEventStreamEventFlagUserDropped, 12),
-            ("private/tmp/example-other/file", kFSEventStreamEventFlagItemModified, 13),
-            ("", kFSEventStreamEventFlagHistoryDone, 20),
-        ], on: collector)
-        let history = try await collector.value(timeout: 0)
-
-        #expect(history.events == [
-            FileSystemEventRecord(path: "/tmp/example/removed", eventID: 11, flags: .itemRenamed),
-            FileSystemEventRecord(path: "/tmp/example", eventID: 0, flags: .kernelDropped),
-            FileSystemEventRecord(path: "/tmp/example", eventID: 1, flags: .eventIDsWrapped),
-            FileSystemEventRecord(path: "/tmp/example", eventID: 0, flags: .rootChanged),
-            FileSystemEventRecord(path: "/System/Volumes/Data/private/tmp", eventID: 12, flags: .userDropped),
-            FileSystemEventRecord(path: "/System/Volumes/Data/private/tmp/example-other/file", eventID: 13, flags: .itemModified),
-        ])
-        let target = ScanTarget(url: URL(filePath: "/tmp/example", directoryHint: .isDirectory))
-        let tree = FileTreeStore(root: FileNodeRecord(
-            id: target.id,
-            url: target.url,
-            name: "example",
-            isDirectory: true,
-            isSymbolicLink: false,
-            allocatedSize: 0,
-            logicalSize: 0,
-            descendantFileCount: 0,
-            lastModified: nil,
-            isPackage: false,
-            isAccessible: true,
-            isSelfAccessible: true,
-            isSynthetic: false,
-            isAutoSummarized: false
-        ))
-        let baseline = ScanSnapshot(
-            target: target, treeStore: tree, startedAt: Date(), finishedAt: Date(), scanWarnings: [], isComplete: true
-        )
-        for (event, reason) in zip(history.events.dropFirst(), [
-            IncrementalRescanFallbackReason.kernelDroppedEvents, .eventIDsWrapped,
-            .watchedRootChanged, .userDroppedEvents, .eventOutsideTarget,
-        ]) {
-            let rescan = try IncrementalRescan(
-                engine: ScanEngine(), baseline: baseline, options: ScanOptions(),
-                filesOpenForWriting: { _ in [] }, reportProgress: { _ in }
-            )
-            guard case .needsFullScan(reason, _) = try await rescan.run(
-                history: FileSystemEventHistory(since: history.since, through: history.through, events: [event]),
-                relistingDirectoryPaths: [])
-            else { Issue.record("\(event) should need a full scan: \(reason)"); continue }
-        }
-    }
-
-    @Test
-    func testHistoryCollectorTimesOutWithoutReturningPartialEventsOrReviving() async throws {
-        let collector = makeHistoryCollector()
-        try receiveHistoryEvents([
-            ("private/tmp/example/created.dat", kFSEventStreamEventFlagItemCreated, 11),
-        ], on: collector)
-        await #expect(throws: FSEventHistoryCollector.TimeoutError.self) {
-            try await collector.value(timeout: 0.01)
-        }
-        try receiveHistoryEvents([
-            ("", kFSEventStreamEventFlagHistoryDone, 20),
-        ], on: collector)
-        collector.cancel()
-
-        await #expect(throws: FSEventHistoryCollector.TimeoutError.self) {
-            try await collector.value(timeout: 0)
-        }
-    }
-
-    @Test
-    func testHistoryCollectorPreservesCancellationBeforeZeroDeadline() async {
-        let collector = makeHistoryCollector()
-        collector.cancel()
-
-        await #expect(throws: CancellationError.self) {
-            try await collector.value(timeout: 0)
-        }
-    }
-
-    @Test
-    func testHistoryCollectorCancellationRemainsDistinctFromLongDeadline() async {
-        let collector = makeHistoryCollector()
-        let cancellation = Task {
-            await Task.yield()
-            collector.cancel()
-        }
-        defer { cancellation.cancel() }
-
-        await #expect(throws: CancellationError.self) {
-            try await collector.value(timeout: 60)
-        }
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: ["/tmp", "/private/tmp", "/System/Volumes/Data/private/tmp", "symlink"])
@@ -318,75 +156,21 @@ struct IncrementalScanServiceTests {
         #expect(adjusted.autoSummarizeMinDepthForSummarization == 2)
     }
 
-    @Test
-    func testIncompleteRootListingPreservesExplicitFolderBehavior() async throws {
-        let target = ScanTarget(url: URL(filePath: "/", directoryHint: .isDirectory), kind: .folder)
-        let systemURL = URL(filePath: "/System", directoryHint: .isDirectory)
-        let volumesURL = URL(filePath: "/System/Volumes", directoryHint: .isDirectory)
-        let missingURL = URL(filePath: "/radix-missing-\(UUID().uuidString)")
-        let visits = IncrementalDirectoryVisits()
-        let engine = ScanEngine(directoryContents: { url, _, _, cancellationCheck in
-            try cancellationCheck()
-            let visit = visits.record(url)
-            switch url.path {
-            case "/":
-                return visit == 2 ? [systemURL, missingURL] : [systemURL]
-            case "/System":
-                return [volumesURL]
-            default:
-                return []
-            }
-        })
-        let service = IncrementalScanService(
-            engine: engine,
-            eventHistoryProvider: IncrementalHistoryStub(
-                checkpoints: [checkpoint(10), checkpoint(20), checkpoint(30)],
-                events: []
-            )
-        )
-        let options = ScanOptions(includeHiddenFiles: true, autoSummarizeDirectories: false)
-        let baseline = try await finishedIncrementalSnapshot(
-            from: service.scan(target: target, options: options)
-        )
-        #expect(baseline.treeStore.node(id: volumesURL.path) != nil)
-        #expect(baseline.volumeCapacity == nil)
-
-        let result = try await incrementalScanResult(
-            from: service.rescan(
-                target: target,
-                options: options,
-                from: baseline,
-                relistingDirectoryPaths: [target.url.path]
-            )
-        )
-
-        #expect(result.executionModes == [.incremental, .fullFallback(.directoryRelistFailed)])
-        #expect(visits.count(for: target.url) == 3)
-        #expect(result.snapshot.target == target)
-        #expect(result.snapshot.volumeCapacity == nil)
-        #expect(result.snapshot.treeStore.node(id: volumesURL.path) != nil)
-        #expect(result.snapshot.treeStore.indexedNodeIDs() == ["/", "/System", "/System/Volumes"])
-        #expect(result.snapshot.root.allocatedSize == 0)
-    }
-
     @Test(arguments: [false, true])
     func testRescanOfVolumeWithCapacityAccountingReadsEverything(forcedRelist: Bool) async throws {
-        let target = ScanTarget(url: URL(filePath: "/", directoryHint: .isDirectory))
-        let systemURL = URL(filePath: "/System", directoryHint: .isDirectory)
-        let volumesURL = URL(filePath: "/System/Volumes", directoryHint: .isDirectory)
+        let rootURL = try makeIncrementalTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let folderURL = rootURL.appending(path: "Folder", directoryHint: .isDirectory)
+        let fileURL = folderURL.appending(path: "payload.dat")
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: false)
+        try Data([1]).write(to: fileURL)
+        let target = ScanTarget(url: rootURL, kind: .volume)
         let provider = IncrementalHistoryStub(
             checkpoints: [checkpoint(10), checkpoint(20)],
             events: []
         )
         let service = IncrementalScanService(
-            engine: ScanEngine(directoryContents: { url, _, _, cancellationCheck in
-                try cancellationCheck()
-                switch url.path {
-                case "/": return [systemURL]
-                case "/System": return [volumesURL]
-                default: return []
-                }
-            }, volumeFileSystemTypeProvider: { _ in "hfs" }),
+            engine: ScanEngine(volumeFileSystemTypeProvider: { _ in "hfs" }),
             eventHistoryProvider: provider
         )
         let options = ScanOptions(includeHiddenFiles: true, autoSummarizeDirectories: false)
@@ -399,16 +183,13 @@ struct IncrementalScanServiceTests {
                 target: target,
                 options: options,
                 from: baseline,
-                relistingDirectoryPaths: forcedRelist ? [systemURL.path] : []
+                relistingDirectoryPaths: forcedRelist ? [folderURL.path] : []
             )
         )
 
-        #expect(target.kind == .volume)
         #expect(result.executionModes == [.fullFallback(.volumeTarget)])
         #expect(provider.historyRequestCount == 0)
-        #expect(result.snapshot.treeStore.node(id: systemURL.path) != nil)
-        #expect(result.snapshot.treeStore.node(id: volumesURL.path) == nil)
-        #expect(result.snapshot.aggregateStats.fileCount == 0)
+        #expect(result.snapshot.treeStore.node(id: fileURL.path) != nil)
     }
 
     /// A `URL` keeps the values of its first read, and the tree keeps the `URL`.
@@ -902,287 +683,6 @@ struct IncrementalScanServiceTests {
 
         try assertEquivalent(incremental, full)
         #expect(incremental.incrementalCheckpoint?.eventID == 20)
-    }
-
-    @Test(arguments: [false, true])
-    func testIncompleteChildMetadataRecoversLocally(localizedFailure: Bool) async throws {
-        let rootURL = try makeIncrementalTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: rootURL) }
-        let changedURL = rootURL.appending(path: "Changed", directoryHint: .isDirectory)
-        let otherChangedURL = rootURL.appending(path: "OtherChanged", directoryHint: .isDirectory)
-        let untouchedURL = rootURL.appending(path: "Untouched", directoryHint: .isDirectory)
-        for url in [changedURL, otherChangedURL, untouchedURL] {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-            try Data([0x1]).write(to: url.appending(path: "payload.dat"))
-        }
-        let leafURL = changedURL.appending(path: "payload.dat")
-        let otherLeafURL = otherChangedURL.appending(path: "payload.dat")
-        let removedURL = changedURL.appending(path: "removed.dat")
-        try Data([0x2]).write(to: removedURL)
-        let target = ScanTarget(url: rootURL)
-        let excludedURL = changedURL.appending(path: "excluded.dat")
-        try Data([0x5]).write(to: excludedURL)
-        let options = ScanOptions(exclusionPatterns: ["Changed/excluded.dat"])
-        let baseline = try await finishedIncrementalSnapshot(
-            from: IncrementalScanService(
-                engine: ScanEngine(enumeratedDirectoryContents: ScanEngine.defaultDirectoryContents),
-                eventHistoryProvider: IncrementalHistoryStub(checkpoints: [checkpoint(10)], events: [])
-            ).scan(target: target, options: options)
-        )
-        try Data(repeating: 0x3, count: 8_192).write(to: leafURL)
-        try Data(repeating: 0x4, count: 4_096).write(to: otherLeafURL)
-        try FileManager.default.removeItem(at: removedURL)
-        let visits = IncrementalDirectoryVisits()
-        let engine = ScanEngine(enumeratedDirectoryContents: { url, keys, options, checkCancellation in
-            try checkCancellation()
-            let visit = visits.record(url)
-            if url == changedURL, visit == 1 {
-                if localizedFailure {
-                    return ScanEngine.DirectoryEnumerationResult(
-                        urls: [leafURL],
-                        localizedFailures: [
-                            ScanEngine.DirectoryEnumerationFailure(
-                                url: removedURL,
-                                error: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)),
-                                isDirectoryHint: false
-                            )
-                        ]
-                    )
-                }
-                return ScanEngine.DirectoryEnumerationResult(urls: [leafURL, removedURL])
-            }
-            return try ScanEngine.defaultDirectoryContents(
-                url: url,
-                keys: keys,
-                options: options,
-                cancellationCheck: checkCancellation
-            )
-        })
-        let service = IncrementalScanService(
-            engine: engine,
-            eventHistoryProvider: IncrementalHistoryStub(
-                checkpoints: [checkpoint(20), checkpoint(30)],
-                events: [leafURL, otherLeafURL].enumerated().map { index, url in
-                    FileSystemEventRecord(
-                        path: url.path,
-                        eventID: UInt64(15 + index),
-                        flags: [.itemModified, .itemIsFile]
-                    )
-                }
-            )
-        )
-
-        let result = try await incrementalScanResult(
-            from: service.rescan(target: target, options: options, from: baseline)
-        )
-        let full = try await finishedIncrementalSnapshot(
-            from: ScanEngine(enumeratedDirectoryContents: ScanEngine.defaultDirectoryContents)
-                .scan(target: target, options: options)
-        )
-
-        #expect(result.executionModes == [.incremental])
-        #expect(result.snapshot.incrementalCheckpoint?.eventID == 20)
-        #expect(result.snapshot.treeStore.node(id: leafURL.path)?.logicalSize == 8_192)
-        #expect(result.snapshot.treeStore.node(id: otherLeafURL.path)?.logicalSize == 4_096)
-        #expect(result.snapshot.treeStore.node(id: removedURL.path) == nil)
-        #expect(result.snapshot.treeStore.node(id: excludedURL.path) == nil)
-        #expect(visits.count(for: changedURL) == 2)
-        #expect(visits.count(for: untouchedURL) == 0)
-        #expect(visits.count(for: rootURL) == 0)
-        try assertEquivalent(result.snapshot, full)
-    }
-
-    @Test
-    func testIncompleteBulkListingRecoversLocallyWithPartialCoverage() async throws {
-        let rootURL = try makeIncrementalTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: rootURL) }
-        let changedURL = rootURL.appending(path: "Changed", directoryHint: .isDirectory)
-        let untouchedURL = rootURL.appending(path: "Untouched", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: changedURL, withIntermediateDirectories: false)
-        try FileManager.default.createDirectory(at: untouchedURL, withIntermediateDirectories: false)
-        let leafURLs = (0..<3).map { changedURL.appending(path: "payload-\($0).dat") }
-        for url in leafURLs {
-            try Data([0x1]).write(to: url)
-        }
-        let untouchedLeafURL = untouchedURL.appending(path: "payload.dat")
-        try Data([0x2]).write(to: untouchedLeafURL)
-        let target = ScanTarget(url: rootURL)
-        let options = ScanOptions()
-        let baseline = try await finishedIncrementalSnapshot(
-            from: IncrementalScanService(
-                eventHistoryProvider: IncrementalHistoryStub(checkpoints: [checkpoint(10)], events: [])
-            ).scan(target: target, options: options)
-        )
-        try Data(repeating: 0x3, count: 8_192).write(to: leafURLs[0])
-        let service = IncrementalScanService(
-            engine: ScanEngine(forcedBulkFailure: .init(batchCount: 1, errorCode: EIO)),
-            eventHistoryProvider: IncrementalHistoryStub(
-                checkpoints: [checkpoint(20), checkpoint(30)],
-                events: [
-                    FileSystemEventRecord(
-                        path: leafURLs[0].path,
-                        eventID: 15,
-                        flags: [.itemModified, .itemIsFile]
-                    )
-                ]
-            )
-        )
-
-        let result = try await incrementalScanResult(
-            from: service.rescan(target: target, options: options, from: baseline)
-        )
-        let changed = try #require(result.snapshot.treeStore.node(id: changedURL.path))
-
-        #expect(result.executionModes == [.incremental])
-        #expect(result.snapshot.incrementalCheckpoint?.eventID == 20)
-        #expect(changed.descendantFileCount == 3)
-        #expect(!changed.isSelfAccessible)
-        #expect(result.snapshot.treeStore.node(id: leafURLs[0].path)?.logicalSize == 8_192)
-        for url in leafURLs {
-            #expect(result.snapshot.treeStore.node(id: url.path) != nil)
-        }
-        #expect(Set(result.snapshot.scanWarnings.map(\.path)) == [changedURL.path])
-        #expect(
-            result.snapshot.treeStore.node(id: untouchedLeafURL.path)
-                == baseline.treeStore.node(id: untouchedLeafURL.path)
-        )
-    }
-
-    @Test(arguments: [1, 2])
-    func testCancellationDuringIncompleteRelistDoesNotFallBack(cancelOnVisit: Int) async throws {
-        let rootURL = try makeIncrementalTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: rootURL) }
-        let changedURL = rootURL.appending(path: "Changed", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: changedURL, withIntermediateDirectories: false)
-        let leafURL = changedURL.appending(path: "payload.dat")
-        try Data([0x1]).write(to: leafURL)
-        let target = ScanTarget(url: rootURL)
-        let options = ScanOptions()
-        let baseline = try await finishedIncrementalSnapshot(
-            from: IncrementalScanService(
-                eventHistoryProvider: IncrementalHistoryStub(checkpoints: [checkpoint(10)], events: [])
-            ).scan(target: target, options: options)
-        )
-        let visits = IncrementalDirectoryVisits()
-        let engine = ScanEngine(enumeratedDirectoryContents: { url, keys, options, checkCancellation in
-            try checkCancellation()
-            if url == changedURL {
-                let visit = visits.record(url)
-                if visit == cancelOnVisit { throw CancellationError() }
-                if visit == 1 {
-                    return ScanEngine.DirectoryEnumerationResult(
-                        urls: [],
-                        localizedFailures: [
-                            ScanEngine.DirectoryEnumerationFailure(
-                                url: leafURL,
-                                error: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)),
-                                isDirectoryHint: false
-                            )
-                        ]
-                    )
-                }
-            }
-            return try ScanEngine.defaultDirectoryContents(
-                url: url,
-                keys: keys,
-                options: options,
-                cancellationCheck: checkCancellation
-            )
-        })
-        let service = IncrementalScanService(
-            engine: engine,
-            eventHistoryProvider: IncrementalHistoryStub(
-                checkpoints: [checkpoint(20), checkpoint(30)],
-                events: [
-                    FileSystemEventRecord(
-                        path: leafURL.path,
-                        eventID: 15,
-                        flags: [.itemModified, .itemIsFile]
-                    )
-                ]
-            )
-        )
-        var executionModes: [ScanExecutionMode] = []
-        var finishedCount = 0
-
-        for try await event in service.rescan(target: target, options: options, from: baseline) {
-            if case .executionMode(let mode) = event { executionModes.append(mode) }
-            if case .finished = event { finishedCount += 1 }
-        }
-
-        #expect(executionModes == [.incremental])
-        #expect(finishedCount == 0)
-        #expect(visits.count(for: changedURL) == cancelOnVisit)
-    }
-
-    @Test
-    func testIncompleteRelistReadsReplacedFolder() async throws {
-        let rootURL = try makeIncrementalTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: rootURL) }
-        let changedURL = rootURL.appending(path: "Changed", directoryHint: .isDirectory)
-        let retiredURL = rootURL.appending(path: "Retired", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: changedURL, withIntermediateDirectories: false)
-        let oldLeafURL = changedURL.appending(path: "old.dat")
-        let newLeafURL = changedURL.appending(path: "new.dat")
-        try Data([0x1]).write(to: oldLeafURL)
-        let target = ScanTarget(url: rootURL)
-        let options = ScanOptions()
-        let baseline = try await finishedIncrementalSnapshot(
-            from: IncrementalScanService(
-                eventHistoryProvider: IncrementalHistoryStub(checkpoints: [checkpoint(10)], events: [])
-            ).scan(target: target, options: options)
-        )
-        let visits = IncrementalDirectoryVisits()
-        let engine = ScanEngine(enumeratedDirectoryContents: { url, keys, options, checkCancellation in
-            try checkCancellation()
-            if url == changedURL, visits.record(url) == 1 {
-                try FileManager.default.moveItem(at: changedURL, to: retiredURL)
-                try FileManager.default.createDirectory(at: changedURL, withIntermediateDirectories: false)
-                try Data([0x2]).write(to: newLeafURL)
-                return ScanEngine.DirectoryEnumerationResult(
-                    urls: [],
-                    localizedFailures: [
-                        ScanEngine.DirectoryEnumerationFailure(
-                            url: oldLeafURL,
-                            error: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)),
-                            isDirectoryHint: false
-                        )
-                    ]
-                )
-            }
-            return try ScanEngine.defaultDirectoryContents(
-                url: url,
-                keys: keys,
-                options: options,
-                cancellationCheck: checkCancellation
-            )
-        })
-        let service = IncrementalScanService(
-            engine: engine,
-            eventHistoryProvider: IncrementalHistoryStub(
-                checkpoints: [checkpoint(20), checkpoint(30)],
-                events: [
-                    FileSystemEventRecord(
-                        path: oldLeafURL.path,
-                        eventID: 15,
-                        flags: [.itemModified, .itemIsFile]
-                    )
-                ]
-            )
-        )
-
-        let result = try await incrementalScanResult(
-            from: service.rescan(target: target, options: options, from: baseline)
-        )
-
-        #expect(result.executionModes == [.incremental])
-        #expect(result.snapshot.incrementalCheckpoint?.eventID == 20)
-        #expect(result.snapshot.treeStore.node(id: oldLeafURL.path) == nil)
-        #expect(result.snapshot.treeStore.node(id: newLeafURL.path)?.logicalSize == 1)
-        #expect(
-            result.snapshot.treeStore.node(id: changedURL.path)?.fileIdentity
-                != baseline.treeStore.node(id: changedURL.path)?.fileIdentity
-        )
     }
 
     @Test
@@ -1784,31 +1284,6 @@ struct IncrementalScanServiceTests {
         ScanIncrementalCheckpoint(volumeUUID: "test-volume", eventID: eventID)
     }
 
-    private func makeHistoryCollector() -> FSEventHistoryCollector {
-        FSEventHistoryCollector(
-            since: checkpoint(10),
-            through: checkpoint(20),
-            volume: DarwinFileSystemEventHistoryProvider.VolumeContext(
-                deviceID: 1,
-                uuid: "test-volume",
-                rootPath: "/System/Volumes/Data",
-                relativeTargetPath: "private/tmp/example",
-                scanTargetPath: "/tmp/example"
-            )
-        )
-    }
-
-    private func receiveHistoryEvents(
-        _ rawEvents: [(String, Int, UInt64)],
-        on collector: FSEventHistoryCollector
-    ) throws {
-        collector.receive(
-            eventCount: rawEvents.count,
-            rawFlags: rawEvents.map { UInt32($0.1) },
-            eventIDs: rawEvents.map(\.2)
-        ) { (rawEvents[$0].0, nil) }
-    }
-
     private func assertEquivalent(
         _ incremental: ScanSnapshot,
         _ full: ScanSnapshot,
@@ -1839,22 +1314,6 @@ struct IncrementalScanServiceTests {
             incremental.scanWarnings.map { "\($0.category.rawValue)|\($0.path)|\($0.message)" }.sorted()
                 == full.scanWarnings.map { "\($0.category.rawValue)|\($0.path)|\($0.message)" }.sorted(),
             sourceLocation: sourceLocation)
-    }
-}
-
-private final class IncrementalDirectoryVisits: @unchecked Sendable {
-    private let lock = NSLock()
-    private var counts: [String: Int] = [:]
-
-    func record(_ url: URL) -> Int {
-        lock.withLock {
-            counts[url.path, default: 0] += 1
-            return counts[url.path, default: 0]
-        }
-    }
-
-    func count(for url: URL) -> Int {
-        lock.withLock { counts[url.path, default: 0] }
     }
 }
 

@@ -4,57 +4,6 @@ import Testing
 @testable import RadixCore
 
 struct SharedAllocationDeduplicatorTests {
-    @Test
-    func testClaimEvaluatesPathOnlyForSharedAllocationCandidates() throws {
-        let identity = FileIdentity(device: 1, inode: 42)
-        var pathEvaluationCount = 0
-        func evaluatedPath() -> String {
-            pathEvaluationCount += 1
-            return "/root/file.bin"
-        }
-        let ordinaryMetadata = NodeMetadata(
-            isDirectory: false,
-            isPackage: false,
-            isSymbolicLink: false,
-            logicalSize: 100,
-            allocatedSize: 100,
-            lastModified: nil,
-            isReadable: true,
-            volumeCapacity: nil,
-            fileIdentity: identity,
-            linkCount: 1
-        )
-
-        #expect(
-            SharedAllocationDeduplicator.claim(
-                for: ordinaryMetadata,
-                ownerNodeID: "/root",
-                path: evaluatedPath()
-            ) == nil)
-        #expect(pathEvaluationCount == 0)
-
-        let hardLinkMetadata = NodeMetadata(
-            isDirectory: false,
-            isPackage: false,
-            isSymbolicLink: false,
-            logicalSize: 100,
-            allocatedSize: 100,
-            lastModified: nil,
-            isReadable: true,
-            volumeCapacity: nil,
-            fileIdentity: identity,
-            linkCount: 2
-        )
-        let claim = try #require(
-            SharedAllocationDeduplicator.claim(
-                for: hardLinkMetadata,
-                ownerNodeID: "/root",
-                path: evaluatedPath()
-            ))
-
-        #expect(pathEvaluationCount == 1)
-        #expect(claim.path == "/root/file.bin")
-    }
 
     @Test
     func testRemovingWinningOwnerRepairsAndResortsPromotedOwnerAncestors() throws {

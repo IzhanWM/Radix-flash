@@ -84,13 +84,13 @@ struct FileDragControllerTests {
     @Test
     func protectedVolumeFoldersExportOnlyCopies() async throws {
         let target = ScanTarget(url: URL(filePath: "/"), kind: .volume)
-        let engine = ScanEngine()
-        let listing = try await engine.shallowDirectoryListing(at: target.url, scanTarget: target, options: ScanOptions())
-        let root = engine.makeFileNode(url: target.url, metadata: listing.directoryMetadata)
         let folders = try ["/Users", "/System"].map { path in
-            let entry = try #require(listing.entries.first { $0.url.path == path })
-            return try engine.makeFileNode(url: entry.url, metadata: #require(entry.metadata))
+            makeTestDirectoryNode(
+                id: path, name: String(path.dropFirst()), children: [],
+                fileIdentity: try ScanMetadataLoader().fileSystemIdentity(at: URL(filePath: path))
+            )
         }
+        let root = makeTestDirectoryNode(id: "/", name: "/", children: folders)
         let snapshot = ScanSnapshot(
             target: target, treeStore: FileTreeStore(root: root, childrenByID: [root.id: folders]),
             startedAt: Date(), finishedAt: Date(), scanWarnings: [], isComplete: true, scanOptions: ScanOptions()

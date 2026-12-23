@@ -23,14 +23,6 @@ nonisolated enum ScanWarningFactory {
         )
     }
 
-    nonisolated static func makeDuplicateNodeWarning(for url: URL) -> ScanWarning {
-        ScanWarning(
-            path: url.path,
-            message: String(localized: "A duplicate filesystem path was collapsed in the scan results.", comment: "Warning shown when duplicate filesystem paths are collapsed.") ,
-            category: .fileSystem
-        )
-    }
-
     nonisolated static func makeAllocationOverlapWarning(for url: URL, overlappingBytes: Int64) -> ScanWarning {
         ScanWarning(
             path: url.path,

@@ -34,12 +34,6 @@ nonisolated protocol ScanSnapshotTransforming: Sendable {
 }
 
 actor ScanSnapshotTransformService {
-    private let engine: ScanEngine
-
-    init(engine: ScanEngine = ScanEngine()) {
-        self.engine = engine
-    }
-
     func replacingNode(
         in snapshot: ScanSnapshot,
         id targetID: String,
@@ -90,12 +84,18 @@ actor ScanSnapshotTransformService {
         with replacement: FileTreeStore,
         warnings: [ScanWarning]
     ) async throws -> ScanSnapshot? {
+        // Trees that a scan did not make, as in tests, are not in Rust.
+        guard let tree = snapshot.treeStore.rustTree, let contents = replacement.rustTree else {
+            return try await replacingNode(
+                in: snapshot, id: targetID, with: replacement, additionalWarnings: warnings
+            )
+        }
         guard let outcome = try await IncrementalRescan.outcome(
-            engine: engine,
             baseline: snapshot,
+            tree: tree,
             options: snapshot.scanOptions ?? ScanOptions(),
             replacingFolderAt: targetID,
-            with: replacement,
+            with: contents,
             warnings: warnings
         ) else { return nil }
         switch outcome {

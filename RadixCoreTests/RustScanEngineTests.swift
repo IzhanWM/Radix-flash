@@ -3,9 +3,8 @@ import Testing
 
 @testable import RadixCore
 
-/// Compares the two engines. Needs the Rust one: build it with
-/// `cargo build --release -p radix-ffi`, then run this suite with
-/// `RADIX_ENGINE_LIBRARY` set to the path of `libradix_engine.dylib`.
+/// The bridge to the engine, compared with what the app still does with trees
+/// that Swift holds.
 @Suite(.enabled(if: RustScanEngine.shared != nil))
 struct RustScanEngineTests {
     private func snapshot(
@@ -18,57 +17,7 @@ struct RustScanEngineTests {
         return try #require(result)
     }
 
-    @Test
-    func testBothEnginesProduceTheSameTree() async throws {
-        let root = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appending(path: "folder é", directoryHint: .isDirectory)
-        let package = root.appending(path: "Sample.app/Contents", directoryHint: .isDirectory)
-        for directory in [folder, package] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        }
-        let original = folder.appending(path: "original.dat")
-        try Data(repeating: 1, count: 100_000).write(to: original)
-        try Data(repeating: 2, count: 10).write(to: folder.appending(path: ".hidden"))
-        try FileManager.default.linkItem(at: original, to: root.appending(path: "linked.dat"))
-        try FileManager.default.linkItem(at: original, to: package.appending(path: "inside.dat"))
-        try FileManager.default.copyItem(at: original, to: root.appending(path: "clone.dat"))
-        try FileManager.default.createSymbolicLink(
-            at: root.appending(path: "alias"), withDestinationURL: folder
-        )
-
-        let target = ScanTarget(url: root)
-        let options = ScanOptions(includeHiddenFiles: true)
-        let engine = try #require(RustScanEngine.shared)
-        let rust = try await snapshot(
-            from: engine.scan(target: target, options: options, preservingBehaviorOf: target)
-        )
-        // Preserving the expansions of a scan that Rust doesn't hold selects the
-        // Swift engine. There are none, so that changes nothing else.
-        let swiftBaseline = try inSwift(rust)
-        let swift = try await snapshot(from: ScanEngine().scan(
-            target: target, options: options, preservingBehaviorOf: target, materialization: .preserving(swiftBaseline)
-        ))
-
-        func check(_ id: String) throws {
-            let rustNode = try #require(rust.treeStore.node(id: id))
-            let swiftNode = try #require(swift.treeStore.node(id: id))
-            #expect(rustNode == swiftNode)
-            #expect(rustNode.fileIdentity?.birthTime == swiftNode.fileIdentity?.birthTime)
-            let children = swift.treeStore.childIDs(of: id)
-            #expect(rust.treeStore.childIDs(of: id) == children)
-            for child in children { try check(child) }
-        }
-        #expect(rust.treeStore.rootID == swift.treeStore.rootID)
-        try check(swift.treeStore.rootID)
-        #expect(rust.treeStore.summarizedAllocations == swift.treeStore.summarizedAllocations)
-        #expect(rust.treeStore.aggregateStats.totalAllocatedSize == swift.treeStore.aggregateStats.totalAllocatedSize)
-        #expect(rust.treeStore.aggregateStats.fileCount == swift.treeStore.aggregateStats.fileCount)
-        #expect(rust.scanWarnings.map(\.message) == swift.scanWarnings.map(\.message))
-        #expect(rust.isComplete)
-    }
-
-    /// The same scan with its tree in Swift, whose rescans run there, too.
+    /// The same scan with its tree in Swift, as those that tests make.
     private func inSwift(_ snapshot: ScanSnapshot) throws -> ScanSnapshot {
         let tree = try snapshot.treeStore.materialized(cancellationCheck: {})
         return snapshot.replacingTree(with: tree, warnings: snapshot.scanWarnings)
@@ -109,27 +58,38 @@ struct RustScanEngineTests {
     }
 
     @Test
-    func testRescansMatch() async throws {
+    func testRescanMatchesFullScan() async throws {
         try await withChangedScan { baseline, history in
-            for snapshot in [baseline, try inSwift(baseline)] {
-                let outcome = try await IncrementalRescan.outcome(
-                    engine: ScanEngine(),
-                    baseline: snapshot,
-                    options: ScanOptions(includeHiddenFiles: true),
-                    history: history,
-                    relistingDirectoryPaths: [],
-                    filesOpenForWriting: { _ in [] },
-                    reportProgress: { _ in }
-                )
-                guard case .updated(let tree, _) = outcome else {
-                    Issue.record("Unexpected outcome: \(outcome)")
-                    return
-                }
-                #expect((tree.rustTree == nil) == (snapshot.treeStore.rustTree == nil))
-                let expected = try await self.snapshot(from: ScanEngine().scan(
-                    target: baseline.target, options: ScanOptions(includeHiddenFiles: true)
-                ))
-                #expect(summary(tree) == summary(expected.treeStore))
+            let options = ScanOptions(includeHiddenFiles: true)
+            let outcome = try await IncrementalRescan.outcome(
+                baseline: baseline,
+                options: options,
+                history: history,
+                relistingDirectoryPaths: [],
+                filesOpenForWriting: nil,
+                reportProgress: { _ in }
+            )
+            guard case .updated(let tree, _) = outcome else {
+                Issue.record("Unexpected outcome: \(outcome)")
+                return
+            }
+            #expect(tree.rustTree != nil)
+            let expected = try await self.snapshot(from: ScanEngine().scan(target: baseline.target, options: options))
+            #expect(summary(tree) == summary(expected.treeStore))
+        }
+    }
+
+    /// Only Rust can rescan, so a tree it does not hold needs a full scan.
+    @Test
+    func testRescanOfATreeInSwiftReadsEverything() async throws {
+        try await withChangedScan { baseline, history in
+            let outcome = try await IncrementalRescan.outcome(
+                baseline: inSwift(baseline), options: ScanOptions(includeHiddenFiles: true), history: history,
+                relistingDirectoryPaths: [], filesOpenForWriting: nil, reportProgress: { _ in }
+            )
+            guard case .needsFullScan = outcome else {
+                Issue.record("Unexpected outcome: \(outcome)")
+                return
             }
         }
     }
@@ -201,12 +161,11 @@ struct RustScanEngineTests {
     }
 
     @Test
-    func testCheckpointsMatch() throws {
+    func testCheckpointNamesTheVolume() throws {
         let engine = try #require(RustScanEngine.shared)
         let folder = FileManager.default.homeDirectoryForCurrentUser
         let checkpoint = try engine.checkpoint(for: folder)
-        let volume = try DarwinFileSystemEventHistoryProvider.volumeContext(for: folder)
-        #expect(checkpoint.volumeUUID == volume.uuid.lowercased())
+        #expect(UUID(uuidString: checkpoint.volumeUUID) != nil)
         #expect(checkpoint.eventID > 0)
     }
 

@@ -2,9 +2,7 @@ import Darwin
 import Foundation
 import OSLog
 
-/// Scans with the Rust engine (`crates/radix-ffi`), a library in the app's
-/// Frameworks folder. A build without it, such as `swift test`, scans with the
-/// Swift engine, so the rest of the app never needs to know which one ran.
+/// The Rust engine (`crates/radix-ffi`), a library in the app's Frameworks folder.
 nonisolated final class RustScanEngine: @unchecked Sendable {
     /// Must match `ABI_VERSION` in `crates/radix-ffi/src/lib.rs`.
     private static let abiVersion: UInt32 = 5
@@ -83,36 +81,40 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         self.treeFunctions = treeFunctions
     }
 
+    /// The engine, or an error that says why nothing can be scanned.
+    static func loaded() throws -> RustScanEngine {
+        guard let shared else { throw RustEngineError.notLoaded }
+        return shared
+    }
+
     private static func load() -> RustScanEngine? {
-        var path = Bundle.main.privateFrameworksURL?.appending(path: libraryName).path
-        // `cargo xtask compare` defines the flag to test optimized builds.
-        #if DEBUG || RADIX_ENGINE_TESTING
-        let environment = ProcessInfo.processInfo.environment
-        if environment["RADIX_ENGINE"] == "swift" { return nil }
-        path = environment["RADIX_ENGINE_LIBRARY"] ?? path
-        #endif
-        guard let path, FileManager.default.fileExists(atPath: path) else {
-            logger.info("Scanning with the Swift engine: no Rust engine in this build.")
+        guard let path = libraryPath() else {
+            logger.error("This build has no engine. Build the app with `cargo xtask mac-app`.")
             return nil
         }
         guard let library = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
             let reason = dlerror().map { String(cString: $0) } ?? "unknown error"
-            logger.error("The Rust engine did not load: \(reason, privacy: .public)")
+            logger.error("The engine did not load: \(reason, privacy: .public)")
             return nil
         }
         guard let engine = RustScanEngine(library: library) else {
-            logger.error("The Rust engine has a different interface version.")
+            logger.error("The engine has a different interface version.")
             return nil
         }
-        logger.info("Scanning with the Rust engine.")
         return engine
     }
 
-    /// Whether folders can stay as they were expanded: only Rust's own trees
-    /// tell it which ones those are.
-    static func supports(_ materialization: ScanDirectoryMaterialization) -> Bool {
-        if case .preserving(let baseline) = materialization { return baseline.treeStore.rustTree != nil }
-        return true
+    private static func libraryPath() -> String? {
+        var paths = [Bundle.main.privateFrameworksURL?.appending(path: libraryName).path]
+        #if DEBUG
+        // `swift test` and builds from Xcode have no Frameworks folder with the
+        // library in it. `cargo xtask engine` puts it in the project.
+        let project = URL(filePath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        paths.append(project.appending(path: "target/mac/\(libraryName)").path)
+        if let path = ProcessInfo.processInfo.environment["RADIX_ENGINE_LIBRARY"] { paths = [path] }
+        #endif
+        return paths.compactMap(\.self).first { FileManager.default.fileExists(atPath: $0) }
     }
 
     func scan(

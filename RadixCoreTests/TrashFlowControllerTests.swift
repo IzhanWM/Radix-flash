@@ -6,17 +6,18 @@ import Testing
 @MainActor
 struct TrashFlowControllerTests {
     @Test(arguments: [false, true])
-    func testDiscardPileProjectsAcrossEnumeratorsOnlyForTheOriginalFile(replaced: Bool) throws {
+    func testDiscardPileProjectsAcrossEnumeratorsOnlyForTheOriginalFile(replaced: Bool) async throws {
         let fixture = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: fixture) }
         let fileURL = fixture.appending(path: "marked.txt")
         try Data([1]).write(to: fileURL)
         let loader = ScanMetadataLoader()
-        let bulkResult = try BulkDirectoryEnumerator.directoryEntries(
-            at: fixture, includeHiddenFiles: false, metadataLoader: loader, cancellationCheck: {}
-        )
-        let bulk = try #require(bulkResult)
-        let nativeIdentity = try #require(bulk.entries.first?.metadata?.fileIdentity)
+        var scanned: ScanSnapshot?
+        for try await event in ScanEngine().scan(target: ScanTarget(url: fixture), options: ScanOptions()) {
+            if case .finished(let snapshot) = event { scanned = snapshot }
+        }
+        let scan = try #require(scanned)
+        let nativeIdentity = try #require(scan.treeStore.children(of: scan.root.id).first?.fileIdentity)
         if replaced {
             try FileManager.default.moveItem(at: fileURL, to: fixture.appending(path: "original.txt"))
             try Data([2]).write(to: fileURL)

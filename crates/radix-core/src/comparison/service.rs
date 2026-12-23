@@ -1,67 +1,41 @@
 //! Port of `ScanComparisonService` (the algorithm part of Swift
 //! `ScanComparisonService.swift`).
 //!
-//! Paths are matched by their path relative to each snapshot's root. Node
-//! maps borrow keys (suffixes of node IDs) and records from the snapshots, so
+//! [`ScanComparisonMatch`] pairs the nodes; everything here works on what it
+//! found to differ. Node maps borrow keys (suffixes of node IDs) and records from the snapshots, so
 //! only the final rows and change tree own copies.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::NodeIndex;
 use crate::cancel::Cancelled;
 use crate::collation::localized_standard_compare;
 use crate::math::saturating_add;
-use crate::record::{CloneIdentity, DarwinIdentity, FileIdentity, FileNodeRecord};
+use crate::record::{DarwinIdentity, FileIdentity, FileNodeRecord};
 use crate::snapshot::ScanSnapshot;
 use crate::sort::sort_by;
 use crate::store::FileTreeStore;
-use crate::text::swift_string_cmp;
 
+use super::matching::ScanComparisonMatch;
 use super::model::ScanComparisonAggregateChange;
 use super::model::{
     ScanComparison, ScanComparisonChangeKind, ScanComparisonProfilePhase, ScanComparisonRow,
     ScanComparisonRowTotals, ScanComparisonSummary,
 };
-use super::paths::{
-    components, last_path_component, last_slash_offset, node_id, relative_path, slash_offsets,
-};
+use super::paths::{components, last_path_component, node_id, relative_path, slash_offsets};
 use super::projection::ScanComparisonChangeTree;
 use super::query::ScanComparisonRowComparator;
 
 /// A shareable cancellation check (`Task.checkCancellation()`).
-type Check<'c> = &'c (dyn Fn() -> Result<(), Cancelled> + Sync);
+type Check<'c> = &'c dyn Fn() -> Result<(), Cancelled>;
 type NodeMap<'a> = HashMap<&'a str, &'a FileNodeRecord>;
 type SizeMap<'a> = HashMap<&'a str, i64>;
 
 /// Receives the duration of each comparison phase.
 pub type ScanComparisonProfileReporter = Box<dyn Fn(ScanComparisonProfilePhase, Duration) + Send + Sync>;
-
-/// Snapshots with at least this many nodes prepare their two sides on two
-/// threads (Swift `async let` pairs); smaller ones run sequentially.
-const PARALLEL_NODE_THRESHOLD: usize = 16_384;
-
-/// Runs `a` and `b`, on two threads when `parallel` is set.
-fn join<A: Send, B: Send>(
-    parallel: bool,
-    a: impl FnOnce() -> A + Send,
-    b: impl FnOnce() -> B + Send,
-) -> (A, B) {
-    if !parallel {
-        let first = a();
-        return (first, b());
-    }
-    thread::scope(|scope| {
-        let handle = scope.spawn(b);
-        let first = a();
-        let second = handle
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-        (first, second)
-    })
-}
 
 #[inline]
 fn poll_every_256(position: usize, check: Check<'_>) -> Result<(), Cancelled> {
@@ -75,10 +49,6 @@ fn poll_every_256(position: usize, check: Check<'_>) -> Result<(), Cancelled> {
 /// Swift `FileNodeRecord.isRealFile`.
 const fn is_real_file(node: &FileNodeRecord) -> bool {
     !node.is_directory && !node.is_symbolic_link && !node.is_synthetic
-}
-
-fn min_path<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    paths.into_iter().min_by(|lhs, rhs| swift_string_cmp(lhs, rhs))
 }
 
 /// Compares two snapshots (Swift `ScanComparisonService`).
@@ -95,6 +65,7 @@ impl fmt::Debug for ScanComparisonService {
     }
 }
 
+#[derive(Default)]
 struct PathPartition<'a> {
     added: HashSet<&'a str>,
     removed: HashSet<&'a str>,
@@ -107,19 +78,7 @@ struct AllocatedSizes<'a> {
     after: SizeMap<'a>,
 }
 
-struct ResizedNode<'a> {
-    relative_path: &'a str,
-    before: &'a FileNodeRecord,
-    after: &'a FileNodeRecord,
-}
-
 #[derive(Default)]
-struct SameRootTreeScan<'a> {
-    missing_paths: HashSet<&'a str>,
-    missing_nodes: NodeMap<'a>,
-    resized_nodes: Vec<ResizedNode<'a>>,
-}
-
 struct ComparisonInputs<'a> {
     before_nodes: NodeMap<'a>,
     after_nodes: NodeMap<'a>,
@@ -154,10 +113,7 @@ impl ScanComparisonService {
         }
     }
 
-    /// Compares `before` with `after`. Snapshots with the same root ID are
-    /// compared by walking both trees; others by relative path.
-    ///
-    /// `check` may be called from two threads at once for large snapshots.
+    /// Compares `before` with `after` by path below their roots.
     ///
     /// # Errors
     /// Returns [`Cancelled`] when `check` does.
@@ -165,120 +121,49 @@ impl ScanComparisonService {
         &self,
         before: &ScanSnapshot,
         after: &ScanSnapshot,
-        check: impl Fn() -> Result<(), Cancelled> + Sync,
+        check: impl Fn() -> Result<(), Cancelled>,
     ) -> Result<ScanComparison, Cancelled> {
         let check: Check<'_> = &check;
-        if before.tree_store.root_id() == after.tree_store.root_id() {
-            self.compare_same_root(before, after, check)
-        } else {
-            self.compare_by_relative_path(before, after, check)
-        }
-    }
-
-    fn compare_by_relative_path(
-        &self,
-        before: &ScanSnapshot,
-        after: &ScanSnapshot,
-        check: Check<'_>,
-    ) -> Result<ScanComparison, Cancelled> {
-        let preparation_started_at = self.profile_start();
-        check()?;
-        let parallel = is_parallel(before, after);
-        let (before_nodes, after_nodes) = join(
-            parallel,
-            || indexed_nodes(before, check),
-            || indexed_nodes(after, check),
-        );
-        let (before_nodes, after_nodes) = (before_nodes?, after_nodes?);
-        check()?;
-        let (allocated_sizes, path_partition) = join(
-            parallel,
-            || normalized_allocated_sizes_of_nodes(&before_nodes, &after_nodes, parallel),
-            || partition_paths(&before_nodes, &after_nodes),
-        );
-        self.finish_profile(ScanComparisonProfilePhase::PrepareInputs, preparation_started_at);
-        self.make_comparison(
-            before,
-            after,
-            ComparisonInputs {
-                before_nodes,
-                after_nodes,
-                path_partition,
-                allocated_sizes,
-            },
-            check,
-        )
-    }
-
-    fn compare_same_root(
-        &self,
-        before: &ScanSnapshot,
-        after: &ScanSnapshot,
-        check: Check<'_>,
-    ) -> Result<ScanComparison, Cancelled> {
-        let preparation_started_at = self.profile_start();
-        check()?;
-        let root_id = before.tree_store.root_id();
-        let parallel = is_parallel(before, after);
-        let (allocated_sizes, (before_scan, after_scan)) = join(
-            parallel,
-            || normalized_allocated_sizes(before, after, parallel, check),
-            || {
-                join(
-                    parallel,
-                    || scan_same_root_tree(&before.tree_store, &after.tree_store, root_id, true, check),
-                    || scan_same_root_tree(&after.tree_store, &before.tree_store, root_id, false, check),
-                )
-            },
-        );
-        let (before_scan, after_scan) = (before_scan?, after_scan?);
-        let allocated_sizes = allocated_sizes?;
-        self.finish_profile(ScanComparisonProfilePhase::PrepareInputs, preparation_started_at);
-        let mut before_nodes = before_scan.missing_nodes;
-        let mut after_nodes = after_scan.missing_nodes;
-        let mut shared_paths: Vec<&str> = Vec::new();
+        let (before_store, after_store) = (&before.tree_store, &after.tree_store);
+        let matching_started_at = self.profile_start();
+        let matched = ScanComparisonMatch::new(before_store, after_store, &mut || check())?;
+        self.finish_profile(ScanComparisonProfilePhase::PrepareInputs, matching_started_at);
 
         let shared_inspection_started_at = self.profile_start();
-        let normalized_paths: HashSet<&str> = allocated_sizes
-            .before
-            .keys()
-            .chain(allocated_sizes.after.keys())
-            .copied()
-            .collect();
-        for (position, resized_node) in before_scan.resized_nodes.iter().enumerate() {
+        let mut inputs = ComparisonInputs::default();
+        for (position, removed) in matched.removed.iter().enumerate() {
             poll_every_256(position, check)?;
-            if normalized_paths.contains(resized_node.relative_path) {
-                continue;
+            if let Some((path, node)) = below_root(before_store, removed.index) {
+                inputs.path_partition.removed.insert(path);
+                inputs.before_nodes.insert(path, node);
+                inputs.allocated_sizes.before.insert(path, removed.allocated_size);
             }
-            shared_paths.push(resized_node.relative_path);
-            before_nodes.insert(resized_node.relative_path, resized_node.before);
-            after_nodes.insert(resized_node.relative_path, resized_node.after);
         }
-        for (position, &relative) in normalized_paths.iter().enumerate() {
+        for (position, added) in matched.added.iter().enumerate() {
             poll_every_256(position, check)?;
-            let id = node_id(relative, root_id);
-            let (Some(before_node), Some(after_node)) = (
-                file_node(&id, &before.tree_store),
-                file_node(&id, &after.tree_store),
-            ) else {
-                continue;
-            };
-            let before_size = allocated_sizes
-                .before
-                .get(relative)
-                .copied()
-                .unwrap_or(before_node.allocated_size);
-            let after_size = allocated_sizes
-                .after
-                .get(relative)
-                .copied()
-                .unwrap_or(after_node.allocated_size);
-            if before_size == after_size {
-                continue;
+            if let Some((path, node)) = below_root(after_store, added.index) {
+                inputs.path_partition.added.insert(path);
+                inputs.after_nodes.insert(path, node);
+                inputs.allocated_sizes.after.insert(path, added.allocated_size);
             }
-            shared_paths.push(relative);
-            before_nodes.insert(relative, before_node);
-            after_nodes.insert(relative, after_node);
+        }
+        for (position, (before_node, after_node)) in matched.resized.iter().enumerate() {
+            poll_every_256(position, check)?;
+            if let Some((path, node)) = below_root(before_store, before_node.index)
+                && let Some(counterpart) = after_store.node(after_node.index)
+            {
+                inputs.path_partition.shared.push(path);
+                inputs.before_nodes.insert(path, node);
+                inputs.after_nodes.insert(path, counterpart);
+                inputs
+                    .allocated_sizes
+                    .before
+                    .insert(path, before_node.allocated_size);
+                inputs
+                    .allocated_sizes
+                    .after
+                    .insert(path, after_node.allocated_size);
+            }
         }
         self.finish_profile(
             ScanComparisonProfilePhase::InspectSharedNodes,
@@ -286,37 +171,30 @@ impl ScanComparisonService {
         );
 
         let ancestor_hydration_started_at = self.profile_start();
-        let ancestor_paths = changed_path_ancestors(
-            after_scan
-                .missing_paths
-                .iter()
-                .chain(&before_scan.missing_paths)
-                .chain(&shared_paths)
-                .copied(),
+        let PathPartition {
+            added,
+            removed,
+            shared,
+        } = &inputs.path_partition;
+        let ancestor_paths = changed_path_ancestors(added.iter().chain(removed).chain(shared).copied());
+        add_nodes(
+            &ancestor_paths,
+            before_store,
+            before_store.root_id(),
+            &mut inputs.before_nodes,
         );
-        let path_partition = PathPartition {
-            added: after_scan.missing_paths,
-            removed: before_scan.missing_paths,
-            shared: shared_paths,
-        };
-        add_nodes(&ancestor_paths, &before.tree_store, root_id, &mut before_nodes);
-        add_nodes(&ancestor_paths, &after.tree_store, root_id, &mut after_nodes);
+        add_nodes(
+            &ancestor_paths,
+            after_store,
+            after_store.root_id(),
+            &mut inputs.after_nodes,
+        );
         self.finish_profile(
             ScanComparisonProfilePhase::HydrateAncestors,
             ancestor_hydration_started_at,
         );
 
-        self.make_comparison(
-            before,
-            after,
-            ComparisonInputs {
-                before_nodes,
-                after_nodes,
-                path_partition,
-                allocated_sizes,
-            },
-            check,
-        )
+        self.make_comparison(before, after, inputs, check)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -507,68 +385,10 @@ impl ScanComparisonService {
     }
 }
 
-fn is_parallel(before: &ScanSnapshot, after: &ScanSnapshot) -> bool {
-    before.tree_store.node_count().max(after.tree_store.node_count()) >= PARALLEL_NODE_THRESHOLD
-}
-
-/// Partitions paths without first materializing complete key sets for both
-/// snapshots. The after-path set becomes the final added set as matches are
-/// removed, while only removed paths need a second set.
-fn partition_paths<'a>(before_nodes: &NodeMap<'a>, after_nodes: &NodeMap<'a>) -> PathPartition<'a> {
-    let mut added: HashSet<&'a str> = after_nodes.keys().copied().collect();
-    let mut removed = HashSet::with_capacity(before_nodes.len().saturating_sub(after_nodes.len()));
-    let mut shared = Vec::with_capacity(before_nodes.len().min(after_nodes.len()));
-    for &relative in before_nodes.keys() {
-        if added.remove(relative) {
-            shared.push(relative);
-        } else {
-            removed.insert(relative);
-        }
-    }
-    PathPartition {
-        added,
-        removed,
-        shared,
-    }
-}
-
-fn scan_same_root_tree<'a>(
-    tree_store: &'a FileTreeStore,
-    other_store: &'a FileTreeStore,
-    root_id: &str,
-    collects_resized_nodes: bool,
-    check: Check<'_>,
-) -> Result<SameRootTreeScan<'a>, Cancelled> {
-    let mut scan = SameRootTreeScan::default();
-    for (position, &node_index) in tree_store.indexed_node_indices().iter().enumerate() {
-        poll_every_256(position, check)?;
-        let Some(node) = tree_store.node(node_index) else {
-            continue;
-        };
-        if node.id == root_id || node.is_synthetic {
-            continue;
-        }
-        let other_node = file_node(&node.id, other_store);
-        if let Some(other_node) = other_node
-            && (!collects_resized_nodes || other_node.allocated_size == node.allocated_size)
-        {
-            continue;
-        }
-        let Some(relative) = relative_path(&node.id, root_id) else {
-            continue;
-        };
-        if let Some(other_node) = other_node {
-            scan.resized_nodes.push(ResizedNode {
-                relative_path: relative,
-                before: node,
-                after: other_node,
-            });
-        } else {
-            scan.missing_paths.insert(relative);
-            scan.missing_nodes.insert(relative, node);
-        }
-    }
-    Ok(scan)
+/// The node at `index` with its path below the root.
+fn below_root(store: &FileTreeStore, index: NodeIndex) -> Option<(&str, &FileNodeRecord)> {
+    let node = store.node(index)?;
+    Some((relative_path(&node.id, store.root_id())?, node))
 }
 
 fn add_nodes<'a>(
@@ -589,26 +409,6 @@ fn add_nodes<'a>(
 
 fn file_node<'a>(id: &str, tree_store: &'a FileTreeStore) -> Option<&'a FileNodeRecord> {
     tree_store.node_by_id(id).filter(|node| !node.is_synthetic)
-}
-
-fn indexed_nodes<'a>(snapshot: &'a ScanSnapshot, check: Check<'_>) -> Result<NodeMap<'a>, Cancelled> {
-    let store = &snapshot.tree_store;
-    let root_id = store.root_id();
-    let mut nodes_by_relative_path = HashMap::with_capacity(store.node_count().saturating_sub(1));
-    for &node_index in store.indexed_node_indices() {
-        check()?;
-        let Some(node) = store.node(node_index) else {
-            continue;
-        };
-        if node.id == root_id || node.is_synthetic {
-            continue;
-        }
-        let Some(relative) = relative_path(&node.id, root_id) else {
-            continue;
-        };
-        nodes_by_relative_path.insert(relative, node);
-    }
-    Ok(nodes_by_relative_path)
 }
 
 fn visible_top_level_paths<'a>(
@@ -1224,541 +1024,4 @@ const fn is_opaque_directory(node: &FileNodeRecord, has_indexed_children: bool) 
         return false;
     }
     node.is_auto_summarized || node.is_package || !node.is_accessible
-}
-
-// MARK: - Shared allocation normalization
-
-#[derive(Default)]
-struct SharedAllocationReferences<'a> {
-    hard_link_identities: HashSet<&'a FileIdentity>,
-    clone_identities: HashSet<CloneIdentity>,
-    clone_member_file_identities: HashSet<&'a FileIdentity>,
-    clone_member_paths: HashSet<&'a str>,
-}
-
-impl<'a> SharedAllocationReferences<'a> {
-    fn is_empty(&self) -> bool {
-        self.hard_link_identities.is_empty() && self.clone_identities.is_empty()
-    }
-
-    fn form_union(&mut self, other: Self) {
-        self.hard_link_identities.extend(other.hard_link_identities);
-        self.clone_identities.extend(other.clone_identities);
-        self.clone_member_file_identities
-            .extend(other.clone_member_file_identities);
-        self.clone_member_paths.extend(other.clone_member_paths);
-    }
-
-    fn include(&mut self, node: &'a FileNodeRecord, relative_path: impl FnOnce() -> Option<&'a str>) {
-        if !is_real_file(node) {
-            return;
-        }
-        if node.link_count > 1
-            && let Some(identity) = &node.file_identity
-        {
-            self.hard_link_identities.insert(identity);
-        }
-        if let Some(clone_identity) = node.clone_identity
-            && let Some(relative) = relative_path()
-        {
-            self.clone_identities.insert(clone_identity);
-            self.clone_member_paths.insert(relative);
-            if let Some(file_identity) = &node.file_identity {
-                self.clone_member_file_identities.insert(file_identity);
-            }
-        }
-    }
-}
-
-fn normalized_allocated_sizes<'a>(
-    before: &'a ScanSnapshot,
-    after: &'a ScanSnapshot,
-    parallel: bool,
-    check: Check<'_>,
-) -> Result<AllocatedSizes<'a>, Cancelled> {
-    let (before_references, after_references) = join(
-        parallel,
-        || snapshot_shared_allocation_references(before, check),
-        || snapshot_shared_allocation_references(after, check),
-    );
-    let mut references = before_references?;
-    references.form_union(after_references?);
-    if references.is_empty() {
-        return Ok(AllocatedSizes::default());
-    }
-
-    let (before_nodes, after_nodes) = join(
-        parallel,
-        || shared_allocation_nodes(before, &references, check),
-        || shared_allocation_nodes(after, &references, check),
-    );
-    let (before_nodes, after_nodes) = (before_nodes?, after_nodes?);
-    Ok(normalized_allocated_sizes_of_nodes(
-        &before_nodes,
-        &after_nodes,
-        parallel,
-    ))
-}
-
-fn snapshot_shared_allocation_references<'a>(
-    snapshot: &'a ScanSnapshot,
-    check: Check<'_>,
-) -> Result<SharedAllocationReferences<'a>, Cancelled> {
-    let store = &snapshot.tree_store;
-    let root_id = store.root_id();
-    let mut references = SharedAllocationReferences::default();
-    for (position, &node_index) in store.indexed_node_indices().iter().enumerate() {
-        poll_every_256(position, check)?;
-        let Some(node) = store.node(node_index) else {
-            continue;
-        };
-        references.include(node, || relative_path(&node.id, root_id));
-    }
-    Ok(references)
-}
-
-fn shared_allocation_nodes<'a>(
-    snapshot: &'a ScanSnapshot,
-    references: &SharedAllocationReferences<'_>,
-    check: Check<'_>,
-) -> Result<NodeMap<'a>, Cancelled> {
-    let store = &snapshot.tree_store;
-    let root_id = store.root_id();
-    let mut nodes: NodeMap<'a> = HashMap::new();
-    for (position, &node_index) in store.indexed_node_indices().iter().enumerate() {
-        poll_every_256(position, check)?;
-        let Some(node) = store.node(node_index) else {
-            continue;
-        };
-        if !is_real_file(node) {
-            continue;
-        }
-        let Some(relative) = relative_path(&node.id, root_id) else {
-            continue;
-        };
-        let has_hard_link_identity = node
-            .file_identity
-            .as_ref()
-            .is_some_and(|identity| references.hard_link_identities.contains(identity));
-        let has_clone_identity = node
-            .clone_identity
-            .is_some_and(|identity| references.clone_identities.contains(&identity));
-        let has_clone_member_identity = node
-            .file_identity
-            .as_ref()
-            .is_some_and(|identity| references.clone_member_file_identities.contains(identity));
-        if !(has_hard_link_identity
-            || has_clone_identity
-            || has_clone_member_identity
-            || references.clone_member_paths.contains(relative))
-        {
-            continue;
-        }
-        nodes.insert(relative, node);
-    }
-    let ancestor_paths = changed_path_ancestors(nodes.keys().copied());
-    add_nodes(&ancestor_paths, store, root_id, &mut nodes);
-    Ok(nodes)
-}
-
-/// A total order on identities, used only to make iteration over identity
-/// sets deterministic (Swift iterates its `Set` in an unspecified order).
-fn identity_sort_key(identity: &FileIdentity) -> (u8, u64, u64, &[u8]) {
-    match identity {
-        FileIdentity::ResourceIdentifier { data, .. } => (0, 0, 0, data),
-        FileIdentity::FileSystem { device, inode, .. } => (1, *device, *inode, &[]),
-    }
-}
-
-fn sorted_paths(mut paths: Vec<&str>) -> Vec<&str> {
-    paths.sort_by(|lhs, rhs| swift_string_cmp(lhs, rhs));
-    paths
-}
-
-fn normalized_allocated_sizes_of_nodes<'a>(
-    before_nodes: &NodeMap<'a>,
-    after_nodes: &NodeMap<'a>,
-    parallel: bool,
-) -> AllocatedSizes<'a> {
-    let (before_references, after_references) = join(
-        parallel,
-        || node_shared_allocation_references(before_nodes),
-        || node_shared_allocation_references(after_nodes),
-    );
-    let mut references = before_references;
-    references.form_union(after_references);
-    if references.is_empty() {
-        return AllocatedSizes::default();
-    }
-
-    let (before_groups, after_groups) = join(
-        parallel,
-        || hard_link_paths_by_identity(before_nodes, &references.hard_link_identities),
-        || hard_link_paths_by_identity(after_nodes, &references.hard_link_identities),
-    );
-    // Most scans contain few hard links compared with their total node count.
-    // Keep only sizes changed by normalization instead of duplicating every
-    // path and allocated-size value from both snapshots.
-    let mut before_sizes: SizeMap<'a> = HashMap::new();
-    let mut after_sizes: SizeMap<'a> = HashMap::new();
-    let mut before_hard_link_owners: HashMap<&'a FileIdentity, &'a str> = HashMap::new();
-    let mut after_hard_link_owners: HashMap<&'a FileIdentity, &'a str> = HashMap::new();
-
-    let mut hard_link_identities: Vec<&'a FileIdentity> =
-        references.hard_link_identities.iter().copied().collect();
-    hard_link_identities.sort_by(|lhs, rhs| identity_sort_key(lhs).cmp(&identity_sort_key(rhs)));
-    for identity in hard_link_identities {
-        let before_paths = before_groups.get(identity).map_or(&[][..], Vec::as_slice);
-        let after_paths = after_groups.get(identity).map_or(&[][..], Vec::as_slice);
-        let after_path_set: HashSet<&str> = after_paths.iter().copied().collect();
-        let shared_owner = min_path(
-            before_paths
-                .iter()
-                .copied()
-                .filter(|path| after_path_set.contains(path)),
-        );
-
-        if let Some(owner_path) = shared_owner {
-            before_hard_link_owners.insert(identity, owner_path);
-            after_hard_link_owners.insert(identity, owner_path);
-            normalize_hard_link_group(before_paths, owner_path, before_nodes, &mut before_sizes);
-            normalize_hard_link_group(after_paths, owner_path, after_nodes, &mut after_sizes);
-        } else {
-            if let Some(owner_path) = min_path(before_paths.iter().copied()) {
-                before_hard_link_owners.insert(identity, owner_path);
-                normalize_hard_link_group(before_paths, owner_path, before_nodes, &mut before_sizes);
-            }
-            if let Some(owner_path) = min_path(after_paths.iter().copied()) {
-                after_hard_link_owners.insert(identity, owner_path);
-                normalize_hard_link_group(after_paths, owner_path, after_nodes, &mut after_sizes);
-            }
-        }
-    }
-
-    let before_clone_groups = clone_paths_by_identity(before_nodes, &before_hard_link_owners);
-    let after_clone_groups = clone_paths_by_identity(after_nodes, &after_hard_link_owners);
-    let before_representative_paths =
-        representative_paths_by_file_identity(before_nodes, &before_hard_link_owners);
-    let after_representative_paths =
-        representative_paths_by_file_identity(after_nodes, &after_hard_link_owners);
-    let mut clone_identities: Vec<CloneIdentity> = references.clone_identities.iter().copied().collect();
-    clone_identities.sort_by_key(|identity| (identity.device, identity.clone_id));
-    for identity in clone_identities {
-        let mut before_paths = before_clone_groups.get(&identity).cloned().unwrap_or_default();
-        let mut after_paths = after_clone_groups.get(&identity).cloned().unwrap_or_default();
-        add_singleton_clone_counterpart(
-            &mut before_paths,
-            &after_paths,
-            before_nodes,
-            after_nodes,
-            &before_representative_paths,
-        );
-        add_singleton_clone_counterpart(
-            &mut after_paths,
-            &before_paths,
-            after_nodes,
-            before_nodes,
-            &after_representative_paths,
-        );
-        normalize_clone_groups(
-            &before_paths,
-            &after_paths,
-            (before_nodes, after_nodes),
-            &mut before_sizes,
-            &mut after_sizes,
-        );
-    }
-
-    AllocatedSizes {
-        before: before_sizes,
-        after: after_sizes,
-    }
-}
-
-fn node_shared_allocation_references<'a>(nodes: &NodeMap<'a>) -> SharedAllocationReferences<'a> {
-    let mut references = SharedAllocationReferences::default();
-    for (&path, &node) in nodes {
-        references.include(node, || Some(path));
-    }
-    references
-}
-
-fn hard_link_paths_by_identity<'a>(
-    nodes: &NodeMap<'a>,
-    identities: &HashSet<&'a FileIdentity>,
-) -> HashMap<&'a FileIdentity, Vec<&'a str>> {
-    let mut paths_by_identity: HashMap<&'a FileIdentity, Vec<&'a str>> = HashMap::new();
-    for (&relative, &node) in nodes {
-        if !is_real_file(node) {
-            continue;
-        }
-        let Some(identity) = &node.file_identity else {
-            continue;
-        };
-        if !identities.contains(identity) {
-            continue;
-        }
-        paths_by_identity.entry(identity).or_default().push(relative);
-    }
-    paths_by_identity
-        .into_iter()
-        .map(|(identity, paths)| (identity, sorted_paths(paths)))
-        .collect()
-}
-
-fn clone_paths_by_identity<'a>(
-    nodes: &NodeMap<'a>,
-    hard_link_owners: &HashMap<&'a FileIdentity, &'a str>,
-) -> HashMap<CloneIdentity, Vec<&'a str>> {
-    let mut paths_by_identity: HashMap<CloneIdentity, HashSet<&'a str>> = HashMap::new();
-    for (&path, &node) in nodes {
-        if !is_real_file(node) {
-            continue;
-        }
-        let Some(clone_identity) = node.clone_identity else {
-            continue;
-        };
-        let representative_path = node
-            .file_identity
-            .as_ref()
-            .and_then(|identity| hard_link_owners.get(identity).copied())
-            .unwrap_or(path);
-        paths_by_identity
-            .entry(clone_identity)
-            .or_default()
-            .insert(representative_path);
-    }
-    paths_by_identity
-        .into_iter()
-        .map(|(identity, paths)| (identity, sorted_paths(paths.into_iter().collect())))
-        .collect()
-}
-
-fn representative_paths_by_file_identity<'a>(
-    nodes: &NodeMap<'a>,
-    hard_link_owners: &HashMap<&'a FileIdentity, &'a str>,
-) -> HashMap<&'a FileIdentity, &'a str> {
-    let mut paths_by_identity: HashMap<&'a FileIdentity, &'a str> = HashMap::new();
-    for (&path, &node) in nodes {
-        if !is_real_file(node) {
-            continue;
-        }
-        let Some(file_identity) = &node.file_identity else {
-            continue;
-        };
-        let representative_path = hard_link_owners.get(file_identity).copied().unwrap_or(path);
-        paths_by_identity
-            .entry(file_identity)
-            .and_modify(|current| {
-                if swift_string_cmp(representative_path, current) == Ordering::Less {
-                    *current = representative_path;
-                }
-            })
-            .or_insert(representative_path);
-    }
-    paths_by_identity
-}
-
-/// Clone metadata disappears when only one full-clone member remains. Keep
-/// that one stable file as the comparison owner, but do not carry a group
-/// forward when multiple former members remain and may have diverged.
-fn add_singleton_clone_counterpart<'a>(
-    paths: &mut Vec<&'a str>,
-    other_paths: &[&'a str],
-    current_nodes: &NodeMap<'a>,
-    other_nodes: &NodeMap<'a>,
-    representative_paths: &HashMap<&'a FileIdentity, &'a str>,
-) {
-    if !paths.is_empty() {
-        return;
-    }
-    let mut candidates: HashSet<&'a str> = HashSet::new();
-    for &other_path in other_paths {
-        let Some(&other_node) = other_nodes.get(other_path) else {
-            continue;
-        };
-        if let Some(file_identity) = &other_node.file_identity {
-            if let Some(&path) = representative_paths.get(file_identity) {
-                candidates.insert(path);
-            }
-        } else if let Some(&node) = current_nodes.get(other_path)
-            && is_real_file(node)
-        {
-            candidates.insert(other_path);
-        }
-    }
-    if candidates.len() == 1
-        && let Some(&candidate) = candidates.iter().next()
-    {
-        *paths = vec![candidate];
-    }
-}
-
-fn normalize_clone_groups<'a>(
-    before_paths: &[&'a str],
-    after_paths: &[&'a str],
-    (before_nodes, after_nodes): (&NodeMap<'a>, &NodeMap<'a>),
-    before_sizes: &mut SizeMap<'a>,
-    after_sizes: &mut SizeMap<'a>,
-) {
-    if let Some((before_owner, after_owner)) =
-        stable_clone_owner_paths(before_paths, after_paths, before_nodes, after_nodes)
-    {
-        normalize_clone_group(before_paths, before_owner, before_nodes, before_sizes);
-        normalize_clone_group(after_paths, after_owner, after_nodes, after_sizes);
-    } else {
-        if let Some(owner_path) = min_path(before_paths.iter().copied()) {
-            normalize_clone_group(before_paths, owner_path, before_nodes, before_sizes);
-        }
-        if let Some(owner_path) = min_path(after_paths.iter().copied()) {
-            normalize_clone_group(after_paths, owner_path, after_nodes, after_sizes);
-        }
-    }
-}
-
-fn stable_clone_owner_paths<'a>(
-    before_paths: &[&'a str],
-    after_paths: &[&'a str],
-    before_nodes: &NodeMap<'a>,
-    after_nodes: &NodeMap<'a>,
-) -> Option<(&'a str, &'a str)> {
-    let after_path_set: HashSet<&str> = after_paths.iter().copied().collect();
-    if let Some(shared_path) = min_path(
-        before_paths
-            .iter()
-            .copied()
-            .filter(|path| after_path_set.contains(path)),
-    ) {
-        return Some((shared_path, shared_path));
-    }
-    let mut after_path_by_identity: HashMap<&FileIdentity, &'a str> = HashMap::new();
-    for &path in after_paths {
-        let Some(identity) = after_nodes.get(path).and_then(|node| node.file_identity.as_ref()) else {
-            continue;
-        };
-        after_path_by_identity
-            .entry(identity)
-            .and_modify(|current| {
-                if swift_string_cmp(path, current) == Ordering::Less {
-                    *current = path;
-                }
-            })
-            .or_insert(path);
-    }
-    before_paths
-        .iter()
-        .filter_map(|&before_path| {
-            let identity = before_nodes.get(before_path)?.file_identity.as_ref()?;
-            let after_path = *after_path_by_identity.get(identity)?;
-            Some((before_path, after_path))
-        })
-        .min_by(|lhs, rhs| swift_string_cmp(lhs.0, rhs.0).then_with(|| swift_string_cmp(lhs.1, rhs.1)))
-}
-
-fn normalize_clone_group<'a>(
-    paths: &[&'a str],
-    owner_path: &str,
-    nodes: &NodeMap<'a>,
-    sizes: &mut SizeMap<'a>,
-) {
-    let normalized_sizes: Vec<(&'a str, i64)> = paths
-        .iter()
-        .filter_map(|&path| {
-            let node = nodes.get(path)?;
-            let size = if path == owner_path {
-                node.unduplicated_allocated_size
-            } else {
-                (node.unduplicated_allocated_size - node.data_allocated_size).max(0)
-            };
-            Some((path, size))
-        })
-        .collect();
-    if !normalization_is_balanced(&normalized_sizes, nodes, sizes) {
-        return;
-    }
-    for (path, normalized_size) in normalized_sizes {
-        set_normalized_allocated_size(normalized_size, path, nodes, sizes);
-    }
-}
-
-fn normalize_hard_link_group<'a>(
-    paths: &[&'a str],
-    owner_path: &str,
-    nodes: &NodeMap<'a>,
-    sizes: &mut SizeMap<'a>,
-) {
-    let group_allocated_size = paths
-        .iter()
-        .filter_map(|path| nodes.get(path).map(|node| node.unduplicated_allocated_size))
-        .max()
-        .unwrap_or(0);
-    let normalized_sizes: Vec<(&'a str, i64)> = paths
-        .iter()
-        .filter(|path| nodes.contains_key(*path))
-        .map(|&path| {
-            (
-                path,
-                if path == owner_path {
-                    group_allocated_size
-                } else {
-                    0
-                },
-            )
-        })
-        .collect();
-    if !normalization_is_balanced(&normalized_sizes, nodes, sizes) {
-        return;
-    }
-    for (path, normalized_size) in normalized_sizes {
-        set_normalized_allocated_size(normalized_size, path, nodes, sizes);
-    }
-}
-
-/// Ownership can be moved only when every byte removed from one visible
-/// claim is added to another. A nonzero result means the group has an
-/// opaque or out-of-scope owner that comparison metadata cannot identify.
-fn normalization_is_balanced(
-    normalized_sizes: &[(&str, i64)],
-    nodes: &NodeMap<'_>,
-    sizes: &SizeMap<'_>,
-) -> bool {
-    let mut net_adjustment = 0i64;
-    for &(path, normalized_size) in normalized_sizes {
-        let Some(node) = nodes.get(path) else {
-            return false;
-        };
-        let adjustment = normalized_size - sizes.get(path).copied().unwrap_or(node.allocated_size);
-        let Some(next_adjustment) = net_adjustment.checked_add(adjustment) else {
-            return false;
-        };
-        net_adjustment = next_adjustment;
-    }
-    net_adjustment == 0
-}
-
-fn set_normalized_allocated_size<'a>(
-    normalized_size: i64,
-    path: &'a str,
-    nodes: &NodeMap<'a>,
-    sizes: &mut SizeMap<'a>,
-) {
-    let Some(node) = nodes.get(path) else {
-        return;
-    };
-    let current_size = sizes.get(path).copied().unwrap_or(node.allocated_size);
-    let adjustment = normalized_size - current_size;
-    if adjustment == 0 {
-        return;
-    }
-
-    sizes.insert(path, normalized_size);
-    let mut cursor = path;
-    while let Some(slash_offset) = last_slash_offset(cursor) {
-        cursor = &cursor[..slash_offset];
-        let Some(ancestor_node) = nodes.get(cursor) else {
-            continue;
-        };
-        let current = sizes.get(cursor).copied().unwrap_or(ancestor_node.allocated_size);
-        sizes.insert(cursor, saturating_add(current, adjustment));
-    }
 }

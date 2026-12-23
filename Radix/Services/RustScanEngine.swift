@@ -7,7 +7,7 @@ import OSLog
 /// Swift engine, so the rest of the app never needs to know which one ran.
 nonisolated final class RustScanEngine: @unchecked Sendable {
     /// Must match `ABI_VERSION` in `crates/radix-ffi/src/lib.rs`.
-    private static let abiVersion: UInt32 = 2
+    private static let abiVersion: UInt32 = 3
     private static let libraryName = "libradix_engine.dylib"
     private static let logger = Logger(subsystem: "com.colinkim.Radix", category: "RustScanEngine")
 
@@ -20,7 +20,12 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
     private typealias NewCancellationFunction = @convention(c) () -> UnsafeMutableRawPointer?
     private typealias CancellationFunction = @convention(c) (UnsafeMutableRawPointer?) -> Void
     private typealias ScanFunction = @convention(c) (
-        UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, EventCallback
+        UnsafeRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?,
+        EventCallback
+    ) -> Int32
+    private typealias RescanFunction = @convention(c) (
+        UnsafeRawPointer?, UnsafeRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
+        UnsafeMutableRawPointer?, EventCallback
     ) -> Int32
 
     // The library is never unloaded, so these stay valid. They hold no state.
@@ -28,6 +33,7 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
     private let cancelCancellation: CancellationFunction
     private let freeCancellation: CancellationFunction
     private let runScan: ScanFunction
+    private let runRescan: RescanFunction
     private let treeFunctions: RustTree.Functions
 
     private init?(library: UnsafeMutableRawPointer) {
@@ -37,11 +43,13 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
               let cancelCancellation = dlsym(library, "radix_engine_cancellation_cancel"),
               let freeCancellation = dlsym(library, "radix_engine_cancellation_free"),
               let runScan = dlsym(library, "radix_engine_scan"),
+              let runRescan = dlsym(library, "radix_engine_rescan"),
               let treeFunctions = RustTree.Functions(library: library) else { return nil }
         self.newCancellation = unsafeBitCast(newCancellation, to: NewCancellationFunction.self)
         self.cancelCancellation = unsafeBitCast(cancelCancellation, to: CancellationFunction.self)
         self.freeCancellation = unsafeBitCast(freeCancellation, to: CancellationFunction.self)
         self.runScan = unsafeBitCast(runScan, to: ScanFunction.self)
+        self.runRescan = unsafeBitCast(runRescan, to: RescanFunction.self)
         self.treeFunctions = treeFunctions
     }
 
@@ -70,43 +78,68 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         return engine
     }
 
+    /// Whether folders can stay as they were expanded: only Rust's own trees
+    /// tell it which ones those are.
+    static func supports(_ materialization: ScanDirectoryMaterialization) -> Bool {
+        if case .preserving(let baseline) = materialization { return baseline.treeStore.rustTree != nil }
+        return true
+    }
+
     func scan(
         target: ScanTarget,
         options: ScanOptions,
-        preservingBehaviorOf scanTarget: ScanTarget
+        preservingBehaviorOf scanTarget: ScanTarget,
+        materialization: ScanDirectoryMaterialization = .automatic
     ) -> AsyncThrowingStream<ScanProgressEvent, Error> {
         AsyncThrowingStream { continuation in
             let cancellation = Cancellation(engine: self)
             continuation.onTermination = { @Sendable _ in cancellation.cancel() }
-            // The call blocks until the scan ends, which must not take up one of
-            // the few threads that Swift tasks share.
-            let thread = Thread { [self] in
+            startThread { [self] in
                 run(
                     target: target,
                     options: options,
                     scanTarget: scanTarget,
+                    materialization: materialization,
                     cancellation: cancellation,
                     continuation: continuation
                 )
             }
-            thread.name = "Radix Rust scan"
-            thread.qualityOfService = .userInitiated
-            thread.stackSize = 8 * 1_024 * 1_024
-            thread.start()
         }
+    }
+
+    /// Calls into the engine block until it is done, which must not take up one
+    /// of the few threads that Swift tasks share.
+    private func startThread(_ body: @escaping @Sendable () -> Void) {
+        let thread = Thread(block: body)
+        thread.name = "Radix Rust scan"
+        thread.qualityOfService = .userInitiated
+        thread.stackSize = 8 * 1_024 * 1_024
+        thread.start()
     }
 
     private func run(
         target: ScanTarget,
         options: ScanOptions,
         scanTarget: ScanTarget,
+        materialization: ScanDirectoryMaterialization,
         cancellation: Cancellation,
         continuation: AsyncThrowingStream<ScanProgressEvent, Error>.Continuation
     ) {
+        var expandsFully = false
+        var baseline: ScanSnapshot?
+        switch materialization {
+        case .automatic: break
+        case .expandFully: expandsFully = true
+        case .preserving(let snapshot): baseline = snapshot
+        }
         let request: Data
         do {
-            request = try JSONEncoder().encode(RustScanRequest(
-                target: .init(target), scanTarget: .init(scanTarget), options: options
+            request = try JSONEncoder().encode(RustMessage.ScanRequest(
+                target: .init(target),
+                scanTarget: .init(scanTarget),
+                options: options,
+                expandsFully: expandsFully,
+                expandedDirectories: baseline.map(RustMessage.expandedDirectories(of:)) ?? [:]
             ))
         } catch {
             continuation.finish(throwing: error)
@@ -116,19 +149,66 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         let receiver = RustScanReceiver(
             target: target, options: options, treeFunctions: treeFunctions, continuation: continuation
         )
-        let status = withExtendedLifetime(receiver) {
+        let tree = baseline?.treeStore.rustTree
+        let status = withExtendedLifetime((receiver, tree, cancellation)) {
             request.withUnsafeBytes { bytes in
                 runScan(
+                    tree?.address,
                     bytes.bindMemory(to: UInt8.self).baseAddress,
                     bytes.count,
                     cancellation.handle,
-                    Unmanaged.passUnretained(receiver).toOpaque(),
-                    receiveRustScanEvent
+                    Unmanaged<RustEventReceiver>.passUnretained(receiver).toOpaque(),
+                    receiveRustEvent
                 )
             }
         }
-        withExtendedLifetime(cancellation) {}
         receiver.finish(status: status)
+    }
+
+    /// Updates `tree`, which `baseline` holds. `contents` is the new tree of the
+    /// folder to replace, if that is the update. `nil` when there is no such folder.
+    func rescan(
+        _ baseline: ScanSnapshot,
+        tree: RustTree,
+        contents: RustTree? = nil,
+        options: ScanOptions,
+        update: RustMessage.Update,
+        reportProgress: @escaping @Sendable (IncrementalRescan.Progress) -> Void = { _ in }
+    ) async throws -> IncrementalRescan.Outcome? {
+        let request = try JSONEncoder().encode(RustMessage.RescanRequest(
+            target: .init(baseline.target),
+            options: options,
+            warnings: baseline.scanWarnings.map(RustMessage.Warning.init),
+            expandedDirectories: RustMessage.expandedDirectories(of: baseline),
+            update: update
+        ))
+        let target = baseline.target
+        let cancellation = Cancellation(engine: self)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                startThread { [self] in
+                    let receiver = RustRescanReceiver(
+                        target: target, treeFunctions: treeFunctions, reportProgress: reportProgress
+                    )
+                    let status = withExtendedLifetime((receiver, tree, contents, cancellation)) {
+                        request.withUnsafeBytes { bytes in
+                            runRescan(
+                                tree.address,
+                                contents?.address,
+                                bytes.bindMemory(to: UInt8.self).baseAddress,
+                                bytes.count,
+                                cancellation.handle,
+                                Unmanaged<RustEventReceiver>.passUnretained(receiver).toOpaque(),
+                                receiveRustEvent
+                            )
+                        }
+                    }
+                    continuation.resume(with: Result { try receiver.outcome(status: status) })
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
     }
 
     /// Stops the engine. Any thread may cancel.
@@ -149,132 +229,60 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
     }
 }
 
-private nonisolated func receiveRustScanEvent(
+private nonisolated func receiveRustEvent(
     context: UnsafeMutableRawPointer?, kind: UInt32, bytes: UnsafePointer<UInt8>?, count: Int
 ) {
     guard let context else { return }
-    Unmanaged<RustScanReceiver>.fromOpaque(context).takeUnretainedValue()
+    Unmanaged<RustEventReceiver>.fromOpaque(context).takeUnretainedValue()
         .receive(kind: kind, bytes: UnsafeRawBufferPointer(start: bytes, count: count))
 }
 
-private nonisolated struct RustScanRequest: Encodable {
-    nonisolated struct Target: Encodable {
-        let id: String
-        let path: String
-        let displayName: String
-        let isVolume: Bool
+/// Turns the engine's events into the app's. Only the calling thread uses it.
+private nonisolated class RustEventReceiver {
+    /// `EventKind` in `crates/radix-ffi/src/lib.rs`.
+    nonisolated enum Kind: UInt32 {
+        case progress = 1, warning, tree, finished, failure, rescanProgress, rescanOutcome
+    }
 
-        init(_ target: ScanTarget) {
-            id = target.id
-            path = target.url.path
-            displayName = target.displayName
-            isVolume = target.kind == .volume
+    let target: ScanTarget
+    private(set) var treeStore: FileTreeStore?
+    private(set) var error: (any Error)?
+    private let treeFunctions: RustTree.Functions
+    private let decoder = JSONDecoder()
+
+    init(target: ScanTarget, treeFunctions: RustTree.Functions) {
+        self.target = target
+        self.treeFunctions = treeFunctions
+    }
+
+    /// `bytes` is only valid during the call.
+    final func receive(kind: UInt32, bytes: UnsafeRawBufferPointer) {
+        guard let kind = Kind(rawValue: kind) else { return }
+        // Take the tree even after an error: nothing else would free it.
+        let tree = kind == .tree ? RustTree(address: bytes, target: target, functions: treeFunctions) : nil
+        guard error == nil else { return }
+        do {
+            switch kind {
+            case .tree:
+                guard let tree else { throw RustScanTree.MalformedTree() }
+                treeStore = try FileTreeStore(rustTree: tree)
+            case .failure:
+                error = try decoder.decode(RustMessage.Failure.self, from: Data(bytes)).error(for: target)
+            default:
+                try receive(kind, message: Data(bytes), decoder: decoder)
+            }
+        } catch {
+            self.error = error
         }
     }
 
-    let target: Target
-    let scanTarget: Target
-    let options: ScanOptions
+    func receive(_ kind: Kind, message: Data, decoder: JSONDecoder) throws {}
 }
 
-/// Turns the engine's events into the app's. Only the scan's thread uses it.
-private nonisolated final class RustScanReceiver {
-    private nonisolated struct Metrics: Decodable {
-        let filesVisited: Int
-        let directoriesVisited: Int
-        let bytesDiscovered: Int64
-        let currentPath: String
-        let discoveredItems: Int
-        let completedItems: Int
-        let estimatedTotalBytes: Int64
-        let volumeCapacity: VolumeCapacitySnapshot?
-        let finalizationFraction: Double
-        let enumeratedDirectoryCount: Int
-        let pendingDirectoryCount: Int
-        let discoveredDirectoryCount: Int
-        let progressFraction: Double
-        let isFinalizing: Bool
-
-        var scanMetrics: ScanMetrics {
-            var metrics = ScanMetrics()
-            metrics.filesVisited = filesVisited
-            metrics.directoriesVisited = directoriesVisited
-            metrics.bytesDiscovered = bytesDiscovered
-            metrics.currentPath = currentPath == "Summarizing results…"
-                ? String(
-                    localized: "Summarizing results…",
-                    comment: "Progress text shown while a scan is finalizing."
-                )
-                : currentPath
-            metrics.discoveredItems = discoveredItems
-            metrics.completedItems = completedItems
-            metrics.estimatedTotalBytes = estimatedTotalBytes
-            metrics.volumeCapacity = volumeCapacity
-            metrics.finalizationFraction = finalizationFraction
-            metrics.enumeratedDirectoryCount = enumeratedDirectoryCount
-            metrics.pendingDirectoryCount = pendingDirectoryCount
-            metrics.discoveredDirectoryCount = discoveredDirectoryCount
-            metrics.progressFraction = progressFraction
-            metrics.isFinalizing = isFinalizing
-            return metrics
-        }
-    }
-
-    private nonisolated struct Warning: Decodable {
-        let path: String
-        let message: String
-        let category: String
-        let affectsCoverage: Bool
-
-        var scanWarning: ScanWarning {
-            ScanWarning(
-                path: path,
-                message: message,
-                category: ScanWarningCategory(rawValue: category) ?? .fileSystem,
-                affectsCoverage: affectsCoverage
-            )
-        }
-    }
-
-    private nonisolated struct Finished: Decodable {
-        let startedAt: Double
-        let finishedAt: Double?
-        let isComplete: Bool
-        let warnings: [Warning]
-        let volumeCapacity: VolumeCapacitySnapshot?
-    }
-
-    private nonisolated struct Failure: Decodable {
-        let kind: String
-        let code: Int?
-        let message: String?
-    }
-
-    private nonisolated enum EngineError: LocalizedError {
-        case cloudOnlyRoot
-        case missingRootNode
-        case other(String)
-
-        var errorDescription: String? {
-            switch self {
-            case .cloudOnlyRoot:
-                String(localized: "The selected item is stored only in cloud storage and has no on-disk data to scan.", comment: "Error shown when the user tries to scan a cloud-only placeholder.")
-            case .missingRootNode:
-                String(localized: "The scan could not assemble a root node.", comment: "Error shown when a completed scan has no root node.")
-            case .other(let message):
-                message
-            }
-        }
-    }
-
-    private let target: ScanTarget
+private nonisolated final class RustScanReceiver: RustEventReceiver {
     private let options: ScanOptions
-    private let treeFunctions: RustTree.Functions
     private let continuation: AsyncThrowingStream<ScanProgressEvent, Error>.Continuation
-    private let decoder = JSONDecoder()
-    private var treeStore: FileTreeStore?
-    private var finished: Finished?
-    private var error: (any Error)?
+    private var finished: RustMessage.Finished?
 
     init(
         target: ScanTarget,
@@ -282,50 +290,21 @@ private nonisolated final class RustScanReceiver {
         treeFunctions: RustTree.Functions,
         continuation: AsyncThrowingStream<ScanProgressEvent, Error>.Continuation
     ) {
-        self.target = target
         self.options = options
-        self.treeFunctions = treeFunctions
         self.continuation = continuation
+        super.init(target: target, treeFunctions: treeFunctions)
     }
 
-    /// `bytes` is only valid during the call. The kinds are `EventKind` in
-    /// `crates/radix-ffi/src/lib.rs`.
-    func receive(kind: UInt32, bytes: UnsafeRawBufferPointer) {
-        // Take the tree even after an error: nothing else would free it.
-        let tree = kind == 3 ? RustTree(address: bytes, target: target, functions: treeFunctions) : nil
-        guard error == nil else { return }
-        do {
-            switch kind {
-            case 1:
-                continuation.yield(.progress(try decoder.decode(Metrics.self, from: Data(bytes)).scanMetrics))
-            case 2:
-                continuation.yield(.warning(try decoder.decode(Warning.self, from: Data(bytes)).scanWarning))
-            case 3:
-                guard let tree else { throw RustScanTree.MalformedTree() }
-                treeStore = try FileTreeStore(rustTree: tree)
-            case 4:
-                finished = try decoder.decode(Finished.self, from: Data(bytes))
-            case 5:
-                let failure = try decoder.decode(Failure.self, from: Data(bytes))
-                switch failure.kind {
-                case "cloudOnlyRoot":
-                    self.error = EngineError.cloudOnlyRoot
-                case "missingRootNode":
-                    self.error = EngineError.missingRootNode
-                case "posix":
-                    self.error = NSError(
-                        domain: NSPOSIXErrorDomain,
-                        code: failure.code ?? 0,
-                        userInfo: [NSURLErrorKey: target.url]
-                    )
-                default:
-                    self.error = EngineError.other(failure.message ?? failure.kind)
-                }
-            default:
-                break
-            }
-        } catch {
-            self.error = error
+    override func receive(_ kind: Kind, message: Data, decoder: JSONDecoder) throws {
+        switch kind {
+        case .progress:
+            continuation.yield(.progress(try decoder.decode(RustMessage.Metrics.self, from: message).scanMetrics))
+        case .warning:
+            continuation.yield(.warning(try decoder.decode(RustMessage.Warning.self, from: message).scanWarning))
+        case .finished:
+            finished = try decoder.decode(RustMessage.Finished.self, from: message)
+        default:
+            break
         }
     }
 
@@ -336,7 +315,7 @@ private nonisolated final class RustScanReceiver {
         } else if let error {
             continuation.finish(throwing: error)
         } else if status == 0, let treeStore, let finished {
-            continuation.yield(.finished(ScanSnapshot(
+            var snapshot = ScanSnapshot(
                 target: target,
                 treeStore: treeStore,
                 startedAt: Date(timeIntervalSinceReferenceDate: finished.startedAt),
@@ -345,10 +324,61 @@ private nonisolated final class RustScanReceiver {
                 isComplete: finished.isComplete,
                 scanOptions: options,
                 volumeCapacity: finished.volumeCapacity
-            )))
+            )
+            snapshot.expandedDirectories = finished.expandedDirectories.mapValues {
+                Set($0.map(\.fileIdentity))
+            }
+            continuation.yield(.finished(snapshot))
             continuation.finish()
         } else {
-            continuation.finish(throwing: EngineError.missingRootNode)
+            continuation.finish(throwing: RustEngineError.missingRootNode)
+        }
+    }
+}
+
+private nonisolated final class RustRescanReceiver: RustEventReceiver {
+    private let reportProgress: @Sendable (IncrementalRescan.Progress) -> Void
+    private var message: RustMessage.RescanOutcome?
+
+    init(
+        target: ScanTarget,
+        treeFunctions: RustTree.Functions,
+        reportProgress: @escaping @Sendable (IncrementalRescan.Progress) -> Void
+    ) {
+        self.reportProgress = reportProgress
+        super.init(target: target, treeFunctions: treeFunctions)
+    }
+
+    override func receive(_ kind: Kind, message: Data, decoder: JSONDecoder) throws {
+        switch kind {
+        case .rescanProgress:
+            reportProgress(try decoder.decode(RustMessage.RescanProgress.self, from: message).progress)
+        case .rescanOutcome:
+            self.message = try decoder.decode(RustMessage.RescanOutcome.self, from: message)
+        default:
+            break
+        }
+    }
+
+    func outcome(status: Int32) throws -> IncrementalRescan.Outcome? {
+        if status == 1 { throw CancellationError() }
+        if let error { throw error }
+        guard let message else { throw RustEngineError.other("The Rust engine sent no result.") }
+        switch message.kind {
+        case "missingFolder":
+            return nil
+        case "unchanged":
+            return .unchanged
+        case "needsFullScan":
+            return .needsFullScan(
+                message.reason.flatMap(IncrementalRescanFallbackReason.init(rawValue:)) ?? .treeUpdateFailed,
+                diagnostic: message.diagnostic
+            )
+        case "updated":
+            guard let treeStore else { throw RustScanTree.MalformedTree() }
+            return .updated(treeStore, warnings: message.warnings?.map(\.scanWarning) ?? [])
+        default:
+            throw RustEngineError.other(message.kind)
         }
     }
 }

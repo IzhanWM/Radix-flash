@@ -20,9 +20,8 @@
 //!   auto-summary summarizer, and the scan-scoped summary worker pool;
 //! - [`engine`] — `ScanEngine` itself: the parallel scheduler, traversal,
 //!   leaf batching, bottom-up assembly and snapshot construction;
-//! - [`incremental`] — `IncrementalScanService` and
-//!   `IncrementalRescanPlanner`: rescans that relist changed directories and
-//!   reuse unchanged folders, falling back to full scans.
+//! - [`rescan`] — `IncrementalRescan`: brings a scan up to date by reading
+//!   only the folders that changed.
 //!
 //! Foundation-only inputs (`isPackage`, `fileResourceIdentifier`,
 //! `volumeAvailableCapacityForImportantUsage`, the hardware and power state)
@@ -39,12 +38,12 @@ pub mod diagnostics;
 pub mod engine;
 pub mod entry;
 pub mod filter;
-pub mod incremental;
 pub mod metadata;
 pub mod package;
 pub mod path_index;
 pub mod path_resolver;
 pub mod policy;
+pub mod rescan;
 pub mod summary;
 pub mod warnings;
 

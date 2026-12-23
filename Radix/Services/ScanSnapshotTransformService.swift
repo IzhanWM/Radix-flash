@@ -90,11 +90,15 @@ actor ScanSnapshotTransformService {
         with replacement: FileTreeStore,
         warnings: [ScanWarning]
     ) async throws -> ScanSnapshot? {
-        let rescan = try IncrementalRescan(
-            engine: engine, baseline: snapshot, options: snapshot.scanOptions ?? ScanOptions()
-        )
-        guard let folder = rescan.folder(at: targetID) else { return nil }
-        switch try await rescan.replaceFolder(folder, with: replacement, warnings: warnings) {
+        guard let outcome = try await IncrementalRescan.outcome(
+            engine: engine,
+            baseline: snapshot,
+            options: snapshot.scanOptions ?? ScanOptions(),
+            replacingFolderAt: targetID,
+            with: replacement,
+            warnings: warnings
+        ) else { return nil }
+        switch outcome {
         case .unchanged:
             return snapshot
         case .updated(let tree, let warnings):

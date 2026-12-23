@@ -99,28 +99,6 @@ fn make_directory_node_with(
     })
 }
 
-/// `TestFixtures.swift` `makeTestDirectoryNode` (via `FileNodeRecord.directory`).
-fn make_test_directory_node(
-    id: &str,
-    name: &str,
-    children: &[FileNodeRecord],
-    link_count: u64,
-) -> FileNodeRecord {
-    FileNodeRecord::directory(
-        DirectorySpec {
-            id: id.to_string(),
-            path: id.to_string(),
-            name: name.to_string(),
-            last_modified: None,
-            file_identity: None,
-            link_count,
-            is_package: false,
-            is_accessible: true,
-        },
-        children,
-    )
-}
-
 fn children_map(entries: &[(&str, &[FileNodeRecord])]) -> HashMap<String, Vec<FileNodeRecord>> {
     entries
         .iter()
@@ -640,19 +618,6 @@ fn replacing_subtree_rejects_replacement_ids_outside_old_subtree() {
     assert_eq!(
         store.node_by_id(&sibling.id).map(|n| n.name.as_str()),
         Some(sibling.name.as_str())
-    );
-}
-
-#[test]
-fn shared_allocation_metadata_ignores_directory_link_counts() {
-    let ordinary_file = make_file_node("/root/ordinary.dat", "ordinary.dat", 4);
-    let root = make_test_directory_node("/root", "root", std::slice::from_ref(&ordinary_file), 42);
-    let store = FileTreeStore::from_children(root.clone(), &children_map(&[(&root.id, &[ordinary_file])]));
-
-    assert!(
-        !store
-            .subtree_contains_shared_allocation_metadata(&root.id, None, &HashSet::new(), never)
-            .unwrap()
     );
 }
 

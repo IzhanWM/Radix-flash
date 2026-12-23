@@ -20,6 +20,7 @@ pub mod format;
 pub mod labels;
 pub mod math;
 pub mod navigation;
+pub mod parallel;
 pub mod path;
 pub mod progress;
 pub mod record;

@@ -21,7 +21,8 @@ use radix_core::browser::{
     AllocatedSizeFilter, FileBrowserQuery, FileNodeTableComparator, FileSearchService, ItemKindFilter,
     SizeRelation, SortField, SortOrder,
 };
-use radix_core::store::FileTreeStore;
+use radix_core::comparison::ScanComparisonMatch;
+use radix_core::store::{FileTreeStore, StoreError};
 use radix_core::{Cancelled, NodeIndex};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -60,6 +61,10 @@ impl Tree {
         });
         Box::into_raw(tree) as u64
     }
+
+    pub(crate) const fn store(&self) -> &FileTreeStore {
+        &self.store
+    }
 }
 
 /// What [`radix_tree_call`] does. Requests are JSON, results as noted.
@@ -84,6 +89,14 @@ pub enum Operation {
     Search = 8,
     /// No request or result; frees the search index.
     DropSearchIndex = 9,
+    /// No request; what differs in the other tree, a later scan. A count, then
+    /// the index and size of each node only found here; the same for the other
+    /// tree; and a count, then index and size here and there of each resized
+    /// node. Sizes credit shared blocks to the same file in both trees.
+    Compare = 10,
+    /// [`NodeId`]; the address of a new tree with the other one in that node's
+    /// place, or nothing if there is no such node.
+    Replace = 11,
 }
 
 impl Operation {
@@ -98,6 +111,8 @@ impl Operation {
             Self::Sunburst,
             Self::Search,
             Self::DropSearchIndex,
+            Self::Compare,
+            Self::Replace,
         ]
         .into_iter()
         .find(|operation| *operation as u32 == value)
@@ -333,11 +348,12 @@ pub unsafe extern "C" fn radix_tree_children(
 /// failure is text.
 ///
 /// # Safety
-/// `tree` is live for the call, `request` points at `length` readable bytes,
+/// `tree` is live for the call, `other` is too or null, `request` points at `length` readable bytes,
 /// and both callbacks accept `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn radix_tree_call(
     tree: *const Tree,
+    other: *const Tree,
     operation: u32,
     request: *const u8,
     length: usize,
@@ -346,7 +362,7 @@ pub unsafe extern "C" fn radix_tree_call(
     output: OutputCallback,
 ) -> i32 {
     // SAFETY: live and readable, as the caller promises.
-    let (tree, request) = unsafe { (&*tree, bytes(request, length)) };
+    let (tree, other, request) = unsafe { (&*tree, other.as_ref(), bytes(request, length)) };
     let mut check = || {
         if is_cancelled(context) {
             Err(Cancelled)
@@ -357,7 +373,7 @@ pub unsafe extern "C" fn radix_tree_call(
     // A panic must not unwind into Swift.
     let result = catch_unwind(AssertUnwindSafe(|| {
         let operation = Operation::new(operation).ok_or_else(|| Error::new("unknown operation"))?;
-        tree.run(operation, request, &mut check)
+        tree.run(operation, other, request, &mut check)
     }));
     let message = match result {
         Ok(Ok(result)) => {
@@ -391,12 +407,32 @@ impl From<Cancelled> for Error {
     }
 }
 
+impl From<StoreError> for Error {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Cancelled => Self::Cancelled,
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
 type Check<'a> = &'a mut dyn FnMut() -> Result<(), Cancelled>;
 
 impl Tree {
-    fn run(&self, operation: Operation, request: &[u8], check: Check<'_>) -> Result<Option<Vec<u8>>, Error> {
+    fn run(
+        &self,
+        operation: Operation,
+        other: Option<&Self>,
+        request: &[u8],
+        check: Check<'_>,
+    ) -> Result<Option<Vec<u8>>, Error> {
         check()?;
         let store = &self.store;
+        let other = || {
+            other
+                .map(Self::store)
+                .ok_or_else(|| Error::new("the other tree is missing"))
+        };
         Ok(match operation {
             Operation::Remove => {
                 let NodeIds { node_ids } = parse(request)?;
@@ -462,6 +498,26 @@ impl Tree {
                     .unwrap_or_else(PoisonError::into_inner)
                     .prune_indexes(None);
                 None
+            }
+            Operation::Compare => {
+                let differences = ScanComparisonMatch::new(store, other()?, check)?;
+                let mut block = Block::default();
+                for nodes in [&differences.removed, &differences.added] {
+                    block.u64(nodes.len() as u64);
+                    for node in nodes {
+                        block.settled_node(node);
+                    }
+                }
+                block.u64(differences.resized.len() as u64);
+                for (before, after) in &differences.resized {
+                    block.settled_node(before);
+                    block.settled_node(after);
+                }
+                Some(block.0)
+            }
+            Operation::Replace => {
+                let NodeId { node_id } = parse(request)?;
+                store.replacing_node(&node_id, other()?, check)?.map(new_tree)
             }
         })
     }
@@ -535,7 +591,7 @@ fn raw(index: Option<NodeIndex>) -> u32 {
 
 /// # Safety
 /// `bytes` is null or points at `length` bytes readable for `'a`.
-unsafe fn bytes<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
+pub(crate) unsafe fn bytes<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
     if bytes.is_null() {
         &[]
     } else {

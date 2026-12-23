@@ -846,9 +846,10 @@ nonisolated final class ScanEngine: Sendable {
         preservingBehaviorOf scanTarget: ScanTarget,
         materialization: ScanDirectoryMaterialization = .automatic
     ) -> AsyncThrowingStream<ScanProgressEvent, Error> {
-        // Expanding grouped folders needs state only the Swift engine keeps.
-        if case .automatic = materialization, let rustEngine = RustScanEngine.shared {
-            return rustEngine.scan(target: target, options: options, preservingBehaviorOf: scanTarget)
+        if let rustEngine = RustScanEngine.shared, RustScanEngine.supports(materialization) {
+            return rustEngine.scan(
+                target: target, options: options, preservingBehaviorOf: scanTarget, materialization: materialization
+            )
         }
         return AsyncThrowingStream { continuation in
             let task = Task(priority: .userInitiated) {

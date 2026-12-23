@@ -43,10 +43,11 @@ struct RustScanEngineTests {
         let rust = try await snapshot(
             from: engine.scan(target: target, options: options, preservingBehaviorOf: target)
         )
-        // Preserving the expansions of a scan that has none selects the Swift
-        // engine without changing what it does.
+        // Preserving the expansions of a scan that Rust doesn't hold selects the
+        // Swift engine. There are none, so that changes nothing else.
+        let swiftBaseline = try inSwift(rust)
         let swift = try await snapshot(from: ScanEngine().scan(
-            target: target, options: options, preservingBehaviorOf: target, materialization: .preserving(rust)
+            target: target, options: options, preservingBehaviorOf: target, materialization: .preserving(swiftBaseline)
         ))
 
         func check(_ id: String) throws {
@@ -65,6 +66,126 @@ struct RustScanEngineTests {
         #expect(rust.treeStore.aggregateStats.fileCount == swift.treeStore.aggregateStats.fileCount)
         #expect(rust.scanWarnings.map(\.message) == swift.scanWarnings.map(\.message))
         #expect(rust.isComplete)
+    }
+
+    /// The same scan with its tree in Swift, whose rescans run there, too.
+    private func inSwift(_ snapshot: ScanSnapshot) throws -> ScanSnapshot {
+        let tree = try snapshot.treeStore.materialized(cancellationCheck: {})
+        return snapshot.replacingTree(with: tree, warnings: snapshot.scanWarnings)
+    }
+
+    private func summary(_ tree: FileTreeStore) -> [String] {
+        tree.indexedNodeIndices().compactMap(tree.node(at:)).map { node in
+            "\(node.id) \(node.allocatedSize) \(node.logicalSize) \(node.descendantFileCount) \(node.linkCount)"
+        }
+    }
+
+    /// A scan of two folders, one of them changed afterwards.
+    private func withChangedScan(
+        _ body: (ScanSnapshot, FileSystemEventHistory) async throws -> Void
+    ) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for folder in ["kept", "changed"] {
+            let url = root.appending(path: folder, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 50_000).write(to: url.appending(path: "file.dat"))
+        }
+        let engine = try #require(RustScanEngine.shared)
+        let target = ScanTarget(url: root)
+        let baseline = try await snapshot(from: engine.scan(
+            target: target, options: ScanOptions(includeHiddenFiles: true), preservingBehaviorOf: target
+        ))
+        let since = ScanIncrementalCheckpoint(volumeUUID: "test", eventID: 1)
+        let folder = root.appending(path: "changed")
+        try FileManager.default.removeItem(at: folder.appending(path: "file.dat"))
+        try Data(repeating: 1, count: 90_000).write(to: folder.appending(path: "new.dat"))
+        let event = FileSystemEventRecord(
+            path: target.id + "/changed/new.dat", eventID: 2, flags: [.itemCreated, .itemIsFile]
+        )
+        try await body(baseline, FileSystemEventHistory(
+            since: since, through: ScanIncrementalCheckpoint(volumeUUID: "test", eventID: 3), events: [event]
+        ))
+    }
+
+    @Test
+    func testRescansMatch() async throws {
+        try await withChangedScan { baseline, history in
+            for snapshot in [baseline, try inSwift(baseline)] {
+                let outcome = try await IncrementalRescan.outcome(
+                    engine: ScanEngine(),
+                    baseline: snapshot,
+                    options: ScanOptions(includeHiddenFiles: true),
+                    history: history,
+                    relistingDirectoryPaths: [],
+                    filesOpenForWriting: { _ in [] },
+                    reportProgress: { _ in }
+                )
+                guard case .updated(let tree, _) = outcome else {
+                    Issue.record("Unexpected outcome: \(outcome)")
+                    return
+                }
+                #expect((tree.rustTree == nil) == (snapshot.treeStore.rustTree == nil))
+                let expected = try await self.snapshot(from: ScanEngine().scan(
+                    target: baseline.target, options: ScanOptions(includeHiddenFiles: true)
+                ))
+                #expect(summary(tree) == summary(expected.treeStore))
+            }
+        }
+    }
+
+    @Test
+    func testComparisonsMatch() async throws {
+        try await withChangedScan { before, _ in
+            let after = try await snapshot(from: ScanEngine().scan(
+                target: before.target, options: ScanOptions(includeHiddenFiles: true)
+            ))
+            func differences(_ before: FileTreeStore, _ after: FileTreeStore) async throws -> [[String]] {
+                let match = try await ScanComparisonMatch(before: before, after: after)
+                return [
+                    match.removed.map { "\(before.node(at: $0)?.id ?? "") \(match.beforeAllocatedSize(at: $0))" },
+                    match.added.map { "\(after.node(at: $0)?.id ?? "") \(match.afterAllocatedSize(at: $0))" },
+                    match.resized.map {
+                        "\(before.node(at: $0.before)?.id ?? "") \(match.beforeAllocatedSize(at: $0.before))"
+                            + " \(match.afterAllocatedSize(at: $0.after))"
+                    }
+                ]
+            }
+            let expected = try await differences(try inSwift(before).treeStore, try inSwift(after).treeStore)
+            #expect(expected[0].count == 1 && expected[1].count == 1 && !expected[2].isEmpty)
+            #expect(try await differences(before.treeStore, after.treeStore) == expected)
+        }
+    }
+
+    @Test
+    func testExpandingAndReplacingAFolder() async throws {
+        try await withChangedScan { baseline, _ in
+            let folder = ScanTarget(
+                scannedFolder: baseline.target.url.appending(path: "changed", directoryHint: .isDirectory)
+            )
+            let expanded = try await snapshot(from: ScanEngine().scan(
+                target: folder,
+                options: ScanOptions(includeHiddenFiles: true),
+                preservingBehaviorOf: baseline.target,
+                materialization: .expandFully
+            ))
+            #expect(expanded.treeStore.rustTree != nil)
+            let identity = try #require(expanded.root.fileIdentity)
+            #expect(expanded.expandedDirectories[folder.id]?.contains(identity) == true)
+
+            let path = baseline.target.id + "/changed"
+            let rust = try #require(try baseline.replacingNode(
+                id: path, with: expanded.treeStore, cancellation: ParallelCancellation()
+            ))
+            let swift = try #require(try inSwift(baseline).replacingNode(
+                id: path, with: inSwift(expanded).treeStore, cancellation: ParallelCancellation()
+            ))
+            #expect(rust.treeStore.rustTree != nil && swift.treeStore.rustTree == nil)
+            #expect(summary(rust.treeStore) == summary(swift.treeStore))
+            #expect(try baseline.replacingNode(
+                id: "/missing", with: expanded.treeStore, cancellation: ParallelCancellation()
+            ) == nil)
+        }
     }
 
     @Test

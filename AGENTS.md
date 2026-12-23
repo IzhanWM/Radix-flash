@@ -26,7 +26,8 @@ The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`.
     cargo xtask bench --path PATH [--swift-checkout .]   # alternating Swift/Rust benchmark
     cargo xtask mac-app --open                           # Radix Flash: the SwiftUI app with the Rust engine (macOS, Xcode 27)
 
-- `crates/radix-ffi` is the library the SwiftUI app loads. A finished scan stays in Rust: `FileTreeStore` reads it through `RustTree`, and `materialized` copies it for features that still run in Swift. Changing a function, a message or a layout there means changing the `Radix/Services/Rust*.swift` files and both ABI version numbers. `RustTreeTests` compares the two implementations.
+- `crates/radix-ffi` is the library the SwiftUI app loads. A finished scan stays in Rust: `FileTreeStore` reads it through `RustTree`, and `materialized` copies it for features that still run in Swift. Changing a function, a message or a layout there means changing the `Radix/Services/Rust*.swift` files and both ABI version numbers. `RustTreeTests` and `RustScanEngineTests` compare the two implementations.
+- `crates/radix-scan/src/rescan` is a port of `IncrementalRescan.swift`; when upstream changes that file, change both. `RustRescan.swift` picks which one runs.
 - `crates/radix-archive` is not used by the app yet; see "Moving the rest" in the plan.
 - `crates/radix-core` and `crates/radix-charts` must stay free of macOS-only dependencies so they build and test on Linux. `radix-charts` produces plain shapes and must not depend on a UI toolkit.
 - macOS-only code goes behind `#[cfg(target_os = "macos")]`. On Linux it can be type-checked with the Apple-target clippy commands, but not linked or run.

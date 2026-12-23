@@ -97,7 +97,7 @@ pub fn scan(target: &ScanTarget, options: &ScanOptions) -> Result<ScanOutput, Sc
                 progress_events += 1;
             }
             ScanProgressEvent::Warning(_) => warning_events += 1,
-            ScanProgressEvent::ExecutionMode(_) | ScanProgressEvent::Finished(_) => {}
+            ScanProgressEvent::Finished(_) => {}
         },
         || Ok(()),
     )?;

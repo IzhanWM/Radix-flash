@@ -2198,7 +2198,7 @@ fn service_compare_stops_when_cancellation_is_requested() {
 
 #[test]
 fn profile_reporter_receives_every_phase_once() {
-    // Not in Swift: checks the profile hook wiring for both strategies.
+    // Not in Swift: checks the profile hook wiring.
     use std::sync::{Arc, Mutex};
     for after_root in ["/root", "/other"] {
         let phases = Arc::new(Mutex::new(Vec::new()));
@@ -2214,21 +2214,7 @@ fn profile_reporter_receives_every_phase_once() {
         );
         service.compare(&before, &after, never).unwrap();
         let phases = phases.lock().unwrap();
-        let expected: Vec<ScanComparisonProfilePhase> = if after_root == "/root" {
-            ScanComparisonProfilePhase::ALL_CASES.to_vec()
-        } else {
-            ScanComparisonProfilePhase::ALL_CASES
-                .into_iter()
-                .filter(|phase| {
-                    !matches!(
-                        phase,
-                        ScanComparisonProfilePhase::InspectSharedNodes
-                            | ScanComparisonProfilePhase::HydrateAncestors
-                    )
-                })
-                .collect()
-        };
-        assert_eq!(*phases, expected, "{after_root}");
+        assert_eq!(*phases, ScanComparisonProfilePhase::ALL_CASES, "{after_root}");
     }
 }
 
@@ -2312,9 +2298,8 @@ fn projection_tracks_the_selected_kinds_and_current_comparison() {
 }
 
 #[test]
-fn large_snapshots_prepare_both_sides_in_parallel_with_the_same_result() {
-    // Not in Swift: 20,000 nodes is above the threshold for preparing both
-    // sides on two threads, so this covers the threaded path of both strategies.
+fn large_snapshots_are_matched_in_chunks() {
+    // Not in Swift: 20,000 nodes take more than one chunk of the matching.
     let make = |root_path: &str, grown: i64| {
         let files: Vec<FileNodeRecord> = (0..20_000i64)
             .map(|index| {

@@ -455,7 +455,8 @@ nonisolated struct ScanComparisonService: Sendable {
     func compare(before: ScanSnapshot, after: ScanSnapshot) async throws -> ScanComparison {
         try Task.checkCancellation()
         let matchingStartedAt = profileStart()
-        let match = try await ScanComparisonMatch(before: before.treeStore, after: after.treeStore)
+        let (beforeStore, afterStore) = try RustTree.storesToCompare(before.treeStore, after.treeStore)
+        let match = try await ScanComparisonMatch(before: beforeStore, after: afterStore)
         finishProfile(.prepareInputs, startedAt: matchingStartedAt)
 
         let sharedInspectionStartedAt = profileStart()
@@ -463,7 +464,6 @@ nonisolated struct ScanComparisonService: Sendable {
         var afterNodes: [String: FileNodeRecord] = [:]
         var allocatedSizes: (before: [String: Int64], after: [String: Int64]) = ([:], [:])
         var paths = PathPartition(added: [], removed: [], shared: [])
-        let (beforeStore, afterStore) = (before.treeStore, after.treeStore)
 
         for index in match.removed {
             try Task.checkCancellation()

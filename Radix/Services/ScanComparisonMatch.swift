@@ -20,12 +20,24 @@ nonisolated struct ScanComparisonMatch: Sendable {
     func afterAllocatedSize(at index: FileTreeNodeIndex) -> Int64 { afterSizes[Int(index.rawValue)] }
 
     init(before: FileTreeStore, after: FileTreeStore) async throws {
+        if let beforeTree = before.rustTree, let afterTree = after.rustTree {
+            self = try Self(beforeTree.differences(from: afterTree, cancellationCheck: { try Task.checkCancellation() }))
+            return
+        }
         let cancellation = ParallelCancellation()
         self = try await withTaskCancellationHandler {
             try Self(before: before, after: after, cancellation: cancellation)
         } onCancel: {
             cancellation.cancel()
         }
+    }
+
+    private init(_ differences: RustTree.Differences) {
+        removed = differences.removed
+        added = differences.added
+        resized = differences.resized
+        beforeSizes = differences.beforeSizes
+        afterSizes = differences.afterSizes
     }
 
     private init(before: FileTreeStore, after: FileTreeStore, cancellation: ParallelCancellation) throws {

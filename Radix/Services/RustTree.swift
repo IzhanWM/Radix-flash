@@ -18,7 +18,7 @@ nonisolated final class RustTree: @unchecked Sendable {
             UnsafeRawPointer?, UInt32, UnsafeMutablePointer<UnsafeRawPointer?>?
         ) -> Int
         fileprivate typealias Call = @convention(c) (
-            UnsafeRawPointer?, UInt32, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
+            UnsafeRawPointer?, UnsafeRawPointer?, UInt32, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
             @convention(c) (UnsafeMutableRawPointer?) -> Bool,
             @convention(c) (UnsafeMutableRawPointer?, Bool, UnsafePointer<UInt8>?, Int) -> Void
         ) -> Int32
@@ -52,6 +52,7 @@ nonisolated final class RustTree: @unchecked Sendable {
     /// `Operation` in `handle.rs`.
     private nonisolated enum Operation: UInt32 {
         case remove = 1, scope, subtree, copy, summaries, treemap, sunburst, search, dropSearchIndex
+        case compare, replace
     }
 
     private static let infoWords = 10
@@ -95,6 +96,9 @@ nonisolated final class RustTree: @unchecked Sendable {
     }
 
     deinit { functions.free(handle) }
+
+    /// For calls into the engine; only valid while this object lives.
+    var address: UnsafeRawPointer { UnsafeRawPointer(handle) }
 
     // MARK: - Reading
 
@@ -217,11 +221,22 @@ nonisolated final class RustTree: @unchecked Sendable {
         try newTree(.subtree, NodeID(nodeId: nodeID), cancellationCheck)
     }
 
+    /// This tree with `replacement` in place of one node, or `nil` when there is
+    /// no such node.
+    func replacingNode(
+        id nodeID: String, with replacement: RustTree, cancellationCheck: () throws -> Void
+    ) throws -> RustTree? {
+        try newTree(.replace, NodeID(nodeId: nodeID), other: replacement, cancellationCheck)
+    }
+
     private func newTree(
-        _ operation: Operation, _ request: some Encodable, _ cancellationCheck: () throws -> Void
+        _ operation: Operation,
+        _ request: some Encodable,
+        other: RustTree? = nil,
+        _ cancellationCheck: () throws -> Void
     ) throws -> RustTree? {
         var tree: RustTree?
-        try call(operation, JSONEncoder().encode(request), cancellationCheck) {
+        try call(operation, JSONEncoder().encode(request), other: other, cancellationCheck) {
             tree = RustTree(address: $0, target: target, functions: functions)
         }
         return tree
@@ -244,6 +259,65 @@ nonisolated final class RustTree: @unchecked Sendable {
             summaries = try RustScanTree.summaries(from: &reader)
         }
         return summaries
+    }
+
+    // MARK: - Comparing
+
+    /// What `ScanComparisonMatch` holds. Only the sizes of the nodes it lists
+    /// are filled in.
+    nonisolated struct Differences {
+        var removed: [FileTreeNodeIndex] = []
+        var added: [FileTreeNodeIndex] = []
+        var resized: [(before: FileTreeNodeIndex, after: FileTreeNodeIndex)] = []
+        var beforeSizes: [Int64]
+        var afterSizes: [Int64]
+    }
+
+    /// Compares this tree with one of a later scan.
+    func differences(from later: RustTree, cancellationCheck: () throws -> Void) throws -> Differences {
+        func node(from reader: inout RustScanTree.Reader, sizes: inout [Int64]) throws -> FileTreeNodeIndex {
+            let index: UInt32 = try reader.value()
+            let size: Int64 = try reader.value()
+            guard sizes.indices.contains(Int(index)) else { throw RustScanTree.MalformedTree() }
+            sizes[Int(index)] = size
+            return FileTreeNodeIndex(rawValue: index)
+        }
+        var differences = Differences(
+            beforeSizes: Array(repeating: 0, count: nodeIndexUpperBound),
+            afterSizes: Array(repeating: 0, count: later.nodeIndexUpperBound)
+        )
+        try call(.compare, Data(), other: later, cancellationCheck) {
+            var reader = RustScanTree.Reader($0)
+            let removedCount: UInt64 = try reader.value()
+            for _ in 0..<removedCount {
+                let index = try node(from: &reader, sizes: &differences.beforeSizes)
+                differences.removed.append(index)
+            }
+            let addedCount: UInt64 = try reader.value()
+            for _ in 0..<addedCount {
+                let index = try node(from: &reader, sizes: &differences.afterSizes)
+                differences.added.append(index)
+            }
+            let resizedCount: UInt64 = try reader.value()
+            for _ in 0..<resizedCount {
+                let before = try node(from: &reader, sizes: &differences.beforeSizes)
+                let after = try node(from: &reader, sizes: &differences.afterSizes)
+                differences.resized.append((before, after))
+            }
+        }
+        return differences
+    }
+
+    /// Both trees on the same side. A saved scan is still in Swift, and copying
+    /// the other tree there once beats reading it node by node.
+    static func storesToCompare(
+        _ before: FileTreeStore, _ after: FileTreeStore
+    ) throws -> (before: FileTreeStore, after: FileTreeStore) {
+        guard (before.rustTree == nil) != (after.rustTree == nil) else { return (before, after) }
+        func swiftStore(_ store: FileTreeStore) throws -> FileTreeStore {
+            try store.rustTree?.swiftCopy { try Task.checkCancellation() } ?? store
+        }
+        return (try swiftStore(before), try swiftStore(after))
     }
 
     // MARK: - Search
@@ -486,6 +560,7 @@ nonisolated final class RustTree: @unchecked Sendable {
     private func call(
         _ operation: Operation,
         _ request: Data,
+        other: RustTree? = nil,
         _ cancellationCheck: () throws -> Void,
         receive: (UnsafeRawBufferPointer) throws -> Void
     ) throws {
@@ -496,6 +571,7 @@ nonisolated final class RustTree: @unchecked Sendable {
                 let status = request.withUnsafeBytes { bytes in
                     functions.call(
                         handle,
+                        other?.address,
                         operation.rawValue,
                         bytes.bindMemory(to: UInt8.self).baseAddress,
                         bytes.count,
@@ -504,7 +580,7 @@ nonisolated final class RustTree: @unchecked Sendable {
                         receiveRustTreeOutput
                     )
                 }
-                withExtendedLifetime(context) {
+                withExtendedLifetime((context, other)) {
                     if let error = context.error {
                         result = .failure(error)
                     } else if status == 1 {

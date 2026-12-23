@@ -3,12 +3,14 @@
 //! (Swift `ScanComparisonService`, `ScanComparisonProjection` and
 //! `ScanComparisonQuery`).
 
+mod matching;
 mod model;
 mod paths;
 mod projection;
 mod query;
 mod service;
 
+pub use matching::{ScanComparisonMatch, SettledNode};
 pub use model::{
     ComparedSnapshotSummary, ScanComparison, ScanComparisonAggregateChange, ScanComparisonChangeKind,
     ScanComparisonConfidence, ScanComparisonCoverage, ScanComparisonCoverageIssue,

@@ -423,6 +423,27 @@ impl SubtreeSource {
     }
 }
 
+/// New contents for one folder in [`FileTreeStore::applying`].
+#[derive(Clone, Debug)]
+pub enum FolderUpdate {
+    /// The folder's record and its children, in any order.
+    Listing {
+        folder: FileNodeRecord,
+        children: Vec<FolderChild>,
+    },
+    /// A tree that takes the folder's place.
+    Subtree(FileTreeStore),
+}
+
+/// A child in a [`FolderUpdate::Listing`].
+#[derive(Clone, Debug)]
+pub enum FolderChild {
+    /// A node of the tree being updated, with everything below it.
+    Existing(NodeIndex),
+    Node(FileNodeRecord),
+    Subtree(FileTreeStore),
+}
+
 /// A directory repair produced by [`repaired_affected_directories`].
 struct DirectoryRepair {
     index: NodeIndex,
@@ -1448,67 +1469,6 @@ impl FileTreeStore {
         count
     }
 
-    /// Whether the subtree at `node_id` holds hard-link, clone or summary
-    /// claims that are new or changed relative to `baseline`.
-    ///
-    /// # Errors
-    /// Returns [`Cancelled`] when `check` does.
-    pub fn subtree_contains_shared_allocation_metadata(
-        &self,
-        node_id: &str,
-        baseline: Option<&Self>,
-        preserved_subtree_ids: &HashSet<String>,
-        mut check: impl FnMut() -> Result<(), Cancelled>,
-    ) -> Result<bool, Cancelled> {
-        let Some(root) = self.node_index(node_id) else {
-            return Ok(false);
-        };
-        let mut stack = vec![root];
-        let mut visited = 0usize;
-        while let Some(index) = stack.pop() {
-            every_256(visited, &mut check)?;
-            visited += 1;
-            let Some(node) = self.node(index) else { continue };
-            if node.is_directory {
-                if preserved_subtree_ids.contains(&node.id) {
-                    continue;
-                }
-                if let Some(summary) = self.summarized_allocations.get(&node.id) {
-                    let previous = baseline.and_then(|b| b.summarized_allocations.get(&node.id));
-                    let is_subset = previous.is_some_and(|previous| {
-                        summary
-                            .claims()
-                            .summarized_member_paths()
-                            .is_subset(previous.claims().summarized_member_paths())
-                    });
-                    if !is_subset {
-                        return Ok(true);
-                    }
-                }
-                stack.extend_from_slice(self.active_children(index));
-            } else if !node.is_symbolic_link
-                && !node.is_synthetic
-                && (node.clone_identity.is_some() || node.link_count > 1)
-            {
-                let unchanged = baseline
-                    .and_then(|b| b.node_by_id(&node.id))
-                    .is_some_and(|previous| {
-                        previous.file_identity == node.file_identity
-                            && previous.link_count == node.link_count
-                            && previous.clone_identity == node.clone_identity
-                            && previous.unduplicated_allocated_size == node.unduplicated_allocated_size
-                            && previous.data_allocated_size == node.data_allocated_size
-                            && previous.logical_size == node.logical_size
-                            && previous.last_modified == node.last_modified
-                    });
-                if !unchanged {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Visible node indices in preorder.
     #[must_use]
     pub fn indexed_node_indices(&self) -> &[NodeIndex] {
@@ -2250,105 +2210,174 @@ impl FileTreeStore {
             }
         }
 
-        let stores: Vec<&Self> = target_ids.iter().map(|id| &replacements[*id]).collect();
-        let mut removal_owner = vec![NO_PARENT; self.nodes.len()];
-        let mut removed_count = 0usize;
-        for (ordinal, &target) in target_indices.iter().enumerate() {
-            let mut stack = vec![target];
-            while let Some(index) = stack.pop() {
-                every_256(removed_count, check)?;
-                assert_eq!(removal_owner[index.as_usize()], NO_PARENT);
-                removal_owner[index.as_usize()] = raw_from(ordinal);
-                removed_count += 1;
-                stack.extend_from_slice(topology.children(index));
-            }
+        let updates = target_indices
+            .iter()
+            .zip(&target_ids)
+            .map(|(&index, id)| (index, FolderUpdate::Subtree(replacements[*id].clone())))
+            .collect();
+        self.applying(&updates, check).map(Some)
+    }
+
+    /// Applies many folder updates in one pass, including updates to folders
+    /// inside other updated folders, and assigns shared storage again across
+    /// the whole tree. The updates name nodes by their index in this tree.
+    ///
+    /// # Errors
+    /// [`StoreError::ReplacementIdCollision`] when the result would hold a
+    /// path twice, or [`StoreError::Cancelled`].
+    ///
+    /// # Panics
+    /// If this is a logical scope, whose folders are views of a larger tree.
+    pub fn applying(
+        &self,
+        updates: &HashMap<NodeIndex, FolderUpdate>,
+        mut check: impl FnMut() -> Result<(), Cancelled>,
+    ) -> Result<Self, StoreError> {
+        assert!(
+            self.scope.is_none(),
+            "Folder updates refer to the indices of a materialized tree."
+        );
+        if updates.is_empty() {
+            return Ok(self.clone());
+        }
+        let check: Check<'_> = &mut check;
+
+        #[derive(Clone, Copy)]
+        enum Source<'a> {
+            Node(&'a FileNodeRecord),
+            Tree(&'a FileTreeStore, NodeIndex),
+        }
+        let of_child = |child| match child {
+            &FolderChild::Existing(index) => Source::Tree(self, index),
+            FolderChild::Node(node) => Source::Node(node),
+            FolderChild::Subtree(store) => Source::Tree(store, store.active_root()),
+        };
+        let mut is_updated = NodeMembership::with_capacity(self.nodes.len());
+        for &index in updates.keys() {
+            is_updated.insert(index);
         }
 
-        let replacement_count: usize = stores.iter().map(|store| store.node_count()).sum();
-        let mut replacement_ids: HashSet<&str> = HashSet::with_capacity(replacement_count);
-        for (ordinal, store) in stores.iter().enumerate() {
-            for (offset, &index) in store.indexed_node_indices().iter().enumerate() {
-                every_256(offset, check)?;
-                let Some(node) = store.node(index) else { continue };
-                if !replacement_ids.insert(&node.id) {
-                    return Err(StoreError::ReplacementIdCollision(node.id.clone()));
-                }
-                if let Some(existing) = self.node_index(&node.id)
-                    && removal_owner[existing.as_usize()] != raw_from(ordinal)
-                {
-                    return Err(StoreError::ReplacementIdCollision(node.id.clone()));
-                }
-            }
-        }
-
-        let mut affected_membership = NodeMembership::with_capacity(self.nodes.len());
-        for &target in &target_indices {
-            let mut cursor = topology.parent(target);
-            while let Some(ancestor) = cursor {
-                check()?;
-                affected_membership.insert(ancestor);
-                cursor = topology.parent(ancestor);
-            }
-        }
-
-        let final_count = self.nodes.len() - removed_count + replacement_count;
-        let mut nodes = Vec::with_capacity(final_count);
+        let mut nodes: Vec<FileNodeRecord> = Vec::with_capacity(self.nodes.len());
+        let mut parents = Vec::with_capacity(self.nodes.len());
         let mut index_by_id =
-            NodeIdIndex::with_capacity_and_hasher(final_count, foldhash::fast::RandomState::default());
-        let mut parents = Vec::with_capacity(final_count);
-        let mut order = Vec::with_capacity(final_count);
-        let mut affected = Vec::new();
-        let mut replacement_roots = Vec::new();
+            NodeIdIndex::with_capacity_and_hasher(self.nodes.len(), foldhash::fast::RandomState::default());
+        let mut changed = Vec::new();
         let mut accumulator = AggregateStatsAccumulator::default();
         let mut allocations = Rebalancer::new();
-
-        // `None` is the baseline (this store); `Some(ordinal)` a replacement store.
-        let root_entry = match ordinal_by_index.get(&topology.root) {
-            Some(&ordinal) => (Some(ordinal), stores[ordinal].active_root(), NO_PARENT),
-            None => (None, topology.root, NO_PARENT),
-        };
-        let mut stack = vec![root_entry];
-        while let Some((source_ordinal, source_index, parent)) = stack.pop() {
+        let no_summaries = AllocationSummaries::new();
+        // A changed entry may no longer be in its place among its siblings.
+        let mut stack = vec![(Source::Tree(self, self.topology.root), NO_PARENT, false)];
+        while let Some((mut source, parent, mut is_changed)) = stack.pop() {
             every_256(nodes.len(), check)?;
-            let source = source_ordinal.map_or(self, |ordinal| stores[ordinal]);
-            let Some(node) = source.node(source_index) else {
-                continue;
-            };
-            let children = source.active_children(source_index);
             let index = index_from(nodes.len());
-            assert!(index_by_id.insert(node.id.clone(), index).is_none());
-            nodes.push(node.clone());
-            parents.push(parent);
-            order.push(index);
-            accumulator.include(node, !children.is_empty());
-            allocations.include(node, index, &source.summarized_allocations);
-
-            if source_ordinal.is_some() && source_index == source.active_root() {
-                replacement_roots.push(index);
-            } else if source_ordinal.is_none() && affected_membership.contains(source_index) {
-                affected.push(index);
-            }
-            for &child in children.iter().rev() {
-                match (source_ordinal, ordinal_by_index.get(&child)) {
-                    (None, Some(&ordinal)) => {
-                        stack.push((Some(ordinal), stores[ordinal].active_root(), index.raw()))
-                    }
-                    _ => stack.push((source_ordinal, child, index.raw())),
+            let mut listing = None;
+            if let Source::Tree(store, existing) = source
+                && std::ptr::eq(store, self)
+                && is_updated.contains(existing)
+                && let Some(update) = updates.get(&existing)
+            {
+                is_changed = true;
+                match update {
+                    FolderUpdate::Listing { folder, children } => listing = Some((folder, children)),
+                    FolderUpdate::Subtree(store) => source = Source::Tree(store, store.active_root()),
                 }
             }
+
+            let (node, child_count, summaries) = match (listing, source) {
+                (Some((folder, children)), _) => {
+                    stack.extend(
+                        children
+                            .iter()
+                            .rev()
+                            .map(|child| (of_child(child), index.raw(), true)),
+                    );
+                    (folder, children.len(), &no_summaries)
+                }
+                (None, Source::Node(node)) => (node, 0, &no_summaries),
+                (None, Source::Tree(store, source_index)) => {
+                    let Some(node) = store.node(source_index) else {
+                        continue;
+                    };
+                    let children = store.active_children(source_index);
+                    stack.extend(
+                        children
+                            .iter()
+                            .rev()
+                            .map(|&child| (Source::Tree(store, child), index.raw(), false)),
+                    );
+                    (node, children.len(), &store.summarized_allocations)
+                }
+            };
+            if index_by_id.insert(node.id.clone(), index).is_some() {
+                return Err(StoreError::ReplacementIdCollision(node.id.clone()));
+            }
+            nodes.push(node.clone());
+            parents.push(parent);
+            accumulator.include(node, child_count > 0);
+            allocations.include(node, index, summaries);
+            if is_changed {
+                changed.push(index);
+            }
         }
-        assert_eq!(nodes.len(), final_count);
-        let compacted = finalized_compacted_store(
+
+        let allocated_sizes =
+            allocations.allocated_size_replacements(|index| &nodes[index.as_usize()], &mut *check)?;
+        for (index, allocated_size) in allocated_sizes {
+            nodes[index.as_usize()].allocated_size = allocated_size;
+            changed.push(index);
+        }
+
+        // Every folder above a change needs its totals and child order again,
+        // and so does an updated folder itself, whose children were listed in
+        // disk order.
+        let mut is_affected = vec![false; nodes.len()];
+        for index in &changed {
+            let mut parent = parents[index.as_usize()];
+            while parent != NO_PARENT && !is_affected[parent as usize] {
+                is_affected[parent as usize] = true;
+                parent = parents[parent as usize];
+            }
+        }
+        let order: Vec<NodeIndex> = (0..nodes.len()).map(index_from).collect();
+        let affected: Vec<NodeIndex> = order
+            .iter()
+            .copied()
+            .filter(|index| is_affected[index.as_usize()])
+            .collect();
+        let mut updated = finalized_compacted_store(
             nodes,
             Some(index_by_id),
             parents,
             order,
             &affected,
-            &replacement_roots,
+            &changed,
             accumulator,
-            &mut *check,
+            check,
         )?;
-        Ok(Some(rebalanced_with(&allocations, compacted, check)?))
+        updated.summarized_allocations = allocations.into_summaries();
+        Ok(updated)
+    }
+
+    /// This tree with `replacement` in place of the node `node_id`, or `None`
+    /// if there is no such node.
+    ///
+    /// # Errors
+    /// As [`Self::applying`].
+    pub fn replacing_node(
+        &self,
+        node_id: &str,
+        replacement: &Self,
+        mut check: impl FnMut() -> Result<(), Cancelled>,
+    ) -> Result<Option<Self>, StoreError> {
+        let tree = self.materialized(&mut check)?;
+        let Some(index) = tree.node_index(node_id) else {
+            return Ok(None);
+        };
+        if node_id == tree.root_id {
+            return Ok(Some(replacement.clone()));
+        }
+        let updates = HashMap::from([(index, FolderUpdate::Subtree(replacement.clone()))]);
+        tree.applying(&updates, check).map(Some)
     }
 
     /// An independently mutable compact store for the visible scope.

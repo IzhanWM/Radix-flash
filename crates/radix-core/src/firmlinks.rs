@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-use crate::path::standardized_path;
+use crate::path::{remainder_below, standardized_path};
 
 /// One line of `/usr/share/firmlinks` (Swift `TrashSafetyPolicy.FirmlinkEntry`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +126,26 @@ fn startup_volume_path_pairs(entries: &[FirmlinkEntry]) -> Vec<(String, String)>
             data_volume_path(&entry.data_relative_path).map(|data| (entry.visible_path.clone(), data))
         })
         .collect()
+}
+
+/// Swift `TrashSafetyPolicy.isFirmlink(_:)`.
+#[must_use]
+pub fn is_firmlink(path: &str) -> bool {
+    system_entries().iter().any(|entry| entry.visible_path == path)
+}
+
+/// Swift `startupVolumePath(forDataVolumePath:)`: where a scan of `/` shows
+/// an item of the Data volume, or `None` for one it never reaches.
+/// `relative_path` starts below the root of that volume.
+#[must_use]
+pub fn startup_volume_path(relative_path: &str) -> Option<String> {
+    system_entries().iter().find_map(|entry| {
+        if relative_path == entry.data_relative_path {
+            return Some(entry.visible_path.clone());
+        }
+        remainder_below(relative_path, &entry.data_relative_path)
+            .map(|remainder| format!("{}/{remainder}", entry.visible_path))
+    })
 }
 
 /// Swift `TrashSafetyPolicy.alternateStartupVolumePath(for:)` with the

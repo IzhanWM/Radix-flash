@@ -126,15 +126,45 @@ fn record_clone_correction(
     }
 }
 
+/// How many paths of a hard-linked file are known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HardLinkPaths {
+    link_count: u64,
+    known_path_count: i64,
+}
+
+impl HardLinkPaths {
+    /// One known path of a file that has `link_count`.
+    #[must_use]
+    pub const fn one_of(link_count: u64) -> Self {
+        Self {
+            link_count,
+            known_path_count: 1,
+        }
+    }
+
+    /// Adds other known paths of the same file.
+    pub fn add(&mut self, other: Self) {
+        self.link_count = self.link_count.max(other.link_count);
+        self.known_path_count = self.known_path_count.saturating_add(other.known_path_count);
+    }
+
+    /// How many more paths the file has.
+    #[must_use]
+    pub fn missing_path_count(self) -> i64 {
+        i64::try_from(self.link_count)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(self.known_path_count)
+    }
+}
+
 /// Reduces shared-allocation claims to per-owner allocation corrections.
 #[derive(Debug, Clone, Default)]
 pub struct SharedAllocationOwnerAccumulator {
-    /// Paths of members hidden inside a package or auto-summary. Kept only in
-    /// those partials (never scan-wide): even a zero-byte hard link can grow
-    /// through a hidden alias after the scan.
-    summarized_member_paths: HashSet<String>,
-    /// The same members' claims, so another implementation can rebuild this
-    /// state from them (the Swift app, through `radix-ffi`).
+    /// Claims of members hidden inside a package or auto-summary. Kept only
+    /// in those partials (never scan-wide): even a zero-byte hard link can
+    /// grow through a hidden alias after the scan. The Swift app also rebuilds
+    /// this state from them, through `radix-ffi`.
     summarized_members: Vec<SharedAllocationClaim>,
     hard_link_winner_by_identity: HashMap<FileIdentity, SharedAllocationClaim>,
     standalone_clone_winner_by_identity: HashMap<CloneIdentity, CloneWinner>,
@@ -165,29 +195,49 @@ impl SharedAllocationOwnerAccumulator {
         self.hard_link_winner_by_identity.is_empty() && self.standalone_clone_winner_by_identity.is_empty()
     }
 
-    /// Paths of summarized members recorded with [`Self::record_summarized_member`].
-    #[must_use]
-    pub const fn summarized_member_paths(&self) -> &HashSet<String> {
-        &self.summarized_member_paths
-    }
-
     /// Claims of summarized members, in no particular order.
     #[must_use]
     pub fn summarized_members(&self) -> &[SharedAllocationClaim] {
         &self.summarized_members
     }
 
+    /// The known paths of each hard-linked file among the summarized members.
+    #[must_use]
+    pub fn summarized_hard_links(&self) -> HashMap<&FileIdentity, HardLinkPaths> {
+        let mut files: HashMap<&FileIdentity, HardLinkPaths> = HashMap::new();
+        for claim in &self.summarized_members {
+            if let Some(identity) = &claim.hard_link_identity {
+                files
+                    .entry(identity)
+                    .or_default()
+                    .add(HardLinkPaths::one_of(claim.link_count));
+            }
+        }
+        files
+    }
+
+    /// The clone groups with a member here.
+    #[must_use]
+    pub fn clone_identities(&self) -> HashSet<CloneIdentity> {
+        self.standalone_clone_winner_by_identity
+            .keys()
+            .copied()
+            .chain(
+                self.hard_link_winner_by_identity
+                    .values()
+                    .filter_map(|claim| claim.clone_identity),
+            )
+            .collect()
+    }
+
     /// Records a claim of an entry hidden inside a summarized directory.
     pub fn record_summarized_member(&mut self, claim: SharedAllocationClaim) {
-        self.summarized_member_paths.insert(claim.path.clone());
         self.summarized_members.push(claim.clone());
         self.record(claim);
     }
 
-    /// Merges a summary partial, including its summarized member paths.
+    /// Merges a summary partial, including its summarized members.
     pub fn merge_summary_partial(&mut self, other: &Self) {
-        self.summarized_member_paths
-            .extend(other.summarized_member_paths.iter().cloned());
         self.summarized_members
             .extend(other.summarized_members.iter().cloned());
         self.merge(other);
@@ -389,7 +439,7 @@ impl AllocationSummary {
         claims: SharedAllocationOwnerAccumulator,
         minimum_allocated_size: Option<i64>,
     ) -> Option<Self> {
-        if claims.summarized_member_paths.is_empty() {
+        if claims.summarized_members.is_empty() {
             return None;
         }
         Some(Self {

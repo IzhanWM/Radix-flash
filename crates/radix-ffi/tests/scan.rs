@@ -11,7 +11,7 @@ use radix_engine::handle::{
 use radix_engine::tree::{HAS_PATH, IS_DIRECTORY, MAGIC, WIDE_COLUMNS};
 use radix_engine::{
     ABI_VERSION, EventKind, Status, radix_engine_abi_version, radix_engine_cancellation_cancel,
-    radix_engine_cancellation_free, radix_engine_cancellation_new, radix_engine_scan,
+    radix_engine_cancellation_free, radix_engine_cancellation_new, radix_engine_rescan, radix_engine_scan,
 };
 
 struct TempDir(PathBuf);
@@ -71,6 +71,7 @@ fn run(request: &str, cancel: bool) -> (i32, Events) {
             radix_engine_cancellation_cancel(flag);
         }
         let status = radix_engine_scan(
+            std::ptr::null(),
             request.as_ptr(),
             request.len(),
             flag,
@@ -116,12 +117,22 @@ impl Handle {
     }
 
     fn call(&self, operation: Operation, request: &serde_json::Value) -> Option<Vec<u8>> {
+        self.call_with(None, operation, request)
+    }
+
+    fn call_with(
+        &self,
+        other: Option<&Self>,
+        operation: Operation,
+        request: &serde_json::Value,
+    ) -> Option<Vec<u8>> {
         let request = request.to_string();
         let mut output: Option<(bool, Vec<u8>)> = None;
         // SAFETY: everything passed is live for the call.
         let status = unsafe {
             radix_tree_call(
                 self.0,
+                other.map_or(std::ptr::null(), |other| other.0.cast_const()),
                 operation as u32,
                 request.as_ptr(),
                 request.len(),
@@ -320,6 +331,7 @@ fn a_failed_or_cancelled_operation_says_so() {
         unsafe {
             radix_tree_call(
                 tree.0,
+                std::ptr::null(),
                 Operation::Remove as u32,
                 b"{}".as_ptr(),
                 2,
@@ -332,4 +344,148 @@ fn a_failed_or_cancelled_operation_says_so() {
     assert_eq!(call(always), Status::Cancelled as i32);
     assert_eq!(call(never), Status::Failed as i32);
     assert!(output.is_some_and(|(is_failure, _)| is_failure));
+}
+
+/// Updates `baseline` and returns what came of it, and the new tree.
+fn rescanned(
+    baseline: &Handle,
+    contents: Option<&Handle>,
+    root: &TempDir,
+    update: &serde_json::Value,
+) -> (serde_json::Value, Option<Handle>) {
+    let mut request: serde_json::Value = serde_json::from_str(&request(root.0.to_str().unwrap())).unwrap();
+    request["warnings"] = serde_json::json!([]);
+    request["expandedDirectories"] = serde_json::json!({});
+    request["update"] = update.clone();
+    let request = request.to_string();
+    let mut events = Events::new();
+    // SAFETY: everything passed is live for the call.
+    let status = unsafe {
+        radix_engine_rescan(
+            baseline.0,
+            contents.map_or(std::ptr::null(), |contents| contents.0.cast_const()),
+            request.as_ptr(),
+            request.len(),
+            std::ptr::null(),
+            (&raw mut events).cast(),
+            collect,
+        )
+    };
+    assert_eq!(status, Status::Finished as i32, "{events:?}");
+    let tree = events
+        .iter()
+        .find(|(kind, _)| *kind == EventKind::Tree as u32)
+        .map(|(_, address)| Handle::new(address));
+    let (kind, outcome) = events.last().unwrap();
+    assert_eq!(*kind, EventKind::RescanOutcome as u32);
+    (serde_json::from_slice(outcome).unwrap(), tree)
+}
+
+#[test]
+fn a_rescan_reads_changed_folders_and_reports_differences() {
+    let root = TempDir::new();
+    let id = |path: &str| format!("{}{path}", root.0.display());
+    for folder in ["kept", "changed"] {
+        fs::create_dir(root.0.join(folder)).unwrap();
+        fs::write(root.0.join(folder).join("file.dat"), vec![1; 50_000]).unwrap();
+    }
+    let before = scanned(&root);
+    fs::remove_file(root.0.join("changed/file.dat")).unwrap();
+    fs::write(root.0.join("changed/new.dat"), vec![1; 90_000]).unwrap();
+
+    let far_future = 1e10;
+    let changes = |events: serde_json::Value| {
+        serde_json::json!({ "changes": {
+            "since": far_future, "events": events, "relistedFolders": [], "filesOpenForWriting": [],
+        }})
+    };
+    let created = 1 << 7;
+    let event = serde_json::json!([{ "path": id("/changed/new.dat"), "flags": created, "fileId": null }]);
+    let (outcome, after) = rescanned(&before, None, &root, &changes(event));
+    assert_eq!(outcome["kind"], "updated");
+    let after = after.unwrap();
+    assert_eq!(after.find(&id("/changed/file.dat")), NO_NODE);
+    assert_ne!(after.find(&id("/changed/new.dat")), NO_NODE);
+    // The same totals as those of a new scan.
+    assert_eq!(after.info()[3..9], scanned(&root).info()[3..9]);
+
+    let differences = before
+        .call_with(Some(&after), Operation::Compare, &serde_json::Value::Null)
+        .unwrap();
+    assert_eq!(u64_at(&differences, 0), 1);
+    assert_eq!(u32_at(&differences, 8), before.find(&id("/changed/file.dat")));
+    assert_eq!(u64_at(&differences, 20), 1);
+    assert_eq!(u32_at(&differences, 28), after.find(&id("/changed/new.dat")));
+
+    let (outcome, tree) = rescanned(&after, None, &root, &changes(serde_json::json!([])));
+    assert_eq!(outcome["kind"], "unchanged");
+    assert!(tree.is_none());
+
+    let dropped = serde_json::json!([{ "path": id(""), "flags": 1 << 2, "fileId": null }]);
+    let (outcome, _) = rescanned(&after, None, &root, &changes(dropped));
+    assert_eq!(outcome["reason"], "kernelDroppedEvents");
+}
+
+#[test]
+fn a_new_scan_of_a_folder_takes_its_place() {
+    let root = TempDir::new();
+    let id = |path: &str| format!("{}{path}", root.0.display());
+    fs::create_dir(root.0.join("folder")).unwrap();
+    fs::write(root.0.join("folder/old.dat"), vec![1; 50_000]).unwrap();
+    let tree = scanned(&root);
+    fs::rename(root.0.join("folder/old.dat"), root.0.join("folder/new.dat")).unwrap();
+    let folder = scanned(&root)
+        .call(
+            Operation::Subtree,
+            &serde_json::json!({ "nodeId": id("/folder") }),
+        )
+        .map(|address| Handle::new(&address))
+        .unwrap();
+
+    let update = serde_json::json!({ "folder": { "path": id("/folder"), "warnings": [] } });
+    let (outcome, updated) = rescanned(&tree, Some(&folder), &root, &update);
+    assert_eq!(outcome["kind"], "updated");
+    let replaced = tree
+        .call_with(
+            Some(&folder),
+            Operation::Replace,
+            &serde_json::json!({ "nodeId": id("/folder") }),
+        )
+        .map(|address| Handle::new(&address));
+    for tree in [updated.unwrap(), replaced.unwrap()] {
+        assert_eq!(tree.find(&id("/folder/old.dat")), NO_NODE);
+        assert_ne!(tree.find(&id("/folder/new.dat")), NO_NODE);
+    }
+    let missing = serde_json::json!({ "folder": { "path": id("/missing"), "warnings": [] } });
+    assert_eq!(
+        rescanned(&tree, Some(&folder), &root, &missing).0["kind"],
+        "missingFolder"
+    );
+    assert!(
+        tree.call_with(
+            Some(&folder),
+            Operation::Replace,
+            &serde_json::json!({ "nodeId": id("/missing") })
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn an_expanded_scan_names_the_folders_it_opened() {
+    let root = TempDir::new();
+    fs::create_dir(root.0.join("folder")).unwrap();
+    let path = root.0.to_str().unwrap();
+    let mut request: serde_json::Value = serde_json::from_str(&request(path)).unwrap();
+    request["expandsFully"] = true.into();
+    let (status, events) = run(&request.to_string(), false);
+    assert_eq!(status, Status::Finished as i32);
+    drop(Handle::new(&events[events.len() - 2].1));
+    let finished: serde_json::Value = serde_json::from_slice(&events.last().unwrap().1).unwrap();
+    assert!(
+        !finished["expandedDirectories"][path]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }

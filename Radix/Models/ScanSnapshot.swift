@@ -379,6 +379,11 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
         let updatedStore: FileTreeStore
         if targetID == treeStore.rootID {
             updatedStore = replacement
+        } else if let tree = treeStore.rustTree, let contents = replacement.rustTree {
+            guard let updated = try tree.replacingNode(
+                id: targetID, with: contents, cancellationCheck: cancellation.check
+            ) else { return nil }
+            updatedStore = try FileTreeStore(rustTree: updated)
         } else {
             let tree = try treeStore.materialized(cancellationCheck: cancellation.check)
             guard let index = tree.nodeIndex(id: targetID) else { return nil }

@@ -71,9 +71,7 @@ use radix_core::store::FileTreeStore;
 use radix_core::volume::{overlapping_allocated_bytes, reconciled_store};
 use radix_fs::FileSystem;
 
-pub use events::{
-    IncrementalRescanFallbackReason, ScanDirectoryMaterialization, ScanExecutionMode, ScanProgressEvent,
-};
+pub use events::{ScanDirectoryMaterialization, ScanProgressEvent};
 pub use volume::{default_mounted_file_systems, default_volume_file_system_type};
 
 use crate::ScanError;
@@ -287,6 +285,12 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
     pub fn with_profile_reporter(mut self, reporter: Option<ProfileReporter>) -> Self {
         self.profile_reporter = reporter;
         self
+    }
+
+    /// The mounted file systems, as scans of this engine see them.
+    #[must_use]
+    pub fn mounted_file_systems(&self) -> Vec<ScanMountedFileSystem> {
+        (self.mounted_file_systems)()
     }
 
     /// Swift `makeFileNode(url:metadata:)`.

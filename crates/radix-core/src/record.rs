@@ -187,6 +187,18 @@ impl FileIdentity {
         }
     }
 
+    /// The form that identities from different sources share where possible,
+    /// without supplementary metadata.
+    #[must_use]
+    pub fn comparable(&self) -> Self {
+        match self {
+            Self::FileSystem { device, inode, .. } => Self::file_system(*device, *inode),
+            Self::ResourceIdentifier { .. } => {
+                self.scan_file_system_identity().unwrap_or_else(|| self.clone())
+            }
+        }
+    }
+
     /// Whether this is a device and inode identity.
     #[must_use]
     pub const fn is_file_system_identity(&self) -> bool {

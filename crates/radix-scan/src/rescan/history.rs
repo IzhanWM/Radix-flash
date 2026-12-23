@@ -115,7 +115,7 @@ fn join(folder: &str, suffix: &str) -> String {
 }
 
 /// `kFSEventStreamEventFlagHistoryDone`: the end of the replayed events.
-const RAW_HISTORY_DONE: u32 = 0x10;
+pub(super) const RAW_HISTORY_DONE: u32 = 0x10;
 
 /// Gathers replayed events until their end marker. The first of success,
 /// timeout and cancellation wins; later events change nothing.

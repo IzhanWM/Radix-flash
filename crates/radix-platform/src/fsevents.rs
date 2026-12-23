@@ -4,7 +4,7 @@
 //! The few CoreServices, CoreFoundation and libdispatch functions it needs
 //! are declared here rather than pulled in as binding crates.
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -15,6 +15,7 @@ use std::time::Duration;
 use radix_core::Cancelled;
 use radix_scan::rescan::FileSystemEventRecord;
 use radix_scan::rescan::history::{Checkpoint, EventCollector, EventPaths, HistoryError};
+use radix_scan::rescan::watch::{WatchedEvent, WatchedFolder};
 
 mod ffi {
     use std::ffi::{c_char, c_void};
@@ -72,6 +73,15 @@ mod ffi {
             context: *const FSEventStreamContext,
             device: libc::dev_t,
             relative_paths: CFTypeRef,
+            since_when: u64,
+            latency: f64,
+            flags: u32,
+        ) -> FSEventStreamRef;
+        pub(super) fn FSEventStreamCreate(
+            allocator: CFTypeRef,
+            callback: Callback,
+            context: *const FSEventStreamContext,
+            paths: CFTypeRef,
             since_when: u64,
             latency: f64,
             flags: u32,
@@ -182,7 +192,32 @@ pub fn history(
         file_id_key: CfObject::string("fileID").ok_or(HistoryError::StreamCreationFailed)?,
     });
     // Dropping the stream stops it, whichever way the wait ends.
-    let _stream = EventStream::start(&collector, volume.device, &relative_path, since.event_id)?;
+    let paths = CfObject::string_array(&[&relative_path]).ok_or(HistoryError::StreamCreationFailed)?;
+    let _stream = EventStream::start(
+        &collector,
+        c"io.github.izhanwm.radixflash.fsevents.history",
+        |context| {
+            // SAFETY: `context` and `paths` are live for the call, which copies the
+            // context and retains the paths. The callback expects a `Collector`.
+            unsafe {
+                ffi::FSEventStreamCreateRelativeToDevice(
+                    ptr::null(),
+                    receive_events,
+                    context,
+                    volume.device,
+                    paths.0,
+                    since.event_id,
+                    LATENCY.as_secs_f64(),
+                    ffi::CREATE_FILE_EVENTS
+                        | ffi::CREATE_WATCH_ROOT
+                        | ffi::CREATE_NO_DEFER
+                        | ffi::CREATE_FULL_HISTORY
+                        | ffi::CREATE_USE_CF_TYPES
+                        | ffi::CREATE_USE_EXTENDED_DATA,
+                )
+            }
+        },
+    )?;
     collector.events.wait(TIMEOUT, check)
 }
 
@@ -337,16 +372,21 @@ impl CfObject {
         Self::new(unsafe { ffi::CFStringCreateWithBytes(ptr::null(), text.as_ptr(), length, ffi::UTF8, 0) })
     }
 
-    /// A one-element `CFArray` holding `text` as a `CFString`.
-    fn string_array(text: &str) -> Option<Self> {
-        let string = Self::string(text)?;
-        // SAFETY: `values` points at one live CFString, which the array
+    /// A `CFArray` of `CFString`s.
+    fn string_array(texts: &[&str]) -> Option<Self> {
+        let strings = texts
+            .iter()
+            .map(|text| Self::string(text))
+            .collect::<Option<Vec<_>>>()?;
+        let values: Vec<ffi::CFTypeRef> = strings.iter().map(|string| string.0).collect();
+        let count = isize::try_from(values.len()).ok()?;
+        // SAFETY: `values` holds `count` live CFStrings, which the array
         // retains through the standard callbacks.
         Self::new(unsafe {
             ffi::CFArrayCreate(
                 ptr::null(),
-                &raw const string.0,
-                1,
+                values.as_ptr(),
+                count,
                 &raw const ffi::TYPE_ARRAY_CALLBACKS,
             )
         })
@@ -394,56 +434,38 @@ impl Drop for CfObject {
 }
 
 /// A running stream and its queue (Swift `FSEventStreamLifetime`). The
-/// stream holds its own reference to the collector, so a callback still in
+/// stream holds its own reference to what its callback uses, so one still in
 /// flight when the stream stops keeps it alive.
 struct EventStream {
     stream: ffi::FSEventStreamRef,
     queue: ffi::DispatchQueue,
 }
 
+// SAFETY: any thread may stop and release a stream, which `Drop` does once.
+unsafe impl Send for EventStream {}
+// SAFETY: a shared reference allows nothing.
+unsafe impl Sync for EventStream {}
+
 impl EventStream {
-    fn start(
-        collector: &Arc<Collector>,
-        device: libc::dev_t,
-        relative_path: &str,
-        since: u64,
+    /// `create` gets the context that makes the stream hold `info` and must
+    /// pass it on to a callback for that type.
+    fn start<T: Send + Sync>(
+        info: &Arc<T>,
+        label: &CStr,
+        create: impl FnOnce(*const ffi::FSEventStreamContext) -> ffi::FSEventStreamRef,
     ) -> HistoryResult<Self> {
         let failed = HistoryError::StreamCreationFailed;
-        let Some(paths) = CfObject::string_array(relative_path) else {
-            return Err(failed);
-        };
         let context = ffi::FSEventStreamContext {
             version: 0,
-            info: Arc::as_ptr(collector).cast_mut().cast::<c_void>(),
-            retain: Some(retain_collector),
-            release: Some(release_collector),
+            info: Arc::as_ptr(info).cast_mut().cast::<c_void>(),
+            retain: Some(retain::<T>),
+            release: Some(release::<T>),
             copy_description: None,
         };
-        let flags = ffi::CREATE_FILE_EVENTS
-            | ffi::CREATE_WATCH_ROOT
-            | ffi::CREATE_NO_DEFER
-            | ffi::CREATE_FULL_HISTORY
-            | ffi::CREATE_USE_CF_TYPES
-            | ffi::CREATE_USE_EXTENDED_DATA;
-        // SAFETY: `context` and `paths` are live for the call, which copies
-        // the context and retains both the paths and, through
-        // `retain_collector`, the collector.
-        let stream = unsafe {
-            ffi::FSEventStreamCreateRelativeToDevice(
-                ptr::null(),
-                receive_events,
-                &raw const context,
-                device,
-                paths.0,
-                since,
-                LATENCY.as_secs_f64(),
-                flags,
-            )
-        };
+        let stream = create(&raw const context);
         if stream.is_null() {
             return Err(failed);
         }
-        let label = c"io.github.izhanwm.radixflash.fsevents.history";
         // SAFETY: the label is NUL-terminated; null attributes ask for a
         // serial queue.
         let queue = unsafe { ffi::dispatch_queue_create(label.as_ptr(), ptr::null()) };
@@ -477,16 +499,16 @@ impl Drop for EventStream {
     }
 }
 
-extern "C" fn retain_collector(info: *const c_void) -> *const c_void {
-    // SAFETY: `info` came from `Arc::as_ptr` of a collector that is alive,
-    // because whoever retains it holds a reference.
-    unsafe { Arc::increment_strong_count(info.cast::<Collector>()) };
+extern "C" fn retain<T>(info: *const c_void) -> *const c_void {
+    // SAFETY: `info` came from `Arc::as_ptr` of a `T` that is alive, because
+    // whoever retains it holds a reference.
+    unsafe { Arc::increment_strong_count(info.cast::<T>()) };
     info
 }
 
-extern "C" fn release_collector(info: *const c_void) {
-    // SAFETY: balances one `retain_collector`.
-    unsafe { Arc::decrement_strong_count(info.cast::<Collector>()) };
+extern "C" fn release<T>(info: *const c_void) {
+    // SAFETY: balances one `retain`.
+    unsafe { Arc::decrement_strong_count(info.cast::<T>()) };
 }
 
 extern "C" fn receive_events(
@@ -527,4 +549,85 @@ extern "C" fn receive_events(
         };
         (path.unwrap_or_default(), file_id, flags, event_id)
     }));
+}
+
+/// Receives the events of a watched folder on a thread of the system's.
+pub type Listener = Box<dyn Fn(Vec<WatchedEvent>) + Send + Sync>;
+
+struct Watcher {
+    folder: WatchedFolder,
+    listener: Listener,
+}
+
+/// Reports changes until it is dropped. One report may still arrive while
+/// that happens.
+pub struct FolderWatch(#[allow(dead_code)] EventStream);
+
+impl std::fmt::Debug for FolderWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FolderWatch")
+    }
+}
+
+/// Replays the events since `folder.since` and goes on with new ones, each
+/// batch at most `latency` late.
+///
+/// # Errors
+/// When the stream does not start.
+pub fn watch(folder: WatchedFolder, latency: Duration, listener: Listener) -> HistoryResult<FolderWatch> {
+    let paths = CfObject::string_array(&folder.paths_to_watch()).ok_or(HistoryError::StreamCreationFailed)?;
+    let since = folder.since;
+    let watcher = Arc::new(Watcher { folder, listener });
+    EventStream::start(
+        &watcher,
+        c"io.github.izhanwm.radixflash.fsevents.changes",
+        |context| {
+            // SAFETY: `context` and `paths` are live for the call, which copies the
+            // context and retains the paths. The callback expects a `Watcher`.
+            unsafe {
+                ffi::FSEventStreamCreate(
+                    ptr::null(),
+                    receive_changes,
+                    context,
+                    paths.0,
+                    since,
+                    latency.as_secs_f64(),
+                    ffi::CREATE_FILE_EVENTS | ffi::CREATE_WATCH_ROOT | ffi::CREATE_FULL_HISTORY,
+                )
+            }
+        },
+    )
+    .map(FolderWatch)
+}
+
+extern "C" fn receive_changes(
+    _stream: *const c_void,
+    info: *mut c_void,
+    event_count: usize,
+    event_paths: *mut c_void,
+    event_flags: *const u32,
+    event_ids: *const u64,
+) {
+    if info.is_null() || event_count == 0 {
+        return;
+    }
+    // SAFETY: the stream holds a reference to the watcher while its callback
+    // runs.
+    let watcher = unsafe { &*info.cast_const().cast::<Watcher>() };
+    let paths = event_paths.cast_const().cast::<*const c_char>();
+    let events = watcher.folder.events((0..event_count).map(|index| {
+        // SAFETY: without `UseCFTypes`, FSEvents passes three arrays of
+        // `event_count` elements, valid during the callback, and each path is
+        // NUL-terminated.
+        unsafe {
+            (
+                CStr::from_ptr(*paths.add(index)).to_string_lossy().into_owned(),
+                *event_flags.add(index),
+                *event_ids.add(index),
+            )
+        }
+    }));
+    if !events.is_empty() {
+        (watcher.listener)(events);
+    }
 }

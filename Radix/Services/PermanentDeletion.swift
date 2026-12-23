@@ -11,7 +11,7 @@ nonisolated enum PermanentDeletion {
 
     typealias VerifyCoveredMarks = @Sendable (_ matches: (FileNodeRecord, String) -> Bool) -> [FileNodeRecord]
 
-    private struct EntryChanged: LocalizedError {
+    struct EntryChanged: LocalizedError {
         var errorDescription: String? {
             String(localized: "An item moved or changed during deletion.")
         }
@@ -21,7 +21,7 @@ nonisolated enum PermanentDeletion {
         var errorDescription: String? { EntryChanged().errorDescription }
     }
 
-    private struct PartialDeletion: LocalizedError {
+    struct PartialDeletion: LocalizedError {
         let path: String
         let cause: any Error
 
@@ -34,8 +34,8 @@ nonisolated enum PermanentDeletion {
     /// A status-change time as a volume recorded it. A network server stamps
     /// these with its own clock, so they are compared only with each other.
     nonisolated struct StatusTime: Comparable, Sendable {
-        private let seconds: Int
-        private let nanoseconds: Int
+        let seconds: Int
+        let nanoseconds: Int
 
         init(_ time: timespec) {
             seconds = time.tv_sec
@@ -94,6 +94,8 @@ nonisolated enum PermanentDeletion {
         }
 
         private var removalTimes: [File: StatusTime] = [:]
+        /// The same for deletions in Rust.
+        fileprivate let rustChanges = RustScanEngine.shared?.deletion.newChanges()
 
         fileprivate func changed(_ status: stat, after limit: StatusTime) -> Bool {
             let time = StatusTime(status.st_ctimespec)
@@ -141,6 +143,12 @@ nonisolated enum PermanentDeletion {
         guard let parentPath = parentURL.withUnsafeFileSystemRepresentation({ path in
             path.map { Array(UnsafeBufferPointer(start: $0, count: strlen($0) + 1)) }
         }) else { throw FileActionError.unsupported }
+        if let deletion = RustScanEngine.shared?.deletion, let changes = changeCheck.rustChanges {
+            return try deletion.remove(
+                node, at: confirmedURL, folder: parentPath, scanned: scanned, birthTime: birthTime, policy: policy,
+                unchangedAfter: limit, changes: changes, verifiedCoveredMarks: verifiedCoveredMarks
+            )
+        }
         let parent = open(parentPath, directoryFlags | O_NOFOLLOW_ANY)
         guard parent != -1 else { throw posixError(errno, path: confirmedURL.path) }
         defer { close(parent) }
@@ -203,6 +211,9 @@ nonisolated enum PermanentDeletion {
         guard let parentPath = url.deletingLastPathComponent().withUnsafeFileSystemRepresentation({ path in
             path.map { Array(UnsafeBufferPointer(start: $0, count: strlen($0) + 1)) }
         }) else { throw FileActionError.unsupported }
+        if let deletion = RustScanEngine.shared?.deletion {
+            return try deletion.inspect(folder: parentPath, name: leaf, url: url)
+        }
         let parent = open(parentPath, directoryFlags | O_NOFOLLOW_ANY)
         guard parent != -1 else { throw posixError(errno, path: url.path) }
         defer { close(parent) }
@@ -530,7 +541,7 @@ nonisolated enum PermanentDeletion {
         }
     }
 
-    private static func posixError(_ code: Int32, path: String? = nil) -> NSError {
+    static func posixError(_ code: Int32, path: String? = nil) -> NSError {
         NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: path.map { [NSFilePathErrorKey: $0] })
     }
 }

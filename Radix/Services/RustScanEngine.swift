@@ -7,7 +7,7 @@ import OSLog
 /// Swift engine, so the rest of the app never needs to know which one ran.
 nonisolated final class RustScanEngine: @unchecked Sendable {
     /// Must match `ABI_VERSION` in `crates/radix-ffi/src/lib.rs`.
-    private static let abiVersion: UInt32 = 4
+    private static let abiVersion: UInt32 = 5
     private static let libraryName = "libradix_engine.dylib"
     private static let logger = Logger(subsystem: "com.colinkim.Radix", category: "RustScanEngine")
 
@@ -48,6 +48,9 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
     let importArchive: RequestFunction
     let previewArchive: RequestFunction
     let treeFunctions: RustTree.Functions
+    let deletion: RustDeletion
+    private let startWatch: RustWatch.StartFunction
+    private let stopWatch: RustWatch.StopFunction
 
     private init?(library: UnsafeMutableRawPointer) {
         guard let version = dlsym(library, "radix_engine_abi_version"),
@@ -61,6 +64,9 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
               let exportArchive = dlsym(library, "radix_archive_export"),
               let importArchive = dlsym(library, "radix_archive_import"),
               let previewArchive = dlsym(library, "radix_archive_preview"),
+              let startWatch = dlsym(library, "radix_watch_start"),
+              let stopWatch = dlsym(library, "radix_watch_stop"),
+              let deletion = RustDeletion(library: library),
               let treeFunctions = RustTree.Functions(library: library) else { return nil }
         self.newCancellation = unsafeBitCast(newCancellation, to: NewCancellationFunction.self)
         self.cancelCancellation = unsafeBitCast(cancelCancellation, to: CancellationFunction.self)
@@ -71,6 +77,9 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         self.exportArchive = unsafeBitCast(exportArchive, to: TreeRequestFunction.self)
         self.importArchive = unsafeBitCast(importArchive, to: RequestFunction.self)
         self.previewArchive = unsafeBitCast(previewArchive, to: RequestFunction.self)
+        self.startWatch = unsafeBitCast(startWatch, to: RustWatch.StartFunction.self)
+        self.stopWatch = unsafeBitCast(stopWatch, to: RustWatch.StopFunction.self)
+        self.deletion = deletion
         self.treeFunctions = treeFunctions
     }
 
@@ -255,6 +264,13 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         }
     }
 
+    /// Puts what changes in the folder from now on in `buffer`.
+    func watch(
+        _ url: URL, since eventID: UInt64, latency: TimeInterval, into buffer: FSEventChangeBuffer
+    ) -> RustWatch? {
+        RustWatch(url, since: eventID, latency: latency, into: buffer, start: startWatch, stop: stopWatch)
+    }
+
     /// The current position in the change log of the volume that holds `url`.
     func checkpoint(for url: URL) throws -> ScanIncrementalCheckpoint {
         let answer = RustAnswer()
@@ -292,11 +308,11 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
 }
 
 /// The result of a call that has only one.
-private nonisolated final class RustAnswer {
+nonisolated final class RustAnswer {
     var data = Data()
 }
 
-private nonisolated func receiveRustAnswer(
+nonisolated func receiveRustAnswer(
     context: UnsafeMutableRawPointer?, isFailure: Bool, bytes: UnsafePointer<UInt8>?, count: Int
 ) {
     guard let context else { return }

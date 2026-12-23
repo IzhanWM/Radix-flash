@@ -9,17 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+libc.workspace = true
 radix-core.workspace = true
 radix-scan.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc.workspace = true
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSError", "NSData", "NSDate", "NSValue", "NSProcessInfo", "NSObject", "NSFormatter", "NSByteCountFormatter", "NSDateFormatter", "NSNumberFormatter", "NSFileManager"] }
 
 [dev-dependencies]
 radix-fs.workspace = true
-libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSDictionary"] }

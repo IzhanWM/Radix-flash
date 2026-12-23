@@ -13,6 +13,8 @@
 //!   way.
 //! - [`radix_engine_checkpoint`] — the current position in the change log.
 //! - `radix_archive_*` — saves and opens scans; see [`archive`].
+//! - `radix_deletion_*` — deletes confirmed items; see [`deletion`].
+//! - `radix_watch_*` — reports changes in a folder; see [`mod@watch`].
 //! - `radix_tree_*` — a finished scan's tree stays in Rust, and the app reads
 //!   and changes it through a handle; see [`handle`].
 //!
@@ -20,9 +22,11 @@
 
 pub mod archive;
 pub mod comparison;
+pub mod deletion;
 pub mod handle;
 pub mod message;
 pub mod tree;
+pub mod watch;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -48,7 +52,7 @@ use crate::message::{
 };
 
 /// Bumped whenever a function, a message or the tree layout changes.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// What an event callback carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

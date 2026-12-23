@@ -50,6 +50,11 @@ nonisolated struct DarwinFileSystemChangeWatcher: FileSystemChangeWatching {
                 targetURL: targetURL,
                 sinceEventID: checkpoint?.eventID ?? currentEventID
             )
+            if let watch = RustScanEngine.shared?.watch(
+                targetURL, since: checkpoint?.eventID ?? currentEventID, latency: latency, into: buffer
+            ) {
+                return watch.changes(from: buffer)
+            }
             // The startup disk's visible hierarchy crosses the sealed System
             // and firmlinked Data volumes. Host streams report absolute paths.
             let paths = Self.pathsToWatch(for: targetURL) as CFArray

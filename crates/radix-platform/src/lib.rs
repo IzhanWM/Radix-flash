@@ -31,6 +31,7 @@ use radix_scan::policy::SystemConditions;
 use radix_scan::rescan::{
     FileSystemEventRecord,
     history::{Checkpoint, HistoryError},
+    watch::{WatchedEvent, WatchedFolder},
 };
 
 mod reveal;
@@ -39,6 +40,7 @@ mod trash;
 pub use reveal::{exists, reveal};
 pub use trash::move_to_trash;
 
+pub mod deletion;
 #[cfg(target_os = "macos")]
 mod formatting;
 #[cfg(target_os = "macos")]
@@ -52,7 +54,7 @@ mod open_files;
 #[cfg(target_os = "macos")]
 pub use formatting::FoundationFormatting;
 #[cfg(target_os = "macos")]
-pub use fsevents::{checkpoint, history};
+pub use fsevents::{FolderWatch, checkpoint, history, watch};
 #[cfg(target_os = "macos")]
 pub use open_files::files_open_for_writing;
 
@@ -77,6 +79,24 @@ pub fn history(
     _check: &dyn Fn() -> Result<(), Cancelled>,
 ) -> Result<Vec<FileSystemEventRecord>, HistoryError> {
     Err(HistoryError::EventIdUnavailable)
+}
+
+/// Only macOS reports changes.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub struct FolderWatch(std::convert::Infallible);
+
+/// Only macOS reports changes.
+///
+/// # Errors
+/// Always.
+#[cfg(not(target_os = "macos"))]
+pub fn watch(
+    _folder: WatchedFolder,
+    _latency: std::time::Duration,
+    _listener: Box<dyn Fn(Vec<WatchedEvent>) + Send + Sync>,
+) -> Result<FolderWatch, HistoryError> {
+    Err(HistoryError::StreamCreationFailed)
 }
 
 /// Unknown here.

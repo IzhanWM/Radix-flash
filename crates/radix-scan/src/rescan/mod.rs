@@ -9,6 +9,7 @@ mod events;
 mod files;
 pub mod history;
 mod shared_files;
+pub mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

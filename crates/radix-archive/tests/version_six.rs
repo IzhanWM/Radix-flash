@@ -390,3 +390,19 @@ fn import_progress_never_moves_backwards() {
     assert!(counts.is_sorted());
     assert_eq!(counts.last(), Some(&50_001));
 }
+
+/// Swift's `URL.path` may spell an accent differently from the node's ID.
+#[test]
+fn ids_and_paths_may_spell_accents_differently() {
+    let dir = TempDir::new();
+    let (id, path) = ("/scan/r\u{e9}sum\u{e9}", "/scan/re\u{301}sume\u{301}");
+    let node = FileNodeRecord::new(RecordSpec {
+        path: path.to_owned(),
+        ..file_spec(id)
+    });
+    export(&flat_snapshot(vec![node]), &dir.archive());
+    let imported = import(&dir.archive()).unwrap();
+    let node = imported.tree_store.node_by_id(id).unwrap();
+    assert_eq!((node.id.as_str(), node.path.as_str()), (id, path));
+    assert!(imported.tree_store.node_by_id(path).is_some());
+}

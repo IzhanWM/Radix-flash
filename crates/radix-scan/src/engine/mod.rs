@@ -293,6 +293,25 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         (self.mounted_file_systems)()
     }
 
+    /// The exclusion matcher of a scan: the options' patterns, rooted at the
+    /// options' exclusion root or else the target, with the case policy of
+    /// that folder's volume.
+    pub(crate) fn exclusion_matcher(
+        &self,
+        options: &ScanOptions,
+        target_path: &str,
+    ) -> Arc<ScanExclusionMatcher> {
+        let root = options.exclusion_root_path.as_deref().unwrap_or(target_path);
+        let is_case_sensitive = self
+            .fs
+            .is_case_sensitive(&ScanExclusionMatcher::normalized_root_path(root));
+        Arc::new(ScanExclusionMatcher::new(
+            &options.exclusion_patterns,
+            root,
+            is_case_sensitive,
+        ))
+    }
+
     /// Swift `makeFileNode(url:metadata:)`.
     #[must_use]
     pub fn make_file_node(path: &str, metadata: &NodeMetadata) -> FileNodeRecord {
@@ -418,7 +437,7 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
         if !should_traverse_directory(&directory_metadata, options) {
             return Err(ScanError::MissingRootNode.into());
         }
-        let exclusion_matcher = exclusion_matcher(options, &scan_target.path);
+        let exclusion_matcher = self.exclusion_matcher(options, &scan_target.path);
         let descriptor_pool = ScanDirectoryDescriptorPool::new(self.max_open_descriptor_count);
         let ctx = ListingContext {
             fs: &self.fs,
@@ -465,7 +484,7 @@ impl<F: FileSystem + 'static> ScanEngine<F> {
     ) -> Result<ScanSnapshot, ScanError> {
         let started_at = radix_core::snapshot::now();
         let behavior = ScanBehavior::scanning(behavior_target);
-        let exclusion_matcher = exclusion_matcher(options, &target.path);
+        let exclusion_matcher = self.exclusion_matcher(options, &target.path);
         let (baseline, mut expanded_identities) = match materialization {
             ScanDirectoryMaterialization::Automatic => (None, None),
             ScanDirectoryMaterialization::ExpandFully => (None, Some(HashSet::new())),
@@ -685,16 +704,6 @@ struct ScanDirectoryOutcome {
     store: FileTreeStore,
     metrics: ScanMetrics,
     warnings: Vec<radix_core::record::ScanWarning>,
-}
-
-/// The scan's exclusion matcher: the options' patterns, rooted at the
-/// options' exclusion root or else the target.
-fn exclusion_matcher(options: &ScanOptions, target_path: &str) -> Arc<ScanExclusionMatcher> {
-    Arc::new(ScanExclusionMatcher::new(
-        &options.exclusion_patterns,
-        options.exclusion_root_path.as_deref().unwrap_or(target_path),
-        None,
-    ))
 }
 
 /// The events of a scan running on a background thread (Swift's

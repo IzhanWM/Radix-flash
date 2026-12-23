@@ -19,6 +19,7 @@ use radix_core::store::{ChildSpan, FileTreeStore, NodeIdIndex};
 use sha2::{Digest, Sha256};
 
 use crate::error::ScanArchiveError;
+use crate::models::swift_eq;
 use crate::section::{SectionStreamError, checksum_of, checksum_text, io_description};
 use crate::service::{
     Operation, ScanArchiveImportProfilePhase as Phase, ScanArchiveProgress, ScanArchiveProgressPhase,
@@ -651,7 +652,7 @@ impl<'a> Tree<'a> {
                 return Err(ScanArchiveError::Nodes("node has empty ID".to_owned()));
             }
             if frame.flags[position] & flags::IS_SYNTHETIC == 0 {
-                if id != path {
+                if !swift_eq(id, path) {
                     return Err(ScanArchiveError::Nodes(format!(
                         "node {id} path does not match ID"
                     )));

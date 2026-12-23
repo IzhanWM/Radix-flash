@@ -194,4 +194,10 @@ pub trait FileSystem: Send + Sync {
     /// # Errors
     /// The `statfs` error.
     fn volume_capacity(&self, path: &str) -> io::Result<VolumeCapacity>;
+
+    /// Whether names on the volume holding `path` are case-sensitive, or
+    /// `None` if that is unknown.
+    fn is_case_sensitive(&self, _path: &str) -> Option<bool> {
+        None
+    }
 }

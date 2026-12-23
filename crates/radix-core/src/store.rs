@@ -23,6 +23,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::cancel::Cancelled;
 use crate::collation::display_order;
 use crate::record::{ChildTotals, FileNodeRecord, RecordSpec};
@@ -1320,10 +1322,19 @@ impl FileTreeStore {
         }
     }
 
-    /// The visible node index for `id`.
+    /// The visible node index for `id`. As in Swift, `id` may spell accents
+    /// differently from the node: precomposed or decomposed.
     #[must_use]
     pub fn node_index(&self, id: &str) -> Option<NodeIndex> {
-        let index = *self.topology.index_by_id.get(id)?;
+        let index_by_id = &self.topology.index_by_id;
+        let index = *index_by_id.get(id).or_else(|| {
+            if id.is_ascii() {
+                return None;
+            }
+            index_by_id
+                .get(&id.nfc().collect::<String>())
+                .or_else(|| index_by_id.get(&id.nfd().collect::<String>()))
+        })?;
         match &self.scope {
             Some(scope) if !scope.membership.contains(index) => None,
             _ => Some(index),

@@ -393,8 +393,9 @@ fn a_rescan_reads_changed_folders_and_reports_differences() {
         fs::write(root.0.join(folder).join("file.dat"), vec![1; 50_000]).unwrap();
     }
     let before = scanned(&root);
-    fs::remove_file(root.0.join("changed/file.dat")).unwrap();
+    // In this order, no file system can reuse the inode, which would be a move.
     fs::write(root.0.join("changed/new.dat"), vec![1; 90_000]).unwrap();
+    fs::remove_file(root.0.join("changed/file.dat")).unwrap();
 
     let far_future = 1e10;
     let changes = |events: serde_json::Value| {

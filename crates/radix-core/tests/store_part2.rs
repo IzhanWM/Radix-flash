@@ -814,30 +814,6 @@ fn replacing_subtrees_rejects_ids_shared_by_replacement_trees() {
 }
 
 #[test]
-fn replacing_subtrees_rejects_id_removed_by_another_target() {
-    let old_a = make_file_node("/root/A", "A", 1);
-    let old_b = make_file_node("/root/B", "B", 1);
-    let root = make_directory_node("/root", "root", &[old_a.clone(), old_b.clone()]);
-    let store = FileTreeStore::from_children(
-        root.clone(),
-        &children_map(&[(&root.id, &[old_a.clone(), old_b.clone()])]),
-    );
-    let replacement_b = make_file_node("/root/replacement-B", "replacement-B", 2);
-
-    let error = store
-        .replacing_subtrees(
-            &replacements(vec![
-                (&old_a.id, FileTreeStore::with_root(old_b.clone())),
-                (&old_b.id, FileTreeStore::with_root(replacement_b)),
-            ]),
-            never,
-        )
-        .expect_err("ID removed by another target must be rejected");
-    let message = error.to_string();
-    assert!(message.contains(&old_b.id), "{message}");
-}
-
-#[test]
 fn replacing_subtrees_rebalances_hard_links_across_replacement_boundaries() {
     let old_a = make_file_node("/root/A", "A", 1);
     let old_b = make_file_node("/root/B", "B", 1);

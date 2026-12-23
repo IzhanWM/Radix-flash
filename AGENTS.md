@@ -27,8 +27,8 @@ The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`.
     cargo xtask mac-app --open                           # Radix Flash: the SwiftUI app with the Rust engine (macOS, Xcode 27)
 
 - `crates/radix-ffi` is the library the SwiftUI app loads. Changing a function, a message or the tree layout there means changing `RustScanEngine.swift` or `RustScanTree.swift` and both ABI version numbers.
-- `crates/radix-app` (egui) is retired: don't add features to it.
-- `crates/radix-core` and `crates/radix-charts` must stay free of macOS-only dependencies so they build and test on Linux. `radix-charts` produces plain shapes and must not depend on egui.
+- `crates/radix-charts` and `crates/radix-archive` are not used by the app; the plan says when they would be.
+- `crates/radix-core` and `crates/radix-charts` must stay free of macOS-only dependencies so they build and test on Linux. `radix-charts` produces plain shapes and must not depend on a UI toolkit.
 - macOS-only code goes behind `#[cfg(target_os = "macos")]`. On Linux it can be type-checked with the Apple-target clippy commands, but not linked or run.
 - Per-CPU tuning (`x86-64-v3` for Intel, `apple-m1` for Apple silicon) is set in `.cargo/config.toml`; do not override it in code.
 - `radix-cli scan` runs the real engine (`radix-scan`, `engine: "radix-scan"`) on the POSIX backend on Linux and the `getattrlistbulk` backend on macOS. Parity with Swift fingerprints is only checked on a Mac (`cargo xtask bench --require-parity`).

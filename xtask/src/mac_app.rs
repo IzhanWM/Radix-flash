@@ -8,11 +8,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 
-use crate::bundle::{APP_NAME, Arch, BUNDLE_ID, run_command};
-
+const APP_NAME: &str = "Radix Flash";
+const BUNDLE_ID: &str = "io.github.izhanwm.radixflash";
+const APPLE_SILICON: &str = "aarch64-apple-darwin";
+const INTEL: &str = "x86_64-apple-darwin";
 const LIBRARY: &str = "libradix_engine.dylib";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Arch {
+    /// Apple silicon and Intel in one binary.
+    Universal,
+    /// Apple silicon only.
+    Arm64,
+    /// Intel only.
+    X86_64,
+}
+
+impl Arch {
+    pub const fn targets(self) -> &'static [&'static str] {
+        match self {
+            Self::Universal => &[APPLE_SILICON, INTEL],
+            Self::Arm64 => &[APPLE_SILICON],
+            Self::X86_64 => &[INTEL],
+        }
+    }
+}
 
 /// This Mac's CPU.
 pub const NATIVE: Arch = if cfg!(target_arch = "aarch64") {
@@ -68,6 +90,15 @@ pub fn run(args: &MacAppArgs) -> Result<(), String> {
         run_command(Command::new("open").arg(&app), "open")?;
     }
     Ok(())
+}
+
+pub fn run_command(command: &mut Command, what: &str) -> Result<(), String> {
+    let status = command.status().map_err(|error| format!("{what}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{what} failed ({status})"))
+    }
 }
 
 /// Builds the engine for each target and joins the results.

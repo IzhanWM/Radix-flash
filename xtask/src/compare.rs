@@ -14,8 +14,7 @@ use std::time::Duration;
 use clap::Args;
 
 use crate::bench::{median, run_logged};
-use crate::bundle::run_command;
-use crate::mac_app::{NATIVE, build_engine};
+use crate::mac_app::{NATIVE, build_engine, run_command};
 
 const TEST: &str = "ScanBenchmarkTests/testRealWorldScanBenchmark";
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);

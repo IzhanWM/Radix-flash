@@ -39,12 +39,6 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
-      - name: Install GUI build libraries
-        run: >-
-          sudo apt-get update &&
-          sudo apt-get install -y --no-install-recommends
-          libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev
-          libxi-dev libvulkan-dev libfontconfig1-dev
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
@@ -58,7 +52,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings
 
   macos:
-    name: macOS Apple silicon (lint, tests, app)
+    name: macOS Apple silicon (lint, tests, engine)
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -77,31 +71,8 @@ jobs:
         env:
           # Also mount RAM disks for the volume-boundary tests.
           RADIX_MOUNT_TESTS: "1"
-      # Pushes build only the native arm64 app; the universal bundle (a
-      # second, x86_64 build) runs when the workflow is started by hand.
-      - name: Build the app (arm64)
-        if: github.event_name != 'workflow_dispatch'
-        run: cargo build --release -p radix-app
-      - name: Build universal app bundle
-        if: github.event_name == 'workflow_dispatch'
-        run: cargo xtask bundle
-      - name: Check both slices are present
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          archs="$(lipo -archs "target/bundle/Radix Flash.app/Contents/MacOS/radix-flash")"
-          echo "architectures: $archs"
-          case "$archs" in *arm64*) ;; *) echo "missing arm64 slice"; exit 1 ;; esac
-          case "$archs" in *x86_64*) ;; *) echo "missing x86_64 slice"; exit 1 ;; esac
-          codesign --verify --strict "target/bundle/Radix Flash.app"
-      - name: Zip app bundle
-        if: github.event_name == 'workflow_dispatch'
-        run: ditto -c -k --keepParent "target/bundle/Radix Flash.app" target/bundle/RadixFlash.zip
-      - uses: actions/upload-artifact@v7
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: radix-flash-app
-          path: target/bundle/RadixFlash.zip
-          retention-days: 14
+      - name: Build the engine library
+        run: cargo build --release -p radix-ffi
 
   macos-intel:
     name: macOS Intel (tests)

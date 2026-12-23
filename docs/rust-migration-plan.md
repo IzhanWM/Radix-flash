@@ -5,7 +5,7 @@ Status: decisions made, ready to start M0 · Scope: full rewrite of the macOS ap
 
 ## Change of direction (2026-12-22)
 
-**The interface is Radix's SwiftUI app, with the Rust engine underneath.** The user chose this over an AppKit interface in Rust and over restyling egui, because Radix Flash is macOS first and has to match the original interface. This replaces every decision below that says egui, "full rewrite", or that the Swift code is deleted at cutover (M8). `crates/radix-app` stays in the tree for now but is retired.
+**The interface is Radix's SwiftUI app, with the Rust engine underneath.** The user chose this over an AppKit interface in Rust and over restyling egui, because Radix Flash is macOS first and has to match the original interface. This replaces every decision below that says egui, "full rewrite", or that the Swift code is deleted at cutover (M8). The egui app (`crates/radix-app`) and `cargo xtask bundle` were removed on 2026-12-23; commit `f9976e1` is the last one with them, and the M6 notes below describe them.
 
 How it works:
 - `crates/radix-ffi` builds `libradix_engine.dylib`: one blocking scan call, a cancellation flag, JSON events, and the finished tree as one binary block (`tree.rs`).

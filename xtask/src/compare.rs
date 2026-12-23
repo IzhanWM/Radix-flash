@@ -56,7 +56,9 @@ pub fn run(args: &CompareArgs) -> Result<(), String> {
     };
     run_command(swift("build").arg("--build-tests"), "swift build")?;
 
-    let logs = root.join("target/compare");
+    // Not in the project: it may be inside the folder being scanned, and a log
+    // written between two scans would make their results differ.
+    let logs = std::env::temp_dir().join(format!("radix-compare-{}", std::process::id()));
     fs::create_dir_all(&logs).map_err(|error| error.to_string())?;
     let mut seconds: HashMap<&str, Vec<f64>> = HashMap::new();
     let mut results: HashMap<&str, HashMap<String, String>> = HashMap::new();
@@ -109,6 +111,9 @@ pub fn run(args: &CompareArgs) -> Result<(), String> {
     if differences.is_empty() {
         println!("Results: identical");
     } else {
+        if root.starts_with(&folder) {
+            println!("Note: this project is inside the folder, and running the test changes files in it.");
+        }
         println!(
             "Results: DIFFERENT ({}). Files that changed between runs can cause this; logs: {}",
             differences.join(", "),

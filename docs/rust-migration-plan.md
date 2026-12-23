@@ -14,9 +14,11 @@ How it works:
 
 Still Swift: rescans of changed folders, expanding grouped folders, charts, comparison, search and snapshot files. Each moves only if measuring shows Rust is faster *including* the hand-over of its data. Upstream's rescan, comparison and snapshot code is newer than the Rust ports (see M3 progress), so those ports are not needed for parity any more.
 
-Not verified: the Swift files were written without a Swift compiler, and nothing here has been linked or run on a Mac. `RustScanEngineTests` compares the two engines item by item.
+Measured (2026-12-23, the user's Mac, `cargo xtask compare`, a folder of 1,294,851 files, hand-over included, median of 3 rounds): Swift 14.98 s, Rust 10.89 s, **1.38x as fast**; Rust was faster in every round. The file counts differed by one file and 4,096 bytes. The tool was writing its logs inside the scanned folder, which accounts for exactly that; it now writes them elsewhere, and a run on a folder without the project still has to confirm identical results.
 
-Next: build and run on a Mac; fix what the comparison test finds; benchmark a full scan in both engines, hand-over included; then decide what moves next.
+Not verified: `RustScanEngineTests` (compares the two engines item by item) has not been run, nor has a scan of a whole disk or an Intel Mac.
+
+Next: confirm identical results; measure how much of the Rust time is the hand-over; then decide what moves next.
 
 ## Decisions taken
 

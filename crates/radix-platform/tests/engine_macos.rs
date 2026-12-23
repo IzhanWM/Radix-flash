@@ -12,13 +12,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use radix_core::Cancelled;
-use radix_core::record::{FileIdentity, FileNodeRecord, RecordSpec};
-use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget, ScanTargetKind};
+use radix_core::record::{FileIdentity, FileNodeRecord, RecordSpec, Timestamp};
+use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget, ScanTargetKind, now};
 use radix_core::store::{FileTreeStore, SubtreeSource};
 use radix_fs::macos::{MacDirectory, MacFileSystem};
 use radix_fs::{Batch, ChildName, Directory, EntryMetadata, FileSystem, VolumeCapacity};
 use radix_scan::engine::ScanEngine;
 use radix_scan::metadata::NodeMetadata;
+use radix_scan::rescan::{Changes, FileSystemEventFlags, FileSystemEventRecord, IncrementalRescan, Progress};
+use radix_scan::summary::never_cancelled;
 
 const MIB: usize = 1024 * 1024;
 
@@ -471,4 +473,62 @@ fn folder_scan_traverses_startup_volume_firmlink_children() {
         "a folder scan must not warn that /usr/libexec/cups is inaccessible: {:?}",
         snapshot.scan_warnings
     );
+}
+
+/// A scan that excludes `node_modules/` and `*.log`, of a folder that spells
+/// both in another case, and whether its volume ignores case.
+fn scan_with_other_case(dir: &TempDir) -> (ScanEngine<MacFileSystem>, ScanOptions, ScanSnapshot, bool) {
+    dir.write("Node_Modules/payload.bin", 1, 1);
+    dir.write("DEBUG.LOG", 1, 1);
+    dir.write("ReadMe.TXT", 1, 1);
+    let mut options = ScanOptions::default();
+    options.exclusion_patterns = vec!["node_modules/".to_owned(), "*.log".to_owned()];
+    let path = dir.path().to_str().unwrap();
+    let target = ScanTarget::new(path, path, "root", ScanTargetKind::Folder);
+    let engine = ScanEngine::new(Arc::new(MacFileSystem));
+    let snapshot = engine.scan(&target, &options, |_| {}, || Ok(())).unwrap();
+    (engine, options, snapshot, dir.path().join("readme.txt").exists())
+}
+
+#[test]
+fn scans_exclude_by_the_case_policy_of_the_volume() {
+    let dir = TempDir::new("case-scan");
+    let (_, _, snapshot, ignores_case) = scan_with_other_case(&dir);
+    let contains = |name: &str| {
+        let path = dir.path().join(name);
+        snapshot.tree_store.node_by_id(path.to_str().unwrap()).is_some()
+    };
+    assert!(contains("ReadMe.TXT"));
+    assert_eq!(contains("Node_Modules"), !ignores_case);
+    assert_eq!(contains("DEBUG.LOG"), !ignores_case);
+}
+
+/// An edited file that is excluded gives a rescan nothing to read.
+#[test]
+fn rescans_exclude_by_the_case_policy_of_the_volume() {
+    let dir = TempDir::new("case-rescan");
+    let (engine, options, baseline, ignores_case) = scan_with_other_case(&dir);
+    let folders_read = |name: &str| {
+        let changes = Changes {
+            // Late enough that no file counts as recently written.
+            since: Timestamp::from_reference_seconds(now().since_reference_date + 1e6),
+            events: vec![FileSystemEventRecord {
+                path: dir.path().join(name).to_str().unwrap().to_owned(),
+                flags: FileSystemEventFlags::ITEM_MODIFIED,
+                file_id: None,
+            }],
+            relisted_folders: Vec::new(),
+            files_open_for_writing: Vec::new(),
+        };
+        let mut count = 0;
+        IncrementalRescan::new(&engine, &baseline, &options, never_cancelled())
+            .unwrap()
+            .run(&changes, &mut |progress| {
+                count += usize::from(matches!(progress, Progress::Reading { .. }));
+            })
+            .unwrap();
+        count
+    };
+    assert!(folders_read("ReadMe.TXT") > 0);
+    assert_eq!(folders_read("DEBUG.LOG") == 0, ignores_case);
 }

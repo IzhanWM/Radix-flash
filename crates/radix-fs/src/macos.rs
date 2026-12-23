@@ -456,6 +456,17 @@ impl FileSystem for MacFileSystem {
             available_for_important_usage: None,
         })
     }
+
+    /// `volumeSupportsCaseSensitiveNames`.
+    fn is_case_sensitive(&self, path: &str) -> Option<bool> {
+        let raw = c_string(path).ok()?;
+        // SAFETY: `raw` is NUL-terminated.
+        match unsafe { libc::pathconf(raw.as_ptr(), libc::_PC_CASE_SENSITIVE) } {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -566,5 +577,18 @@ mod tests {
         let capacity = MacFileSystem.volume_capacity("/").unwrap();
         assert!(capacity.total > 0 && capacity.available >= 0);
         assert_eq!(capacity.available_for_important_usage, None);
+    }
+
+    #[test]
+    fn case_sensitivity_matches_lookups() {
+        let dir = scratch("case");
+        fs::write(dir.join("name"), "").unwrap();
+        let finds_other_case = dir.join("NAME").exists();
+        assert_eq!(
+            MacFileSystem.is_case_sensitive(dir.to_str().unwrap()),
+            Some(!finds_other_case)
+        );
+        assert_eq!(MacFileSystem.is_case_sensitive("/missing/folder"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

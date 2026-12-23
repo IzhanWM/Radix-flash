@@ -25,8 +25,8 @@
 //! so the scanner's hot path never allocates for basename rules.
 //!
 //! Volume case sensitivity is a parameter: the core crate cannot query the
-//! file system. The macOS layer passes the volume's
-//! `volumeSupportsCaseSensitiveNames` value (M2); `None` means unknown and
+//! file system. The scan engine passes the volume's
+//! `volumeSupportsCaseSensitiveNames` value; `None` means unknown and
 //! keeps case-sensitive matching, as in Swift.
 
 use std::collections::{BTreeSet, HashSet};

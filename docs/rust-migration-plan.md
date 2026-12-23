@@ -302,7 +302,7 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 **Progress:**
 - Done: path containment (`path.rs`), the exclusion matcher (`exclusion.rs`) and `CloudStorageLocation` (`cloud.rs`), with all of their Swift tests ported.
   - The matcher compares extended grapheme clusters. Case-sensitive matching uses NFC equality; case-insensitive matching uses the full Unicode case fold. When both pattern and name are ASCII, it matches on bytes.
-  - The volume's case policy and the `/private` root rewrite are left to the macOS layer (M2).
+  - The scan engine asks the file system for the volume's case policy (`FileSystem::is_case_sensitive`). The `/private` root rewrite is left to the macOS layer (M2).
 - Done: the shared-allocation owner accumulator, claims, the summary type and the rebalancer's replacement pass (`shared_allocation.rs`), with the accumulator tests ported. Cooperative cancellation is `Result<(), Cancelled>` (`cancel.rs`).
   - The deduplicator tests that change a store (removal, replacement, scoping) wait for the tree store, as do `rebalancedStore` and the metadata-based claim, which moves to M2 with `NodeMetadata`.
 - Done: `FileTreeStore` (`store.rs`) with the Swift compact arena and logical scopes. It covers removal, batch replacement, combining, scoping, allocated-size replacement and root-leaf updates.

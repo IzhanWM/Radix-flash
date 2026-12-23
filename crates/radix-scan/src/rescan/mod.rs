@@ -142,7 +142,7 @@ pub struct IncrementalRescan<'a, F: FileSystem + 'static> {
     tree: FileTreeStore,
     target: &'a ScanTarget,
     physical_target_path: String,
-    exclusion_matcher: ScanExclusionMatcher,
+    exclusion_matcher: Arc<ScanExclusionMatcher>,
     boundary_policy: ScanVolumeBoundaryPolicy,
     mount_paths: HashSet<String>,
 }
@@ -175,11 +175,11 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
             .as_ref()
             .and_then(FileIdentity::file_system_device_id);
         let mut options = options.clone();
-        let exclusion_root = options
+        options
             .exclusion_root_path
             .get_or_insert_with(|| target.path.clone());
         Ok(Self {
-            exclusion_matcher: ScanExclusionMatcher::new(&options.exclusion_patterns, exclusion_root, None),
+            exclusion_matcher: engine.exclusion_matcher(&options, &target.path),
             physical_target_path: files::physical_path(&target.id).unwrap_or_else(|| target.id.clone()),
             boundary_policy: ScanVolumeBoundaryPolicy::resolve(&target.path, root_device, &mounts),
             mount_paths: mounts.into_iter().map(|mount| mount.mount_path).collect(),

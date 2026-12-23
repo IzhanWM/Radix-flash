@@ -85,6 +85,36 @@ impl DiskMapTreeStore {
         Self { base, overlay: None }
     }
 
+    /// The tree next to `free_space` bytes shown as a node called `name`.
+    #[must_use]
+    pub fn with_free_space(
+        base: FileTreeStore,
+        free_space: i64,
+        name: String,
+        estimated_reclaimable_capacity: Option<i64>,
+    ) -> Self {
+        let root = base.root();
+        let free_space_node = FileNodeRecord::new(RecordSpec {
+            id: format!("{}{FREE_SPACE_SUFFIX}", root.id),
+            path: root.path.clone(),
+            name,
+            allocated_size: free_space,
+            logical_size: free_space,
+            descendant_file_count: 0,
+            is_synthetic: true,
+            ..RecordSpec::default()
+        });
+        let visual_root_id = format!("{}{VISUAL_ROOT_SUFFIX}", root.id);
+        Self {
+            base,
+            overlay: Some(VolumeCapacityOverlay {
+                visual_root_id,
+                free_space_node,
+                estimated_reclaimable_capacity,
+            }),
+        }
+    }
+
     /// The underlying scan tree.
     #[must_use]
     pub const fn base(&self) -> &FileTreeStore {
@@ -239,27 +269,14 @@ pub fn visualization_input(
             layout_id_component: DISABLED_LAYOUT_COMPONENT.to_owned(),
         };
     };
-    let root = snapshot.root();
-    let free_space_node = FileNodeRecord::new(RecordSpec {
-        id: format!("{}{FREE_SPACE_SUFFIX}", root.id),
-        path: root.path.clone(),
-        name: "Free Space".to_owned(),
-        allocated_size: free_space,
-        logical_size: free_space,
-        descendant_file_count: 0,
-        is_synthetic: true,
-        ..RecordSpec::default()
-    });
-    let tree_store = DiskMapTreeStore {
-        base: snapshot.tree_store.clone(),
-        overlay: Some(VolumeCapacityOverlay {
-            visual_root_id: format!("{}{VISUAL_ROOT_SUFFIX}", root.id),
-            free_space_node,
-            estimated_reclaimable_capacity: snapshot
-                .volume_capacity
-                .and_then(|capacity| capacity.estimated_reclaimable_capacity()),
-        }),
-    };
+    let tree_store = DiskMapTreeStore::with_free_space(
+        snapshot.tree_store.clone(),
+        free_space,
+        "Free Space".to_owned(),
+        snapshot
+            .volume_capacity
+            .and_then(|capacity| capacity.estimated_reclaimable_capacity()),
+    );
     DiskMapVisualizationInput {
         root_node: tree_store.root(),
         tree_content_id: snapshot.tree_store.content_id(),

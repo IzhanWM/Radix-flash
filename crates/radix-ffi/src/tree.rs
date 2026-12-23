@@ -1,4 +1,5 @@
-//! The binary tree block.
+//! The binary tree block: a whole tree copied to Swift, for the features
+//! that still run there (see `RustTree.swiftCopy`).
 //!
 //! Everything is little-endian and packed without padding, in this order:
 //!
@@ -66,17 +67,17 @@ pub const WIDE_COLUMNS: [&str; 13] = [
 
 /// An identity taken apart into flags, columns and bytes.
 #[derive(Default)]
-struct IdentityParts<'a> {
-    flags: u32,
-    device: u64,
-    inode: u64,
-    volume_token: u64,
-    birth_time: u64,
-    bytes: &'a [u8],
+pub(crate) struct IdentityParts<'a> {
+    pub(crate) flags: u32,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) volume_token: u64,
+    pub(crate) birth_time: u64,
+    pub(crate) bytes: &'a [u8],
 }
 
 impl<'a> IdentityParts<'a> {
-    fn new(identity: Option<&'a FileIdentity>) -> Self {
+    pub(crate) fn new(identity: Option<&'a FileIdentity>) -> Self {
         let Some(identity) = identity else {
             return Self::default();
         };
@@ -122,7 +123,7 @@ impl<'a> IdentityParts<'a> {
     }
 }
 
-fn node_flags(node: &FileNodeRecord) -> u32 {
+pub(crate) fn node_flags(node: &FileNodeRecord) -> u32 {
     [
         (node.is_directory, IS_DIRECTORY),
         (node.is_symbolic_link, IS_SYMBOLIC_LINK),
@@ -232,37 +233,36 @@ pub fn encode(store: &FileTreeStore) -> Vec<u8> {
     });
     block.text(&identities, |identity| identity.bytes);
 
-    let summaries = store.summarized_allocations();
-    block.u64(summaries.len() as u64);
-    for (owner_id, summary) in summaries {
-        block.bytes(owner_id.as_bytes());
-        block.i64(summary.minimum_allocated_size());
-        let members = summary.claims().summarized_members();
-        block.u64(members.len() as u64);
-        for member in members {
-            block.claim(member);
-        }
-    }
+    block.summaries(store);
     block.0
 }
 
+/// Encodes only the allocation summaries, as in the tree block.
+#[must_use]
+pub fn encode_summaries(store: &FileTreeStore) -> Vec<u8> {
+    let mut block = Block::default();
+    block.summaries(store);
+    block.0
+}
+
+/// Packed little-endian output.
 #[derive(Default)]
-struct Block(Vec<u8>);
+pub(crate) struct Block(pub(crate) Vec<u8>);
 
 impl Block {
-    fn u32(&mut self, value: u32) {
+    pub(crate) fn u32(&mut self, value: u32) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn u64(&mut self, value: u64) {
+    pub(crate) fn u64(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn i64(&mut self, value: i64) {
+    pub(crate) fn i64(&mut self, value: i64) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.u64(bytes.len() as u64);
         self.0.extend_from_slice(bytes);
     }
@@ -290,6 +290,20 @@ impl Block {
         self.0.reserve(end);
         for row in rows {
             self.0.extend_from_slice(value(row));
+        }
+    }
+
+    fn summaries(&mut self, store: &FileTreeStore) {
+        let summaries = store.summarized_allocations();
+        self.u64(summaries.len() as u64);
+        for (owner_id, summary) in summaries {
+            self.bytes(owner_id.as_bytes());
+            self.i64(summary.minimum_allocated_size());
+            let members = summary.claims().summarized_members();
+            self.u64(members.len() as u64);
+            for member in members {
+                self.claim(member);
+            }
         }
     }
 

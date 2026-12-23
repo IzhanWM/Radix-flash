@@ -63,6 +63,10 @@ nonisolated struct DiskMapTreeStore: DiskMapTreeReading {
 
     var contentID: UUID { base.contentID }
 
+    /// The scan tree if Rust holds it, so that Rust can lay out the chart.
+    var rustTree: RustTree? { base.rustTree }
+    var freeSpaceNode: FileNodeRecord? { volumeCapacityOverlay?.freeSpaceNode }
+
     var rootID: String {
         volumeCapacityOverlay?.visualRootID ?? base.rootID
     }

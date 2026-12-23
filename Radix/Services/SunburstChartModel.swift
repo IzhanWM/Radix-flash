@@ -17,7 +17,13 @@ actor SunburstLayoutService: SunburstLayouting {
         rootID: String,
         depthLimit: Int
     ) async throws -> [SunburstSegment] {
-        try SunburstLayout.segments(
+        if let segments = try RustTree.sunburstSegments(
+            in: treeStore, rootID: rootID, depthLimit: depthLimit,
+            cancellationCheck: Task.checkCancellation
+        ) {
+            return segments
+        }
+        return try SunburstLayout.segments(
             in: treeStore,
             rootID: rootID,
             depthLimit: depthLimit,

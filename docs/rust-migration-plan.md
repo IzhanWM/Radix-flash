@@ -20,6 +20,22 @@ Not verified: `RustScanEngineTests` (compares the two engines item by item) has 
 
 Next: confirm identical results; measure how much of the Rust time is the hand-over; then decide what moves next.
 
+### Moving the rest (started 2026-12-23, branch `claude/rust-core`)
+
+The user asked for everything below the interface to move to Rust. Rust keeps the finished tree and the Swift `FileTreeStore` is a handle to it. Whatever has not moved calls `materialized`, which makes a Swift copy; the app then uses Swift for that scan until the next full one.
+
+| Part | State |
+| --- | --- |
+| Reading the tree, removing items, opening a folder as its own scan | Rust |
+| Chart layout (treemap and sunburst) | Rust |
+| Search (sorting by Kind stays in Swift: the names are localized) | Rust |
+| Rescans of changed folders, expanding a grouped folder | Swift copy. Upstream rewrote this; port `IncrementalRescan.swift` and `applying` first |
+| Changing the synthetic capacity node | Swift copy. Needs a record sent from Swift to Rust |
+| Comparing scans | Swift code, reading the Rust tree one node at a time. Upstream rewrote the matching |
+| Saved scans | Swift code, reading the Rust tree one node at a time. `radix-archive` writes an older format than upstream's version 6 |
+
+Not verified: the Swift here has not been compiled, and none of the tests have been run.
+
 ## Decisions taken
 
 | Question | Decision |

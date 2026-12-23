@@ -180,6 +180,16 @@ nonisolated private struct FileTreeTopologyArena: Sendable {
         self.orderedNodeIndices = orderedNodeIndices
     }
 
+    /// Stands in for the topology of a tree that Rust holds.
+    static let empty = FileTreeTopologyArena(
+        rootIndex: FileTreeNodeIndex(rawValue: 0),
+        nodeIDIndex: .dictionary([:]),
+        parentRawIndices: [],
+        childSpans: [],
+        childIndices: [],
+        orderedNodeIndices: []
+    )
+
     private init(
         rootIndex: FileTreeNodeIndex,
         nodeIDIndex: FileTreeNodeIDIndex,
@@ -381,17 +391,20 @@ nonisolated struct FileTreeStore: Sendable {
     private let topologyArena: FileTreeTopologyArena
     let aggregateStats: ScanAggregateStats
     private let logicalScope: LogicalScope?
+    /// Set when Rust holds the tree; the stored nodes and topology are then empty.
+    let rustTree: RustTree?
     var summarizedAllocations: [String: SharedAllocationDeduplicator.Summary] = [:]
 
     private nonisolated var activeRootIndex: FileTreeNodeIndex {
-        logicalScope?.rootIndex ?? topologyArena.rootIndex
+        rustTree?.rootIndex ?? logicalScope?.rootIndex ?? topologyArena.rootIndex
     }
 
     private nonisolated var activeOrderedNodeIndices: [FileTreeNodeIndex] {
-        logicalScope?.orderedNodeIndices ?? topologyArena.orderedNodeIndices
+        rustTree?.orderedNodeIndices ?? logicalScope?.orderedNodeIndices ?? topologyArena.orderedNodeIndices
     }
 
     nonisolated func childIndices(of index: FileTreeNodeIndex) -> ArraySlice<FileTreeNodeIndex> {
+        if let rustTree { return rustTree.childIndices(of: index)[...] }
         if let logicalScope {
             guard logicalScope.membership.contains(index) else { return [] }
             if let children = logicalScope.reorderedChildren[index] {
@@ -404,6 +417,7 @@ nonisolated struct FileTreeStore: Sendable {
     nonisolated func parentIndex(
         of index: FileTreeNodeIndex
     ) -> FileTreeNodeIndex? {
+        if let rustTree { return rustTree.parentIndex(of: index) }
         guard let logicalScope else {
             guard nodeRecords.indices.contains(Int(index.rawValue)),
                   index != topologyArena.rootIndex else {
@@ -462,11 +476,25 @@ nonisolated struct FileTreeStore: Sendable {
     }
 
     nonisolated var nodeCount: Int {
-        logicalScope?.orderedNodeIndices.count ?? nodeRecords.count
+        rustTree?.nodeCount ?? logicalScope?.orderedNodeIndices.count ?? nodeRecords.count
     }
 
     nonisolated var backingNodeCapacity: Int {
-        nodeRecords.count
+        rustTree?.nodeIndexUpperBound ?? nodeRecords.count
+    }
+
+    /// A tree that stays in Rust. Pass the storage ID of the tree it is a scope of.
+    nonisolated init(rustTree: RustTree, backingStorageID: UUID? = nil) throws {
+        guard let root = rustTree.node(at: rustTree.rootIndex) else { throw RustScanTree.MalformedTree() }
+        self.contentID = UUID()
+        self.backingStorageID = backingStorageID ?? contentID
+        self.rootID = root.id
+        self.nodeRecords = []
+        self.topologyArena = .empty
+        self.aggregateStats = rustTree.aggregateStats
+        self.logicalScope = nil
+        self.rustTree = rustTree
+        self.summarizedAllocations = try rustTree.summarizedAllocations()
     }
 
     nonisolated init(root: FileNodeRecord) {
@@ -545,6 +573,7 @@ nonisolated struct FileTreeStore: Sendable {
             )
         }
         self.logicalScope = nil
+        self.rustTree = nil
     }
 
     private nonisolated static func computedAggregateStats(
@@ -704,6 +733,7 @@ nonisolated struct FileTreeStore: Sendable {
         self.topologyArena = topologyArena
         self.aggregateStats = statsAccumulator.stats(root: nodes[rootOffset])
         self.logicalScope = nil
+        self.rustTree = nil
     }
 
     private nonisolated init(
@@ -723,6 +753,7 @@ nonisolated struct FileTreeStore: Sendable {
         self.aggregateStats = aggregateStats
         self.summarizedAllocations = summarizedAllocations
         self.logicalScope = logicalScope
+        self.rustTree = nil
     }
 
     nonisolated static func sortedChildren(_ children: [FileNodeRecord]) -> [FileNodeRecord] {
@@ -940,6 +971,7 @@ nonisolated struct FileTreeStore: Sendable {
     }
 
     nonisolated func nodeIndex(id: String?) -> FileTreeNodeIndex? {
+        if let rustTree { return id.flatMap(rustTree.nodeIndex(id:)) }
         guard let id,
               let index = topologyArena.nodeIDIndex.index(of: id, in: nodeRecords) else {
             return nil
@@ -951,9 +983,10 @@ nonisolated struct FileTreeStore: Sendable {
 
     /// Every node index is below this. A logical scope keeps its parent's indices,
     /// so this can exceed `nodeCount`.
-    nonisolated var nodeIndexUpperBound: Int { nodeRecords.count }
+    nonisolated var nodeIndexUpperBound: Int { backingNodeCapacity }
 
     nonisolated func node(at index: FileTreeNodeIndex) -> FileNodeRecord? {
+        if let rustTree { return rustTree.node(at: index) }
         let offset = Int(index.rawValue)
         guard nodeRecords.indices.contains(offset) else { return nil }
         guard let logicalScope else { return nodeRecords[offset] }
@@ -968,6 +1001,10 @@ nonisolated struct FileTreeStore: Sendable {
         at index: FileTreeNodeIndex,
         _ body: (UnsafePointer<FileNodeRecord>) throws -> Value
     ) rethrows -> Value? {
+        if let rustTree {
+            guard let node = rustTree.node(at: index) else { return nil }
+            return try withUnsafePointer(to: node, body)
+        }
         let offset = Int(index.rawValue)
         guard nodeRecords.indices.contains(offset) else { return nil }
         if let logicalScope {
@@ -991,7 +1028,7 @@ nonisolated struct FileTreeStore: Sendable {
               let parentIndex = nodeIndex(id: parentID) else {
             return nil
         }
-        if logicalScope != nil {
+        if logicalScope != nil || rustTree != nil {
             return try? materialized(cancellationCheck: {}).replacingRecordsPreservingTopology(
                 replacements,
                 orderedChildIDs: orderedChildIDs,
@@ -1048,7 +1085,7 @@ nonisolated struct FileTreeStore: Sendable {
               let oldRootIndex = nodeIndex(id: rootID) else {
             return nil
         }
-        if logicalScope != nil {
+        if logicalScope != nil || rustTree != nil {
             return try? materialized(cancellationCheck: {}).replacingRootLeaf(
                 removing: removedLeafID,
                 adding: addedLeaf,
@@ -1162,7 +1199,7 @@ nonisolated struct FileTreeStore: Sendable {
         cancellationCheck: () throws -> Void
     ) throws -> FileTreeStore {
         guard !replacements.isEmpty else { return self }
-        if logicalScope != nil {
+        if logicalScope != nil || rustTree != nil {
             var replacementsByID: [(String, Int64)] = []
             replacementsByID.reserveCapacity(replacements.count)
             for replacement in replacements {
@@ -1345,7 +1382,7 @@ nonisolated struct FileTreeStore: Sendable {
         let indices = childIndices(of: parentIndex)
         var children: [FileNodeRecord] = []
         children.reserveCapacity(min(maxCount, indices.count))
-        if logicalScope == nil {
+        if logicalScope == nil, rustTree == nil {
             for index in indices.prefix(maxCount) {
                 try cancellationCheck()
                 children.append(nodeRecords[Int(index.rawValue)])
@@ -1431,7 +1468,7 @@ nonisolated struct FileTreeStore: Sendable {
         cancellationCheck: () throws -> Void
     ) rethrows -> NodeMembership {
         var stack = nodeIDs.compactMap { nodeIndex(id: $0) }
-        var membership = NodeMembership(nodeCapacity: stack.isEmpty ? 0 : nodeRecords.count)
+        var membership = NodeMembership(nodeCapacity: stack.isEmpty ? 0 : nodeIndexUpperBound)
         var visitedCount = 0
         while let index = stack.popLast() {
             if visitedCount.isMultiple(of: 256) {
@@ -1509,6 +1546,11 @@ nonisolated struct FileTreeStore: Sendable {
         guard !removalIDs.isEmpty else { return self }
         if removalIDs.contains(rootID) {
             return FileTreeStore(root: emptyRootNode())
+        }
+        if let rustTree {
+            return try FileTreeStore(
+                rustTree: rustTree.removingSubtrees(rootedAt: removalIDs, cancellationCheck: cancellationCheck)
+            )
         }
         let removalRootIndices = removalIDs.compactMap { nodeIndex(id: $0) }
         if logicalScope != nil {
@@ -1733,7 +1775,10 @@ nonisolated struct FileTreeStore: Sendable {
         _ updates: [FileTreeNodeIndex: FileTreeFolderUpdate],
         cancellation: ParallelCancellation
     ) throws -> FileTreeStore {
-        precondition(logicalScope == nil, "Folder updates refer to the indices of an unscoped tree.")
+        precondition(
+            logicalScope == nil && rustTree == nil,
+            "Folder updates refer to the indices of a materialized tree."
+        )
         guard !updates.isEmpty else { return self }
 
         enum Source {
@@ -1869,9 +1914,11 @@ nonisolated struct FileTreeStore: Sendable {
 
     /// Returns an independently mutable compact store for the visible scope.
     /// Unscoped stores already own a complete backing arena and pass through.
+    /// A tree that Rust holds is copied, for the features that still run in Swift.
     nonisolated func materialized(
         cancellationCheck: () throws -> Void
     ) throws -> FileTreeStore {
+        if let rustTree { return try rustTree.swiftCopy(cancellationCheck: cancellationCheck) }
         guard logicalScope != nil else { return self }
         guard let store = try subtree(
             rootedAt: rootID,
@@ -1890,6 +1937,11 @@ nonisolated struct FileTreeStore: Sendable {
         cancellationCheck: () throws -> Void
     ) throws -> FileTreeStore? {
         try cancellationCheck()
+        if let rustTree {
+            return try rustTree.logicalScope(rootedAt: targetID, cancellationCheck: cancellationCheck).map {
+                try FileTreeStore(rustTree: $0, backingStorageID: backingStorageID)
+            }
+        }
         guard let targetIndex = nodeIndex(id: targetID) else { return nil }
 
         var membership = NodeMembership(nodeCapacity: nodeRecords.count)
@@ -2016,6 +2068,11 @@ nonisolated struct FileTreeStore: Sendable {
         cancellationCheck: () throws -> Void
     ) throws -> FileTreeStore? {
         try cancellationCheck()
+        if let rustTree {
+            return try rustTree.subtree(rootedAt: targetID, cancellationCheck: cancellationCheck).map {
+                try FileTreeStore(rustTree: $0)
+            }
+        }
         guard let targetIndex = nodeIndex(id: targetID) else { return nil }
         return try compactedSubtree(
             rootedAt: targetIndex,

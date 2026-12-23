@@ -52,6 +52,8 @@ actor FileBrowserDisplayService {
 
 actor FileSearchService: FileSearching {
     private var cachedIndex: CachedFileSearchIndex?
+    /// The last tree searched in Rust, which keeps its own index.
+    private var searchedRustTree: (snapshotID: UUID, tree: RustTree)?
 
     func search(
         snapshotID: UUID,
@@ -65,6 +67,25 @@ actor FileSearchService: FileSearching {
             try Task.checkCancellation()
         }
         try cancellationCheck()
+        if let searchedRustTree, searchedRustTree.tree !== treeStore.rustTree {
+            searchedRustTree.tree.dropSearchIndex()
+            self.searchedRustTree = nil
+        }
+        if let rustTree = treeStore.rustTree {
+            searchedRustTree = (snapshotID, rustTree)
+            // Rust only knows the English names of the kinds.
+            let sortsInRust = !sortOrder.contains { $0.field == .itemKind }
+            let nodes = try rustTree.search(
+                query,
+                sortOrder: sortsInRust ? sortOrder : [],
+                hiddenNodeIDs: hiddenNodeIDs,
+                cancellationCheck: cancellationCheck
+            )
+            guard !sortsInRust else { return nodes }
+            return try FileBrowserResults.sorted(
+                nodes, sortOrder: sortOrder, fileTreeStore: treeStore, cancellationCheck: cancellationCheck
+            )
+        }
         let matchedNodeIndices = try matchingNodeIndices(
             snapshotID: snapshotID,
             treeStore: treeStore,
@@ -209,6 +230,10 @@ actor FileSearchService: FileSearching {
     }
 
     func pruneIndexes(keeping snapshotID: UUID?) {
+        if let searchedRustTree, searchedRustTree.snapshotID != snapshotID {
+            searchedRustTree.tree.dropSearchIndex()
+            self.searchedRustTree = nil
+        }
         guard let snapshotID else {
             cachedIndex = nil
             return

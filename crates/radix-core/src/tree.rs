@@ -15,6 +15,7 @@ use crate::record::FileNodeRecord;
 /// Index of a node in a tree. Trees hold at most `u32::MAX` nodes, the same
 /// limit as the Swift app and the archive format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
 pub struct NodeIndex(u32);
 
 impl NodeIndex {

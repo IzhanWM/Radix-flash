@@ -7,7 +7,7 @@ import OSLog
 /// Swift engine, so the rest of the app never needs to know which one ran.
 nonisolated final class RustScanEngine: @unchecked Sendable {
     /// Must match `ABI_VERSION` in `crates/radix-ffi/src/lib.rs`.
-    private static let abiVersion: UInt32 = 1
+    private static let abiVersion: UInt32 = 2
     private static let libraryName = "libradix_engine.dylib"
     private static let logger = Logger(subsystem: "com.colinkim.Radix", category: "RustScanEngine")
 
@@ -28,6 +28,7 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
     private let cancelCancellation: CancellationFunction
     private let freeCancellation: CancellationFunction
     private let runScan: ScanFunction
+    private let treeFunctions: RustTree.Functions
 
     private init?(library: UnsafeMutableRawPointer) {
         guard let version = dlsym(library, "radix_engine_abi_version"),
@@ -35,11 +36,13 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
               let newCancellation = dlsym(library, "radix_engine_cancellation_new"),
               let cancelCancellation = dlsym(library, "radix_engine_cancellation_cancel"),
               let freeCancellation = dlsym(library, "radix_engine_cancellation_free"),
-              let runScan = dlsym(library, "radix_engine_scan") else { return nil }
+              let runScan = dlsym(library, "radix_engine_scan"),
+              let treeFunctions = RustTree.Functions(library: library) else { return nil }
         self.newCancellation = unsafeBitCast(newCancellation, to: NewCancellationFunction.self)
         self.cancelCancellation = unsafeBitCast(cancelCancellation, to: CancellationFunction.self)
         self.freeCancellation = unsafeBitCast(freeCancellation, to: CancellationFunction.self)
         self.runScan = unsafeBitCast(runScan, to: ScanFunction.self)
+        self.treeFunctions = treeFunctions
     }
 
     private static func load() -> RustScanEngine? {
@@ -111,7 +114,7 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         }
 
         let receiver = RustScanReceiver(
-            target: target, options: options, cancellation: cancellation.parallel, continuation: continuation
+            target: target, options: options, treeFunctions: treeFunctions, continuation: continuation
         )
         let status = withExtendedLifetime(receiver) {
             request.withUnsafeBytes { bytes in
@@ -128,9 +131,8 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         receiver.finish(status: status)
     }
 
-    /// Stops the engine and the decoding of its result. Any thread may cancel.
+    /// Stops the engine. Any thread may cancel.
     private nonisolated final class Cancellation: @unchecked Sendable {
-        let parallel = ParallelCancellation()
         fileprivate let handle: UnsafeMutableRawPointer?
         private let engine: RustScanEngine
 
@@ -142,7 +144,6 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         deinit { engine.freeCancellation(handle) }
 
         func cancel() {
-            parallel.cancel()
             engine.cancelCancellation(handle)
         }
     }
@@ -268,7 +269,7 @@ private nonisolated final class RustScanReceiver {
 
     private let target: ScanTarget
     private let options: ScanOptions
-    private let cancellation: ParallelCancellation
+    private let treeFunctions: RustTree.Functions
     private let continuation: AsyncThrowingStream<ScanProgressEvent, Error>.Continuation
     private let decoder = JSONDecoder()
     private var treeStore: FileTreeStore?
@@ -278,18 +279,20 @@ private nonisolated final class RustScanReceiver {
     init(
         target: ScanTarget,
         options: ScanOptions,
-        cancellation: ParallelCancellation,
+        treeFunctions: RustTree.Functions,
         continuation: AsyncThrowingStream<ScanProgressEvent, Error>.Continuation
     ) {
         self.target = target
         self.options = options
-        self.cancellation = cancellation
+        self.treeFunctions = treeFunctions
         self.continuation = continuation
     }
 
     /// `bytes` is only valid during the call. The kinds are `EventKind` in
     /// `crates/radix-ffi/src/lib.rs`.
     func receive(kind: UInt32, bytes: UnsafeRawBufferPointer) {
+        // Take the tree even after an error: nothing else would free it.
+        let tree = kind == 3 ? RustTree(address: bytes, target: target, functions: treeFunctions) : nil
         guard error == nil else { return }
         do {
             switch kind {
@@ -298,7 +301,8 @@ private nonisolated final class RustScanReceiver {
             case 2:
                 continuation.yield(.warning(try decoder.decode(Warning.self, from: Data(bytes)).scanWarning))
             case 3:
-                treeStore = try RustScanTree.store(from: bytes, target: target, cancellation: cancellation)
+                guard let tree else { throw RustScanTree.MalformedTree() }
+                treeStore = try FileTreeStore(rustTree: tree)
             case 4:
                 finished = try decoder.decode(Finished.self, from: Data(bytes))
             case 5:

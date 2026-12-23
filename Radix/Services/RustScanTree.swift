@@ -1,7 +1,7 @@
 import Foundation
 
-/// Reads the tree the Rust engine hands over. The layout is described in
-/// `crates/radix-ffi/src/tree.rs`; every offset and index is checked, because
+/// Reads what Rust hands over in bulk: whole trees and chart layouts.
+/// The tree layout is described in `crates/radix-ffi/src/tree.rs`; every offset and index is checked, because
 /// the store traps on a tree that doesn't add up.
 nonisolated enum RustScanTree {
     nonisolated struct MalformedTree: Error {}
@@ -9,7 +9,7 @@ nonisolated enum RustScanTree {
     private static let magic: UInt64 = 0x3145_4552_5458_4452 // "RDXTREE1"
     private static let nodesPerChunk = 8_192
 
-    private nonisolated struct Flags: OptionSet, Sendable {
+    nonisolated struct Flags: OptionSet, Sendable {
         let rawValue: UInt32
 
         static let isDirectory = Flags(rawValue: 1)
@@ -32,7 +32,7 @@ nonisolated enum RustScanTree {
     }
 
     /// Values packed without alignment. Offsets are checked by the caller.
-    private nonisolated struct Column<Value: BitwiseCopyable>: @unchecked Sendable {
+    fileprivate nonisolated struct Column<Value: BitwiseCopyable>: @unchecked Sendable {
         let base: UnsafeRawPointer
 
         subscript(offset: Int) -> Value {
@@ -40,7 +40,7 @@ nonisolated enum RustScanTree {
         }
     }
 
-    private nonisolated struct TextColumn: @unchecked Sendable {
+    fileprivate nonisolated struct TextColumn: @unchecked Sendable {
         let ends: Column<UInt64>
         let text: UnsafeRawBufferPointer
 
@@ -56,7 +56,7 @@ nonisolated enum RustScanTree {
         }
     }
 
-    private nonisolated struct Reader {
+    nonisolated struct Reader {
         private var remaining: UnsafeRawBufferPointer
 
         init(_ bytes: UnsafeRawBufferPointer) {
@@ -79,7 +79,7 @@ nonisolated enum RustScanTree {
             return String(decoding: try bytes(length), as: UTF8.self)
         }
 
-        mutating func column<Value: BitwiseCopyable>(
+        fileprivate mutating func column<Value: BitwiseCopyable>(
             _ type: Value.Type, count: Int
         ) throws -> Column<Value> {
             // The caller limits `count`, so this cannot overflow.
@@ -88,13 +88,13 @@ nonisolated enum RustScanTree {
             return Column(base: range.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!)
         }
 
-        mutating func textColumn(count: Int) throws -> TextColumn {
+        fileprivate mutating func textColumn(count: Int) throws -> TextColumn {
             let ends = try column(UInt64.self, count: count)
             return TextColumn(ends: ends, text: try bytes(ends[count - 1]))
         }
     }
 
-    private nonisolated struct Identity {
+    nonisolated struct Identity {
         let flags: Flags
         let device: UInt64
         let inode: UInt64
@@ -137,7 +137,8 @@ nonisolated enum RustScanTree {
             func signed(_ column: Int) -> Int64 { Int64(bitPattern: wide[column][offset]) }
             let flags = Flags(rawValue: self.flags[offset])
             let isDirectory = flags.contains(.isDirectory)
-            let url: URL? = if offset == 0 || flags.contains(.isSynthetic) {
+            let id = try ids.string(at: offset)
+            let url: URL? = if id == target.id || flags.contains(.isSynthetic) {
                 target.url
             } else if flags.contains(.hasPath) {
                 URL(
@@ -148,7 +149,7 @@ nonisolated enum RustScanTree {
                 nil
             }
             return FileNodeRecord(
-                id: try ids.string(at: offset),
+                id: id,
                 url: url,
                 name: try names.string(at: offset),
                 isDirectory: isDirectory,
@@ -225,7 +226,6 @@ nonisolated enum RustScanTree {
         var nodes: [FileNodeRecord] = []
         nodes.reserveCapacity(count)
         for chunk in chunks { nodes.append(contentsOf: chunk) }
-        guard nodes[0].id == target.id else { throw MalformedTree() }
 
         let (childSpans, childIndices) = try topology(
             count: count, parents: parents, childStarts: childStarts, childCounts: childCounts, children: children
@@ -277,7 +277,7 @@ nonisolated enum RustScanTree {
 
     /// Replays the linked and cloned files hidden in packages and grouped
     /// folders, which rescans need to keep shared storage counted once.
-    private static func summaries(
+    static func summaries(
         from reader: inout Reader
     ) throws -> [String: SharedAllocationDeduplicator.Summary] {
         var summaries: [String: SharedAllocationDeduplicator.Summary] = [:]

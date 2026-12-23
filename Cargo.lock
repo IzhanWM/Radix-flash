@@ -575,6 +575,7 @@ dependencies = [
 name = "radix-ffi"
 version = "0.1.0"
 dependencies = [
+ "radix-charts",
  "radix-core",
  "radix-fs",
  "radix-platform",

@@ -19,6 +19,12 @@ actor TreemapLayoutService: TreemapLayouting {
         depthLimit: Int,
         size: CGSize
     ) async throws -> TreemapChartLayout {
+        if let segments = try RustTree.treemapSegments(
+            in: treeStore, rootID: rootID, depthLimit: depthLimit, size: size,
+            cancellationCheck: Task.checkCancellation
+        ) {
+            return try TreemapChartLayout(segments: segments)
+        }
         let segments = try TreemapLayout.segments(
             in: treeStore,
             rootID: rootID,

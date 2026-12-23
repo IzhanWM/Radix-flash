@@ -1,8 +1,7 @@
 //! The Rust scan engine behind the SwiftUI app.
 //!
-//! The app's screens are Radix's own; only `ScanEngine.scan` runs here. The
-//! app loads this library at run time (`Radix/Services/RustScanEngine.swift`)
-//! and calls four C functions:
+//! The app's screens are Radix's own. It loads this library at run time
+//! (`Radix/Services/RustScanEngine.swift`) and calls C functions:
 //!
 //! - [`radix_engine_abi_version`] — both sides must agree on [`ABI_VERSION`].
 //! - [`radix_engine_cancellation_new`], [`radix_engine_cancellation_cancel`]
@@ -11,9 +10,12 @@
 //! - [`radix_engine_scan`] — runs one scan on the calling thread, reporting
 //!   through a callback on that same thread.
 //!
-//! Small messages are JSON; the finished tree is one binary block, laid out
-//! in [`tree`].
+//! - `radix_tree_*` — a finished scan's tree stays in Rust, and the app reads
+//!   and changes it through a handle; see [`handle`].
+//!
+//! Small messages are JSON; larger results are packed binary.
 
+pub mod handle;
 pub mod message;
 pub mod tree;
 
@@ -29,7 +31,7 @@ use radix_scan::engine::{ScanDirectoryMaterialization, ScanEngine, ScanProgressE
 use crate::message::{Failure, Finished, Metrics, Request, Warning};
 
 /// Bumped whenever a function, a message or the tree layout changes.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// What an event callback carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +41,8 @@ pub enum EventKind {
     Progress = 1,
     /// JSON [`Warning`].
     Warning = 2,
-    /// The tree block; followed by [`Self::Finished`].
+    /// A new [`handle::Tree`]'s address in 8 bytes, which the receiver now
+    /// owns; followed by [`Self::Finished`].
     Tree = 3,
     /// JSON [`Finished`].
     Finished = 4,
@@ -195,9 +198,9 @@ pub fn scan(
                 },
             },
         })?;
-    let block = tree::encode(&snapshot.tree_store);
     check().map_err(|Cancelled| Failure::Cancelled)?;
-    send(EventKind::Tree, &block);
+    let tree = handle::Tree::into_address(snapshot.tree_store.clone());
+    send(EventKind::Tree, &tree.to_le_bytes());
     send(EventKind::Finished, &json(&Finished::from(&snapshot)));
     Ok(())
 }

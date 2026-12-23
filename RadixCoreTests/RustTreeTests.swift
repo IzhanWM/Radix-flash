@@ -24,8 +24,9 @@ struct RustTreeTests {
         ].enumerated() {
             try Data(repeating: 1, count: (offset + 1) * 40_000).write(to: root.appending(path: path))
         }
+        // Every other file is empty: the treemap groups those, while a disk block is enough for a tile.
         for offset in 0..<200 {
-            try Data(repeating: 1, count: 1).write(to: root.appending(path: "b/tiny\(offset)"))
+            try Data(repeating: 1, count: offset % 2).write(to: root.appending(path: "b/tiny\(offset)"))
         }
         // One file with two names: removing or leaving out one moves its size.
         try FileManager.default.linkItem(
@@ -162,7 +163,7 @@ struct RustTreeTests {
             ))
             let expectedTiles = TreemapLayout.segments(in: swiftStore, rootID: root, depthLimit: 4, size: size)
             #expect(tiles.map(\.id) == expectedTiles.map(\.id))
-            #expect(tiles.contains(where: \.isAggregate))
+            #expect(tiles.contains { $0.isAggregate })
             for (tile, expected) in zip(tiles, expectedTiles) {
                 #expect(isClose(tile.rect.minX, expected.rect.minX) && isClose(tile.rect.minY, expected.rect.minY))
                 #expect(isClose(tile.rect.width, expected.rect.width) && isClose(tile.rect.height, expected.rect.height))

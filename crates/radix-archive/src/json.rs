@@ -4,7 +4,7 @@
 //! hashes Apple's pretty-printed form, so the writer reproduces Swift's
 //! `JSONEncoder` exactly:
 //!
-//! - keys in encoding order, or sorted the way `.sortedKeys` sorts them;
+//! - keys in encoding order, or by their UTF-8 bytes for `.sortedKeys`;
 //! - `.withoutEscapingSlashes` (every archive encoder sets it), so `/` is
 //!   written as is; `"` and `\` are escaped, `\b \f \n \r \t` use their short
 //!   forms and other control characters `\u00xx` with lowercase hex;
@@ -14,7 +14,6 @@
 //! - dates as ISO 8601 without fractional seconds;
 //! - UUIDs as uppercase strings.
 
-use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use radix_core::Timestamp;
@@ -164,7 +163,8 @@ impl Json {
             }
             Self::Object(members) => {
                 let mut sorted: Vec<&(&'static str, Self)> = members.iter().collect();
-                sorted.sort_by(|lhs, rhs| sorted_key_order(lhs.0, rhs.0));
+                // `.sortedKeys` compares the keys' UTF-8 bytes, as `str` does.
+                sorted.sort_by_key(|member| member.0);
                 out.extend_from_slice(b"{\n");
                 for (offset, (key, value)) in sorted.into_iter().enumerate() {
                     if offset > 0 {
@@ -205,52 +205,6 @@ fn write_indent(out: &mut Vec<u8>, depth: usize) {
     for _ in 0..depth {
         out.extend_from_slice(b"  ");
     }
-}
-
-/// Foundation's `.sortedKeys` order: `String.compare` with `.numeric`,
-/// `.caseInsensitive` and `.forcedOrdering`. The archive only sorts its own
-/// ASCII keys; for those this is a case-insensitive comparison with digit
-/// runs compared by value, ties broken by the raw bytes.
-fn sorted_key_order(lhs: &str, rhs: &str) -> Ordering {
-    let (lhs_bytes, rhs_bytes) = (lhs.as_bytes(), rhs.as_bytes());
-    let (mut i, mut j) = (0, 0);
-    while i < lhs_bytes.len() && j < rhs_bytes.len() {
-        let (a, b) = (lhs_bytes[i], rhs_bytes[j]);
-        if a.is_ascii_digit() && b.is_ascii_digit() {
-            let start_a = i;
-            while i < lhs_bytes.len() && lhs_bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let start_b = j;
-            while j < rhs_bytes.len() && rhs_bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let digits_a = trim_leading_zeros(&lhs_bytes[start_a..i]);
-            let digits_b = trim_leading_zeros(&rhs_bytes[start_b..j]);
-            let order = digits_a
-                .len()
-                .cmp(&digits_b.len())
-                .then_with(|| digits_a.cmp(digits_b));
-            if order != Ordering::Equal {
-                return order;
-            }
-            continue;
-        }
-        let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
-        if order != Ordering::Equal {
-            return order;
-        }
-        i += 1;
-        j += 1;
-    }
-    (lhs_bytes.len() - i)
-        .cmp(&(rhs_bytes.len() - j))
-        .then_with(|| lhs_bytes.cmp(rhs_bytes))
-}
-
-fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
-    let zeros = digits.iter().take_while(|&&digit| digit == b'0').count();
-    &digits[zeros.min(digits.len().saturating_sub(1))..]
 }
 
 /// Writes a JSON string literal with Foundation's escaping (slashes unescaped).
@@ -543,7 +497,7 @@ mod tests {
         let text = String::from_utf8(value.to_bytes(Layout::PrettySorted)).unwrap();
         assert_eq!(
             text,
-            "{\n  \"A\" : [\n    \"x\"\n  ],\n  \"b\" : [\n\n  ],\n  \"key9\" : true,\n  \"key10\" : 1\n}"
+            "{\n  \"A\" : [\n    \"x\"\n  ],\n  \"b\" : [\n\n  ],\n  \"key10\" : 1,\n  \"key9\" : true\n}"
         );
     }
 }

@@ -35,7 +35,13 @@ The user asked for everything below the interface to move to Rust. Rust keeps th
 | Live folder refresh (`FileSystemChangeWatcher`), Trash, access checks, preferences, recent items | Swift: thin layers over macOS frameworks and app state |
 | The Swift engine | Stays as the fallback for builds without the library, and so that upstream still merges |
 
-Not verified: the Swift here has not been compiled, and none of the tests have been run.
+The app builds on a Mac, and all Rust tests and the engine comparison tests pass there (2026-12-23). The scanner's fault tests (`engine_faults.rs`, `rescan_faults.rs`: folders that fail, vanish or are swapped during a scan, cancellation, links between folders) are ported from Swift, whose own versions use fakes that Rust can't see.
+
+Two of Swift's saved-scan tests fail on the Rust engine on purpose:
+- `testRejectsDuplicateNodes`: Rust opens a scan that holds one name in both spellings of an accent. Some network volumes really have such files, and Rust can scan and save them, so refusing to open the result would lose it.
+- `testRoundTripPreservesDirectoryURLOfFiles`: Rust keeps paths, not URLs, and so not whether the URL of a link was marked as a folder's.
+
+Not tried yet: a scan of a whole disk, an Intel Mac, permanent deletion by hand in the app, and the speed since the tree moved to Rust.
 
 ## Decisions taken
 

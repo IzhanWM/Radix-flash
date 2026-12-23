@@ -19,7 +19,6 @@
 //! Nodes are in display preorder, so the root is node 0 and the order column
 //! Swift's store wants is simply 0, 1, 2, …
 
-use radix_core::comparison::SettledNode;
 use radix_core::record::{FileIdentity, FileNodeRecord, ResourceEvidence};
 use radix_core::shared_allocation::SharedAllocationClaim;
 use radix_core::store::FileTreeStore;
@@ -261,11 +260,6 @@ impl Block {
 
     pub(crate) fn i64(&mut self, value: i64) {
         self.0.extend_from_slice(&value.to_le_bytes());
-    }
-
-    pub(crate) fn settled_node(&mut self, node: &SettledNode) {
-        self.u32(node.index.raw());
-        self.i64(node.allocated_size);
     }
 
     pub(crate) fn bytes(&mut self, bytes: &[u8]) {

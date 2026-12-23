@@ -25,11 +25,15 @@ The user asked for everything below the interface to move to Rust. Rust keeps th
 | Reading the tree, removing items, opening a folder as its own scan | Rust |
 | Chart layout (treemap and sunburst) | Rust |
 | Search (sorting by Kind stays in Swift: the names are localized) | Rust |
-| Rescans of changed folders, rescanning one folder | Rust (`radix_scan::rescan`, a port of `IncrementalRescan.swift`). Swift still reads the event log and lists the open files |
+| Rescans of changed folders, rescanning one folder | Rust (`radix_scan::rescan`, a port of `IncrementalRescan.swift`). It also reads the change log and lists the open files (`radix-platform`) |
 | Expanding a grouped folder, and keeping it expanded | Rust |
-| Changing the synthetic capacity node | Swift copy. Needs a record sent from Swift to Rust |
-| Comparing scans | Rust pairs the items when it holds both trees; Swift builds the rows. With a saved scan, whose tree is in Swift, it all runs there on a copy |
-| Saved scans | Swift code, reading the Rust tree one node at a time. `radix-archive` writes an older format than upstream's version 6 |
+| The entry for space that no file accounts for | Rust |
+| Comparing scans | Rust, rows and change tree included. Filtering, sorting and the Significant view work on the finished rows in Swift, for the screen |
+| Discard Pile marks in the charts | Rust |
+| Saved scans | Rust: reads versions 3 to 6, writes 6. An opened scan's tree is a Rust tree too, so everything above applies to it. Details inside error messages are only in English |
+| Permanent deletion | Swift, on purpose: it can't be undone, and nothing here has run yet. Move it once the tests pass |
+| Live folder refresh (`FileSystemChangeWatcher`), Trash, access checks, preferences, recent items | Swift: thin layers over macOS frameworks and app state |
+| The Swift engine | Stays as the fallback for builds without the library, and so that upstream still merges |
 
 Not verified: the Swift here has not been compiled, and none of the tests have been run.
 
@@ -42,7 +46,7 @@ Not verified: the Swift here has not been compiled, and none of the tests have b
 | CPU | **Universal binary.** Each slice is tuned for its CPU: `x86-64-v3` (AVX2) for Intel, `apple-m1` for Apple silicon. See [Performance plan](#performance-plan) |
 | Strategy | **Full rewrite**, one switch-over release |
 | GUI | **egui / eframe on the wgpu (Metal) backend** |
-| `.radixscan` | **Read v3–v5, write v5**, byte-compatible with the Swift app. LZFSE goes through Apple's system `libcompression` |
+| `.radixscan` | **Read v3–v6, write v6** (v5 until 2026-12-23), byte-compatible with the Swift app. LZFSE goes through Apple's system `libcompression` |
 | Identity | **Own identity**: app name "Radix Flash", bundle ID `io.github.izhanwm.radixflash`, own Sparkle feed and EdDSA key. Settings, recents and stats are imported once from `com.colinkim.Radix` |
 | Swift reference | **Pinned at commit `4325316`** (upstream `main`, 2026-12-22; earlier pins `6c287da`, `ab8568d`). Upstream changes are not merged during the rewrite unless picked deliberately |
 | macOS testing | **GitHub-hosted runners for correctness**: Apple silicon on every PR, `macos-15-intel` nightly. **Physical Macs, one Intel and one Apple silicon, for performance gates** |

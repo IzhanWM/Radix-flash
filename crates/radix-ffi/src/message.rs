@@ -45,12 +45,40 @@ pub enum Update {
     Changes {
         /// Seconds since Foundation's reference date.
         since: f64,
+        /// Where to start and stop reading the change log. Without it, `events`
+        /// and `files_open_for_writing` hold what the app found.
+        history: Option<History>,
+        #[serde(default)]
         events: Vec<Event>,
         relisted_folders: Vec<String>,
+        #[serde(default)]
         files_open_for_writing: Vec<String>,
     },
     /// Put a new scan of this folder, passed along, in its place.
     Folder { path: String, warnings: Vec<Warning> },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct History {
+    pub since: Checkpoint,
+    pub through: Checkpoint,
+}
+
+/// Swift `ScanIncrementalCheckpoint` without its date.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Checkpoint {
+    pub volume_uuid: String,
+    pub event_id: u64,
+}
+
+impl From<Checkpoint> for rescan::history::Checkpoint {
+    fn from(checkpoint: Checkpoint) -> Self {
+        Self {
+            volume_uuid: checkpoint.volume_uuid,
+            event_id: checkpoint.event_id,
+        }
+    }
 }
 
 /// Swift `FileSystemEventRecord`.
@@ -221,7 +249,7 @@ impl From<Target> for ScanTarget {
 }
 
 /// Swift `VolumeCapacitySnapshot`.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capacity {
     pub total_capacity: i64,
@@ -231,6 +259,16 @@ pub struct Capacity {
 
 impl From<VolumeCapacitySnapshot> for Capacity {
     fn from(capacity: VolumeCapacitySnapshot) -> Self {
+        Self {
+            total_capacity: capacity.total_capacity,
+            available_capacity: capacity.available_capacity,
+            available_capacity_for_important_usage: capacity.available_capacity_for_important_usage,
+        }
+    }
+}
+
+impl From<Capacity> for VolumeCapacitySnapshot {
+    fn from(capacity: Capacity) -> Self {
         Self {
             total_capacity: capacity.total_capacity,
             available_capacity: capacity.available_capacity,
@@ -408,8 +446,88 @@ pub enum Failure {
     Posix {
         code: i32,
     },
+    /// A saved scan could not be read or written: the case of Swift's
+    /// `ScanArchiveError` and what it says.
+    Archive {
+        case: &'static str,
+        detail: String,
+    },
     /// A fault in the engine or its caller.
     Internal {
         message: String,
     },
+}
+
+/// Two scans to compare; their trees are passed along.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Comparison {
+    pub before: ComparedScan,
+    pub after: ComparedScan,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ComparedScan {
+    pub target: Target,
+    pub warnings: Vec<Warning>,
+}
+
+/// Capacity to account for in a scan of a volume.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reconciliation {
+    pub target: Target,
+    pub capacity: Capacity,
+    pub has_active_exclusions: bool,
+}
+
+/// A scan to save; its tree is passed along.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveExport {
+    pub path: String,
+    pub app_version: Option<String>,
+    pub format_version: i64,
+    pub keep_both: bool,
+    /// A UUID.
+    pub id: String,
+    pub target: Target,
+    pub started_at: f64,
+    pub finished_at: Option<f64>,
+    pub is_complete: bool,
+    pub warnings: Vec<Warning>,
+    pub options: Option<Options>,
+    pub volume_capacity: Option<Capacity>,
+}
+
+/// A path to read or one that was written.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ArchivePath {
+    pub path: String,
+}
+
+/// Swift `ScanArchiveProgress`; the app has its own messages.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveProgress {
+    pub phase: &'static str,
+    pub completed: usize,
+    pub total: Option<usize>,
+}
+
+/// What an opened scan holds besides its manifest and tree.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveContents {
+    pub warnings: Vec<Warning>,
+}
+
+/// What a preview holds besides the manifest.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivePreview {
+    pub archive_size: i64,
+    pub total_allocated_size: i64,
+    pub total_logical_size: i64,
+    pub file_count: i64,
+    pub directory_count: i64,
+    pub accessible_item_count: i64,
+    pub inaccessible_item_count: i64,
 }

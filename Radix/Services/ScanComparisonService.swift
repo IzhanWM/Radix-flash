@@ -454,6 +454,9 @@ nonisolated struct ScanComparisonService: Sendable {
 
     func compare(before: ScanSnapshot, after: ScanSnapshot) async throws -> ScanComparison {
         try Task.checkCancellation()
+        if profileReporter == nil, let tree = before.treeStore.rustTree, let laterTree = after.treeStore.rustTree {
+            return try tree.comparison(of: before, with: after, laterTree: laterTree)
+        }
         let matchingStartedAt = profileStart()
         let (beforeStore, afterStore) = try RustTree.storesToCompare(before.treeStore, after.treeStore)
         let match = try await ScanComparisonMatch(before: beforeStore, after: afterStore)

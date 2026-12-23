@@ -128,11 +128,19 @@ nonisolated final class IncrementalScanService: ScanEventStreaming, Sendable {
                     let history: FileSystemEventHistory
                     do {
                         cutoff = try self.eventHistoryProvider.currentCheckpoint(for: target.url)
-                        history = try await self.eventHistoryProvider.history(
-                            for: target.url,
-                            since: previousCheckpoint,
-                            through: cutoff
-                        )
+                        if IncrementalRescan.readsHistoryInRust(
+                            from: baseline, insteadOf: self.eventHistoryProvider
+                        ) {
+                            history = FileSystemEventHistory(
+                                since: previousCheckpoint, through: cutoff, events: [], isUnread: true
+                            )
+                        } else {
+                            history = try await self.eventHistoryProvider.history(
+                                for: target.url,
+                                since: previousCheckpoint,
+                                through: cutoff
+                            )
+                        }
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {

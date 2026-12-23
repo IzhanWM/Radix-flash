@@ -134,6 +134,23 @@ struct RustTreeTests {
     }
 
     @Test
+    func testDiscardPileMarks() async throws {
+        try await withTrees { root, rust, swift in
+            func overlay(_ store: FileTreeStore) -> DiscardPileVisualizationOverlay {
+                DiscardPileVisualizationOverlay(
+                    renderedNodeIDs: [root, root + "/a", root + "/a/deep", root + "/b"],
+                    renderedAggregateContainerNodeIDs: [root + "/b"],
+                    queuedRootNodeIDs: [root + "/a/deep", root + "/b/tiny1"],
+                    movingToTrashRootNodeIDs: [root + "/a/file2.dat"],
+                    treeStore: DiskMapTreeStore(store)
+                )
+            }
+            #expect(overlay(rust) == overlay(swift))
+            #expect(!overlay(swift).queuedNodeIDs.isEmpty)
+        }
+    }
+
+    @Test
     func testCharts() async throws {
         func isClose(_ lhs: Double, _ rhs: Double) -> Bool { abs(lhs - rhs) < 1e-9 }
         try await withTrees { root, rust, swift in

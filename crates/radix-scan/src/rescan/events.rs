@@ -63,11 +63,54 @@ impl FileSystemEventFlags {
         .find_map(|(flags, reason)| self.intersects(flags).then_some(reason))
     }
 
+    /// Whether the event stands for others that are missing.
+    #[must_use]
+    pub fn invalidates_history(self) -> bool {
+        self.intersects(
+            Self::USER_DROPPED | Self::KERNEL_DROPPED | Self::EVENT_IDS_WRAPPED | Self::ROOT_CHANGED,
+        )
+    }
+
+    /// Maps raw `kFSEventStreamEventFlag…` bits. Those without a meaning here
+    /// are dropped.
+    #[must_use]
+    pub fn from_fsevents(raw: u32) -> Self {
+        RAW_FLAGS
+            .iter()
+            .filter(|(source, _)| raw & source != 0)
+            .fold(Self::default(), |flags, (_, flag)| flags | *flag)
+    }
+
     #[must_use]
     pub fn concerns_linked_file(self) -> bool {
         self.intersects(Self::ITEM_IS_HARD_LINK | Self::ITEM_IS_LAST_HARD_LINK | Self::ITEM_CLONED)
     }
 }
+
+/// `kFSEventStreamEventFlag…` values from `FSEvents.h`.
+const RAW_FLAGS: [(u32, FileSystemEventFlags); 21] = [
+    (0x0000_0001, FileSystemEventFlags::MUST_SCAN_SUBDIRECTORIES),
+    (0x0000_0002, FileSystemEventFlags::USER_DROPPED),
+    (0x0000_0004, FileSystemEventFlags::KERNEL_DROPPED),
+    (0x0000_0008, FileSystemEventFlags::EVENT_IDS_WRAPPED),
+    (0x0000_0020, FileSystemEventFlags::ROOT_CHANGED),
+    (0x0000_0040, FileSystemEventFlags::VOLUME_MOUNTED),
+    (0x0000_0080, FileSystemEventFlags::VOLUME_UNMOUNTED),
+    (0x0000_0100, FileSystemEventFlags::ITEM_CREATED),
+    (0x0000_0200, FileSystemEventFlags::ITEM_REMOVED),
+    (0x0000_0400, FileSystemEventFlags::ITEM_METADATA_MODIFIED), // inode metadata
+    (0x0000_0800, FileSystemEventFlags::ITEM_RENAMED),
+    (0x0000_1000, FileSystemEventFlags::ITEM_MODIFIED),
+    (0x0000_2000, FileSystemEventFlags::ITEM_METADATA_MODIFIED), // Finder info
+    (0x0000_4000, FileSystemEventFlags::ITEM_METADATA_MODIFIED), // owner
+    (0x0000_8000, FileSystemEventFlags::ITEM_METADATA_MODIFIED), // xattr
+    (0x0001_0000, FileSystemEventFlags::ITEM_IS_FILE),
+    (0x0002_0000, FileSystemEventFlags::ITEM_IS_DIRECTORY),
+    (0x0004_0000, FileSystemEventFlags::ITEM_IS_SYMBOLIC_LINK),
+    (0x0010_0000, FileSystemEventFlags::ITEM_IS_HARD_LINK),
+    (0x0020_0000, FileSystemEventFlags::ITEM_IS_LAST_HARD_LINK),
+    (0x0040_0000, FileSystemEventFlags::ITEM_CLONED),
+];
 
 impl BitOr for FileSystemEventFlags {
     type Output = Self;

@@ -28,7 +28,7 @@ The Rust rewrite lives next to the Swift app; see `docs/rust-migration-plan.md`.
 
 - `crates/radix-ffi` is the library the SwiftUI app loads. A finished scan stays in Rust: `FileTreeStore` reads it through `RustTree`, and `materialized` copies it for features that still run in Swift. Changing a function, a message or a layout there means changing the `Radix/Services/Rust*.swift` files and both ABI version numbers. `RustTreeTests` and `RustScanEngineTests` compare the two implementations.
 - `crates/radix-scan/src/rescan` is a port of `IncrementalRescan.swift`; when upstream changes that file, change both. `RustRescan.swift` picks which one runs.
-- `crates/radix-archive` is not used by the app yet; see "Moving the rest" in the plan.
+- `crates/radix-archive` saves and opens scans for the app. Its format must stay that of `ScanArchiveTreeCodec.swift`, byte for byte readable by both.
 - `crates/radix-core` and `crates/radix-charts` must stay free of macOS-only dependencies so they build and test on Linux. `radix-charts` produces plain shapes and must not depend on a UI toolkit.
 - macOS-only code goes behind `#[cfg(target_os = "macos")]`. On Linux it can be type-checked with the Apple-target clippy commands, but not linked or run.
 - Per-CPU tuning (`x86-64-v3` for Intel, `apple-m1` for Apple silicon) is set in `.cargo/config.toml`; do not override it in code.

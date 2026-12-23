@@ -140,21 +140,74 @@ struct RustScanEngineTests {
             let after = try await snapshot(from: ScanEngine().scan(
                 target: before.target, options: ScanOptions(includeHiddenFiles: true)
             ))
-            func differences(_ before: FileTreeStore, _ after: FileTreeStore) async throws -> [[String]] {
-                let match = try await ScanComparisonMatch(before: before, after: after)
-                return [
-                    match.removed.map { "\(before.node(at: $0)?.id ?? "") \(match.beforeAllocatedSize(at: $0))" },
-                    match.added.map { "\(after.node(at: $0)?.id ?? "") \(match.afterAllocatedSize(at: $0))" },
-                    match.resized.map {
-                        "\(before.node(at: $0.before)?.id ?? "") \(match.beforeAllocatedSize(at: $0.before))"
-                            + " \(match.afterAllocatedSize(at: $0.after))"
-                    }
-                ]
-            }
-            let expected = try await differences(try inSwift(before).treeStore, try inSwift(after).treeStore)
-            #expect(expected[0].count == 1 && expected[1].count == 1 && !expected[2].isEmpty)
-            #expect(try await differences(before.treeStore, after.treeStore) == expected)
+            let rust = try await ScanComparisonService().compare(before: before, after: after)
+            let swift = try await ScanComparisonService().compare(before: inSwift(before), after: inSwift(after))
+            #expect(swift.rows.map(\.kind) == [.added, .removed])
+            #expect(rust.rows == swift.rows)
+            #expect(rust.summary == swift.summary)
+            #expect(rust.changeTree == swift.changeTree)
         }
+    }
+
+    /// Each engine must open what the other saved.
+    @Test
+    func testSavedScansMatch() async throws {
+        try await withChangedScan { baseline, _ in
+            let folder = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            // Swift reads whatever has its phases measured.
+            let swiftService = ScanArchiveService(importProfileReporter: { _, _ in })
+            let swiftBaseline = try inSwift(baseline)
+            for (name, snapshot) in [("Rust", baseline), ("Swift", swiftBaseline)] {
+                let url = folder.appending(path: "\(name).radixscan", directoryHint: .isDirectory)
+                _ = try await ScanArchiveService().export(
+                    snapshot: snapshot, to: url, options: .init(appVersion: "Tests")
+                )
+                let rust = try await ScanArchiveService().importSnapshot(from: url).snapshot
+                let swift = try await swiftService.importSnapshot(from: url).snapshot
+                #expect(rust.treeStore.rustTree != nil && swift.treeStore.rustTree == nil)
+                for imported in [rust, swift] {
+                    #expect(imported.id == baseline.id && imported.target.id == baseline.target.id)
+                    #expect(imported.scanOptions == baseline.scanOptions)
+                    #expect(summary(imported.treeStore) == summary(baseline.treeStore))
+                }
+                let preview = try await ScanArchiveService().previewSnapshot(from: url)
+                #expect(preview.nodeCount == baseline.treeStore.nodeCount)
+                #expect(preview.appVersion == "Tests")
+            }
+        }
+    }
+
+    @Test
+    func testCapacityEntriesMatch() async throws {
+        try await withChangedScan { baseline, _ in
+            let target = ScanTarget(
+                id: baseline.target.id, url: baseline.target.url, displayName: "Disk", kind: .volume
+            )
+            var stores = (rust: baseline.treeStore, swift: try inSwift(baseline).treeStore)
+            // Adds the entry, changes it and removes it again.
+            for used in [2_000_000_000, 3_000_000_000, 0] as [Int64] {
+                let capacity = VolumeCapacitySnapshot(totalCapacity: used, availableCapacity: 0)
+                func reconciled(_ store: FileTreeStore) -> FileTreeStore {
+                    VolumeCapacityAccounting.reconciledStore(
+                        store, target: target, capacity: capacity, hasActiveExclusions: false
+                    )
+                }
+                stores = (reconciled(stores.rust), reconciled(stores.swift))
+                #expect(stores.rust.rustTree != nil && stores.swift.rustTree == nil)
+                #expect(summary(stores.rust) == summary(stores.swift))
+            }
+        }
+    }
+
+    @Test
+    func testCheckpointsMatch() throws {
+        let engine = try #require(RustScanEngine.shared)
+        let folder = FileManager.default.homeDirectoryForCurrentUser
+        let checkpoint = try engine.checkpoint(for: folder)
+        let volume = try DarwinFileSystemEventHistoryProvider.volumeContext(for: folder)
+        #expect(checkpoint.volumeUUID == volume.uuid.lowercased())
+        #expect(checkpoint.eventID > 0)
     }
 
     @Test

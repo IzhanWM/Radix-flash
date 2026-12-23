@@ -102,6 +102,8 @@ nonisolated struct FileSystemEventHistory: Sendable {
     let since: ScanIncrementalCheckpoint
     let through: ScanIncrementalCheckpoint
     let events: [FileSystemEventRecord]
+    /// Whether Rust still has to read the events between the two checkpoints.
+    var isUnread = false
 }
 
 nonisolated enum IncrementalRescanFallbackReason: String, Codable, Hashable, Sendable {

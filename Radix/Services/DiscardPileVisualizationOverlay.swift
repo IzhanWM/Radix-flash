@@ -101,6 +101,23 @@ nonisolated struct DiscardPileVisualizationOverlay: Equatable, Sendable {
             return
         }
 
+        if let chartStore = treeStore as? DiskMapTreeStore, let nodes = RustTree.markedNodes(
+            in: chartStore,
+            renderedNodeIDs: renderedNodeIDs,
+            aggregateContainerNodeIDs: renderedAggregateContainerNodeIDs,
+            queuedRootNodeIDs: queuedRootNodeIDs,
+            movingRootNodeIDs: movingToTrashRootNodeIDs
+        ) {
+            queuedNodeIDs = nodes.queued
+            self.queuedRootNodeIDs = nodes.queuedRoots
+            containingQueuedNodeIDs = nodes.containingQueued
+            movingToTrashNodeIDs = nodes.moving
+            self.movingToTrashRootNodeIDs = nodes.movingRoots
+            containingMovingToTrashNodeIDs = nodes.containingMoving
+            aggregateRoleByContainerNodeID = nodes.roleByContainerID
+            return
+        }
+
         let memberships = Self.renderedMemberships(
             renderedNodeIDs: renderedNodeIDs,
             queuedRootNodeIDs: queuedRootNodeIDs,

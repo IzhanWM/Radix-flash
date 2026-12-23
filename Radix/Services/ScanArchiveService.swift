@@ -290,6 +290,12 @@ nonisolated struct ScanArchiveService: ScanArchiveServicing {
         options: ScanArchiveExportOptions = ScanArchiveExportOptions()
     ) async throws -> ScanArchiveExportResult {
         try Task.checkCancellation()
+        if let rustEngine = RustScanEngine.shared, let tree = snapshot.treeStore.rustTree {
+            return try await rustEngine.export(
+                snapshot, tree: tree, to: destinationURL, options: options,
+                appVersion: options.appVersion ?? Self.currentAppVersion()
+            )
+        }
         guard snapshot.isComplete else {
             throw ScanArchiveError.incompleteSnapshot
         }
@@ -425,6 +431,9 @@ nonisolated struct ScanArchiveService: ScanArchiveServicing {
 
     func previewSnapshot(from sourceURL: URL) async throws -> ScanArchivePreview {
         try Task.checkCancellation()
+        if importProfileReporter == nil, let rustEngine = RustScanEngine.shared {
+            return try await rustEngine.previewSnapshot(from: sourceURL)
+        }
         let manifest = try readValidatedManifest(from: sourceURL)
         let sectionEncodings = try resolvedSectionEncodings(for: manifest)
         let statsURL = try sectionURL(
@@ -463,6 +472,10 @@ nonisolated struct ScanArchiveService: ScanArchiveServicing {
         from sourceURL: URL,
         progressReporter: ScanArchiveProgressReporter? = nil
     ) async throws -> ScanArchiveImportResult {
+        // Only the Swift code measures its phases.
+        if importProfileReporter == nil, let rustEngine = RustScanEngine.shared {
+            return try await rustEngine.importSnapshot(from: sourceURL, progressReporter: progressReporter)
+        }
         let metadataStartedAt = importProfileStart()
         try Task.checkCancellation()
         progressReporter?.report(ScanArchiveProgress(

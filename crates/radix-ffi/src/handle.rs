@@ -8,27 +8,33 @@
 //! tree; [`NO_NODE`] stands for none. Single nodes are read with small direct
 //! calls; everything larger goes through [`radix_tree_call`].
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
 
 use radix_charts::color::ColorToken;
 use radix_charts::geometry::Size;
+use radix_charts::overlay::{DiscardPileVisualizationOverlay, DiscardPileVisualizationOverlayRole as Role};
 use radix_charts::source::DiskMapTreeStore;
 use radix_charts::{sunburst, treemap};
 use radix_core::browser::{
     AllocatedSizeFilter, FileBrowserQuery, FileNodeTableComparator, FileSearchService, ItemKindFilter,
     SizeRelation, SortField, SortOrder,
 };
-use radix_core::comparison::ScanComparisonMatch;
+use radix_core::comparison::ScanComparisonService;
+use radix_core::record::ScanWarning;
 use radix_core::store::{FileTreeStore, StoreError};
+use radix_core::volume::reconciled_store;
 use radix_core::{Cancelled, NodeIndex};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
-use crate::Status;
+use crate::comparison::encode_comparison;
+use crate::message::{ComparedScan, Comparison, Reconciliation};
 use crate::tree::{Block, IdentityParts, encode, encode_summaries, node_flags};
+use crate::{Status, snapshot};
 
 /// No such node.
 pub const NO_NODE: u32 = u32::MAX;
@@ -89,14 +95,16 @@ pub enum Operation {
     Search = 8,
     /// No request or result; frees the search index.
     DropSearchIndex = 9,
-    /// No request; what differs in the other tree, a later scan. A count, then
-    /// the index and size of each node only found here; the same for the other
-    /// tree; and a count, then index and size here and there of each resized
-    /// node. Sizes credit shared blocks to the same file in both trees.
+    /// [`Comparison`] with the other tree, that of a later scan; the block that
+    /// [`crate::comparison`] describes.
     Compare = 10,
     /// [`NodeId`]; the address of a new tree with the other one in that node's
     /// place, or nothing if there is no such node.
     Replace = 11,
+    /// [`Marks`]; JSON [`MarkedNodes`].
+    MarkNodes = 12,
+    /// [`Reconciliation`]; a new tree's address.
+    ReconcileCapacity = 13,
 }
 
 impl Operation {
@@ -113,6 +121,8 @@ impl Operation {
             Self::DropSearchIndex,
             Self::Compare,
             Self::Replace,
+            Self::MarkNodes,
+            Self::ReconcileCapacity,
         ]
         .into_iter()
         .find(|operation| *operation as u32 == value)
@@ -153,6 +163,64 @@ pub struct Layout {
 pub struct FreeSpace {
     pub bytes: i64,
     pub name: String,
+}
+
+/// Items in the Discard Pile or on their way to the Trash, to mark in a chart.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marks {
+    pub rendered_node_ids: HashSet<String>,
+    /// The folders whose small items the chart groups.
+    pub aggregate_container_node_ids: HashSet<String>,
+    pub queued_root_node_ids: HashSet<String>,
+    pub moving_root_node_ids: HashSet<String>,
+    pub free_space: Option<FreeSpace>,
+}
+
+/// Swift `DiscardPileVisualizationOverlay`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkedNodes {
+    pub queued: HashSet<String>,
+    pub queued_roots: HashSet<String>,
+    pub containing_queued: HashSet<String>,
+    pub moving: HashSet<String>,
+    pub moving_roots: HashSet<String>,
+    pub containing_moving: HashSet<String>,
+    pub aggregate_roles: HashMap<String, &'static str>,
+}
+
+impl Marks {
+    fn nodes(&self, store: &FileTreeStore) -> MarkedNodes {
+        let overlay = DiscardPileVisualizationOverlay::new(
+            &self.rendered_node_ids,
+            &self.aggregate_container_node_ids,
+            &self.queued_root_node_ids,
+            &self.moving_root_node_ids,
+            &chart_tree(store, self.free_space.as_ref()),
+        );
+        let role = |role: &Role| match role {
+            Role::QueuedRoot => "queuedRoot",
+            Role::QueuedDescendant => "queuedDescendant",
+            Role::ContainsQueuedItem => "containsQueuedItem",
+            Role::MovingToTrashRoot => "movingToTrashRoot",
+            Role::MovingToTrashDescendant => "movingToTrashDescendant",
+            Role::ContainsMovingToTrashItem => "containsMovingToTrashItem",
+        };
+        MarkedNodes {
+            aggregate_roles: overlay
+                .aggregate_roles()
+                .iter()
+                .map(|(id, value)| (id.clone(), role(value)))
+                .collect(),
+            queued: overlay.queued_node_ids,
+            queued_roots: overlay.queued_root_node_ids,
+            containing_queued: overlay.containing_queued_node_ids,
+            moving: overlay.moving_to_trash_node_ids,
+            moving_roots: overlay.moving_to_trash_root_node_ids,
+            containing_moving: overlay.containing_moving_to_trash_node_ids,
+        }
+    }
 }
 
 /// A search of the whole tree.
@@ -451,7 +519,7 @@ impl Tree {
             Operation::Treemap => {
                 let layout: Layout = parse(request)?;
                 let segments = treemap::segments(
-                    &layout.tree(store),
+                    &chart_tree(store, layout.free_space.as_ref()),
                     &layout.root_id,
                     layout.depth_limit,
                     Size::new(layout.width, layout.height),
@@ -463,7 +531,7 @@ impl Tree {
             Operation::Sunburst => {
                 let layout: Layout = parse(request)?;
                 let segments = sunburst::segments(
-                    &layout.tree(store),
+                    &chart_tree(store, layout.free_space.as_ref()),
                     &layout.root_id,
                     layout.depth_limit,
                     sunburst::DEFAULT_MINIMUM_ANGLE,
@@ -500,36 +568,47 @@ impl Tree {
                 None
             }
             Operation::Compare => {
-                let differences = ScanComparisonMatch::new(store, other()?, check)?;
-                let mut block = Block::default();
-                for nodes in [&differences.removed, &differences.added] {
-                    block.u64(nodes.len() as u64);
-                    for node in nodes {
-                        block.settled_node(node);
-                    }
-                }
-                block.u64(differences.resized.len() as u64);
-                for (before, after) in &differences.resized {
-                    block.settled_node(before);
-                    block.settled_node(after);
-                }
-                Some(block.0)
+                let Comparison { before, after } = parse(request)?;
+                let snapshot = |scan: ComparedScan, store| {
+                    let warnings = scan.warnings.into_iter().map(ScanWarning::from).collect();
+                    snapshot(&scan.target.into(), store, warnings, HashMap::new())
+                };
+                let (before, after) = (snapshot(before, store), snapshot(after, other()?));
+                let check = RefCell::new(check);
+                let comparison =
+                    ScanComparisonService::new().compare(&before, &after, || check.borrow_mut()())?;
+                Some(encode_comparison(&comparison, store, &after.tree_store))
             }
             Operation::Replace => {
                 let NodeId { node_id } = parse(request)?;
                 store.replacing_node(&node_id, other()?, check)?.map(new_tree)
             }
+            Operation::MarkNodes => {
+                let marks: Marks = parse(request)?;
+                Some(crate::json(&marks.nodes(store)))
+            }
+            Operation::ReconcileCapacity => {
+                let Reconciliation {
+                    target,
+                    capacity,
+                    has_active_exclusions,
+                } = parse(request)?;
+                Some(new_tree(reconciled_store(
+                    store,
+                    &target.into(),
+                    Some(&capacity.into()),
+                    has_active_exclusions,
+                )))
+            }
         })
     }
 }
 
-impl Layout {
-    fn tree(&self, store: &FileTreeStore) -> DiskMapTreeStore {
-        match &self.free_space {
-            None => DiskMapTreeStore::new(store.clone()),
-            Some(space) => {
-                DiskMapTreeStore::with_free_space(store.clone(), space.bytes, space.name.clone(), None)
-            }
+fn chart_tree(store: &FileTreeStore, free_space: Option<&FreeSpace>) -> DiskMapTreeStore {
+    match free_space {
+        None => DiskMapTreeStore::new(store.clone()),
+        Some(space) => {
+            DiskMapTreeStore::with_free_space(store.clone(), space.bytes, space.name.clone(), None)
         }
     }
 }
@@ -585,7 +664,7 @@ fn new_tree(store: FileTreeStore) -> Vec<u8> {
     Tree::into_address(store).to_le_bytes().to_vec()
 }
 
-fn raw(index: Option<NodeIndex>) -> u32 {
+pub(crate) fn raw(index: Option<NodeIndex>) -> u32 {
     index.map_or(NO_NODE, NodeIndex::raw)
 }
 

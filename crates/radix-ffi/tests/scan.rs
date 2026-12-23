@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 
+use radix_engine::archive::{radix_archive_export, radix_archive_import, radix_archive_preview};
 use radix_engine::handle::{
     INFO_WORDS, NO_NODE, NODE_WORDS, Operation, Tree, radix_tree_call, radix_tree_children, radix_tree_find,
     radix_tree_free, radix_tree_info, radix_tree_node, radix_tree_parent,
@@ -44,10 +45,12 @@ extern "C" fn collect(context: *mut c_void, kind: u32, bytes: *const u8, length:
     }
 }
 
+fn target(path: &str) -> serde_json::Value {
+    serde_json::json!({ "id": path, "path": path, "displayName": "scan", "isVolume": false })
+}
+
 fn request(path: &str) -> String {
-    let target = serde_json::json!({
-        "id": path, "path": path, "displayName": "scan", "isVolume": false,
-    });
+    let target = target(path);
     serde_json::json!({
         "target": target,
         "scanTarget": target,
@@ -409,13 +412,21 @@ fn a_rescan_reads_changed_folders_and_reports_differences() {
     // The same totals as those of a new scan.
     assert_eq!(after.info()[3..9], scanned(&root).info()[3..9]);
 
-    let differences = before
-        .call_with(Some(&after), Operation::Compare, &serde_json::Value::Null)
+    let side = serde_json::json!({ "target": target(root.0.to_str().unwrap()), "warnings": [] });
+    let comparison = before
+        .call_with(
+            Some(&after),
+            Operation::Compare,
+            &serde_json::json!({ "before": side, "after": side }),
+        )
         .unwrap();
-    assert_eq!(u64_at(&differences, 0), 1);
-    assert_eq!(u32_at(&differences, 8), before.find(&id("/changed/file.dat")));
-    assert_eq!(u64_at(&differences, 20), 1);
-    assert_eq!(u32_at(&differences, 28), after.find(&id("/changed/new.dat")));
+    // Growth, shrinkage and the number of rows.
+    assert!(u64_at(&comparison, 0) >= 90_000 && u64_at(&comparison, 8) >= 50_000);
+    assert_eq!(u64_at(&comparison, 16), 2);
+    // The largest change comes first: an added file, only in the later tree.
+    assert_eq!(u32_at(&comparison, 24), 0);
+    assert_eq!(u32_at(&comparison, 28), NO_NODE);
+    assert_eq!(u32_at(&comparison, 32), after.find(&id("/changed/new.dat")));
 
     let (outcome, tree) = rescanned(&after, None, &root, &changes(serde_json::json!([])));
     assert_eq!(outcome["kind"], "unchanged");
@@ -488,4 +499,114 @@ fn an_expanded_scan_names_the_folders_it_opened() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The events of a call that must succeed.
+fn events(call: impl FnOnce(*mut c_void) -> i32) -> Events {
+    let mut events = Events::new();
+    let status = call((&raw mut events).cast());
+    assert_eq!(status, Status::Finished as i32, "{events:?}");
+    events
+}
+
+fn message(events: &Events, kind: EventKind) -> serde_json::Value {
+    let (_, bytes) = events.iter().find(|(found, _)| *found == kind as u32).unwrap();
+    serde_json::from_slice(bytes).unwrap()
+}
+
+#[test]
+fn a_saved_scan_opens_again() {
+    let root = TempDir::new();
+    fs::create_dir(root.0.join("folder")).unwrap();
+    fs::write(root.0.join("folder/file.dat"), vec![1; 50_000]).unwrap();
+    let tree = scanned(&root);
+    let saved = TempDir::new();
+    let path = saved.0.join("Scan.radixscan");
+    let warning = serde_json::json!({
+        "path": "/x", "message": "m", "category": "permissionDenied", "affectsCoverage": true,
+    });
+    let request = serde_json::json!({
+        "path": path, "appVersion": "1.0", "formatVersion": 6, "keepBoth": false,
+        "id": "11111111-2222-3333-4444-555555555555", "target": target(root.0.to_str().unwrap()),
+        "startedAt": 10.0, "finishedAt": 20.0, "isComplete": true, "warnings": [warning],
+    })
+    .to_string();
+    // SAFETY: everything passed is live for the call.
+    let exported = events(|context| unsafe {
+        radix_archive_export(
+            tree.0,
+            request.as_ptr(),
+            request.len(),
+            std::ptr::null(),
+            context,
+            collect,
+        )
+    });
+    assert_eq!(
+        message(&exported, EventKind::ArchivePath)["path"],
+        path.to_str().unwrap()
+    );
+
+    let request = serde_json::json!({ "path": path }).to_string();
+    // SAFETY: as above.
+    let preview = events(|context| unsafe {
+        radix_archive_preview(
+            request.as_ptr(),
+            request.len(),
+            std::ptr::null(),
+            context,
+            collect,
+        )
+    });
+    assert_eq!(message(&preview, EventKind::ArchivePreview)["fileCount"], 1);
+    // SAFETY: as above.
+    let imported = events(|context| unsafe {
+        radix_archive_import(
+            request.as_ptr(),
+            request.len(),
+            std::ptr::null(),
+            context,
+            collect,
+        )
+    });
+    let manifest = message(&imported, EventKind::ArchiveManifest);
+    assert_eq!(manifest["snapshot"]["id"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(
+        message(&imported, EventKind::ArchiveContents)["warnings"],
+        serde_json::json!([warning])
+    );
+    let (_, address) = imported
+        .iter()
+        .find(|(kind, _)| *kind == EventKind::Tree as u32)
+        .unwrap();
+    assert_eq!(Handle::new(address).info()[3..9], tree.info()[3..9]);
+}
+
+#[test]
+fn marks_and_capacity_come_from_the_tree() {
+    let root = TempDir::new();
+    let id = |path: &str| format!("{}{path}", root.0.display());
+    fs::create_dir(root.0.join("folder")).unwrap();
+    fs::write(root.0.join("folder/file.dat"), vec![1; 50_000]).unwrap();
+    let tree = scanned(&root);
+    let request = serde_json::json!({
+        "renderedNodeIds": [id("/folder"), id("/folder/file.dat")], "aggregateContainerNodeIds": [],
+        "queuedRootNodeIds": [id("/folder")], "movingRootNodeIds": [],
+    });
+    let marks: serde_json::Value =
+        serde_json::from_slice(&tree.call(Operation::MarkNodes, &request).unwrap()).unwrap();
+    assert_eq!(marks["queued"].as_array().unwrap().len(), 2);
+    assert_eq!(marks["queuedRoots"], serde_json::json!([id("/folder")]));
+
+    let mut volume = target(root.0.to_str().unwrap());
+    volume["isVolume"] = true.into();
+    let used: u64 = 1 << 30;
+    let request = serde_json::json!({
+        "target": volume, "hasActiveExclusions": false,
+        "capacity": { "totalCapacity": used, "availableCapacity": 0 },
+    });
+    let address = tree.call(Operation::ReconcileCapacity, &request).unwrap();
+    let reconciled = Handle::new(&address);
+    assert_eq!(reconciled.info()[0], tree.info()[0] + 1);
+    assert_eq!(reconciled.info()[3], used);
 }

@@ -3,6 +3,14 @@ import Foundation
 /// Rescans in Rust (`crates/radix-scan/src/rescan`) when it holds the tree, and
 /// with `IncrementalRescan` otherwise. The two work the same way.
 nonisolated extension IncrementalRescan {
+    /// Whether the real change log can go straight to Rust's rescan.
+    static func readsHistoryInRust(
+        from baseline: ScanSnapshot, insteadOf provider: any FileSystemEventHistoryProviding
+    ) -> Bool {
+        provider is DarwinFileSystemEventHistoryProvider
+            && RustScanEngine.shared != nil && baseline.treeStore.rustTree != nil
+    }
+
     /// Reads the folders that changed since the scan.
     static func outcome(
         engine: ScanEngine,
@@ -23,13 +31,18 @@ nonisolated extension IncrementalRescan {
             ).run(history: history, relistingDirectoryPaths: relistingDirectoryPaths)
         }
         let cancellation = ParallelCancellation()
+        // Rust also looks for open files when it reads the history.
         let openFiles = try await withTaskCancellationHandler {
-            try filesOpenForWriting(cancellation)
+            try history.isUnread ? [] : filesOpenForWriting(cancellation)
         } onCancel: {
             cancellation.cancel()
         }
         let changes = RustMessage.Update.Changes(
             since: history.since.capturedAt.timeIntervalSinceReferenceDate,
+            history: history.isUnread ? RustMessage.Update.Changes.History(
+                since: .init(volumeUuid: history.since.volumeUUID, eventId: history.since.eventID),
+                through: .init(volumeUuid: history.through.volumeUUID, eventId: history.through.eventID)
+            ) : nil,
             events: history.events.map {
                 .init(path: $0.path, flags: $0.flags.rawValue, fileId: $0.fileID)
             },

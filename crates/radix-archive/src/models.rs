@@ -309,6 +309,12 @@ impl ScanArchiveDocument {
         }
     }
 
+    /// The manifest as an archive stores it.
+    #[must_use]
+    pub fn encoded(&self) -> Vec<u8> {
+        self.to_json().to_bytes(json::Layout::Compact)
+    }
+
     pub(crate) fn to_json(&self) -> Json {
         ObjectBuilder::new()
             .field("format", &self.format)

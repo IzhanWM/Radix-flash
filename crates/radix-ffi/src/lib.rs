@@ -11,11 +11,15 @@
 //!   through a callback on that same thread.
 //! - [`radix_engine_rescan`] — brings a finished scan up to date in the same
 //!   way.
+//! - [`radix_engine_checkpoint`] — the current position in the change log.
+//! - `radix_archive_*` — saves and opens scans; see [`archive`].
 //! - `radix_tree_*` — a finished scan's tree stays in Rust, and the app reads
 //!   and changes it through a handle; see [`handle`].
 //!
 //! Small messages are JSON; larger results are packed binary.
 
+pub mod archive;
+pub mod comparison;
 pub mod handle;
 pub mod message;
 pub mod tree;
@@ -31,17 +35,20 @@ use radix_core::snapshot::{ScanSnapshot, ScanTarget, SnapshotSpec};
 use radix_core::store::FileTreeStore;
 use radix_scan::ScanError;
 use radix_scan::engine::{ScanDirectoryMaterialization, ScanEngine, ScanProgressEvent};
-use radix_scan::rescan::{Changes, IncrementalRescan, Outcome};
+use radix_scan::rescan::history::HistoryError;
+use radix_scan::rescan::{
+    Changes, FullScanRequired, IncrementalRescan, IncrementalRescanFallbackReason, Outcome,
+};
 use serde::de::DeserializeOwned;
 
 use crate::handle::Tree;
 use crate::message::{
-    ExpandedDirectories, Failure, Finished, Metrics, Request, RescanOutcome, RescanProgress, RescanRequest,
-    Update, Warning, expanded_directories,
+    ExpandedDirectories, Failure, Finished, History, Metrics, Request, RescanOutcome, RescanProgress,
+    RescanRequest, Update, Warning, expanded_directories,
 };
 
 /// Bumped whenever a function, a message or the tree layout changes.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// What an event callback carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +69,16 @@ pub enum EventKind {
     RescanProgress = 6,
     /// JSON [`RescanOutcome`], after [`Self::Tree`] if there is a new one.
     RescanOutcome = 7,
+    /// JSON [`message::ArchiveProgress`].
+    ArchiveProgress = 8,
+    /// A saved scan's manifest, as the archive stores it.
+    ArchiveManifest = 9,
+    /// JSON [`message::ArchiveContents`], after the tree.
+    ArchiveContents = 10,
+    /// JSON [`message::ArchivePreview`].
+    ArchivePreview = 11,
+    /// JSON [`message::ArchivePath`].
+    ArchivePath = 12,
 }
 
 /// How a scan or rescan ended.
@@ -190,6 +207,40 @@ pub unsafe extern "C" fn radix_engine_rescan(
     })
 }
 
+/// Sends the JSON [`message::Checkpoint`] for the volume that holds the folder
+/// at the UTF-8 `path`, or text that says why there is none, and returns a
+/// [`Status`].
+///
+/// # Safety
+/// `path` points at `length` readable bytes, and `output` accepts `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn radix_engine_checkpoint(
+    path: *const u8,
+    length: usize,
+    context: *mut c_void,
+    output: handle::OutputCallback,
+) -> i32 {
+    // SAFETY: readable, as the caller promises.
+    let path = unsafe { handle::bytes(path, length) };
+    // A panic must not unwind into Swift.
+    let result = catch_unwind(|| {
+        let path = std::str::from_utf8(path).map_err(|error| error.to_string())?;
+        radix_platform::checkpoint(path).map_err(|error| error.to_string())
+    });
+    let (status, bytes) = match result.unwrap_or_else(|_| Err("the engine stopped unexpectedly".to_owned())) {
+        Ok(checkpoint) => (
+            Status::Finished,
+            json(&message::Checkpoint {
+                volume_uuid: checkpoint.volume_uuid,
+                event_id: checkpoint.event_id,
+            }),
+        ),
+        Err(message) => (Status::Failed, message.into_bytes()),
+    };
+    output(context, status == Status::Failed, bytes.as_ptr(), bytes.len());
+    status as i32
+}
+
 /// # Safety
 /// `cancellation` is null or live.
 unsafe fn flag(cancellation: *const Cancellation) -> Arc<AtomicBool> {
@@ -292,16 +343,32 @@ fn rescan(
     let outcome = rescan.and_then(|rescan| match request.update {
         Update::Changes {
             since,
+            history,
             events,
             relisted_folders,
             files_open_for_writing,
         } => {
-            let changes = Changes {
+            let mut changes = Changes {
                 since: Timestamp::from_reference_seconds(since),
                 events: events.into_iter().map(Into::into).collect(),
                 relisted_folders,
                 files_open_for_writing,
             };
+            if let Some(History { since, through }) = history {
+                let path = &baseline.target.path;
+                match radix_platform::history(path, &since.into(), &through.into(), &check) {
+                    Ok(events) => changes.events = events,
+                    Err(HistoryError::Cancelled) => return Err(Cancelled),
+                    Err(error) => {
+                        return Ok(Some(Outcome::NeedsFullScan(FullScanRequired {
+                            reason: IncrementalRescanFallbackReason::EventHistoryUnavailable,
+                            diagnostic: Some(error.to_string()),
+                        })));
+                    }
+                }
+                let open_files = radix_platform::files_open_for_writing(&check)?;
+                changes.files_open_for_writing = open_files.into_iter().collect();
+            }
             rescan.run(&changes, &mut report).map(Some)
         }
         Update::Folder { path, warnings } => match contents {
@@ -335,7 +402,7 @@ fn rescan(
 }
 
 /// The parts of an earlier scan that a new one goes by.
-fn snapshot(
+pub(crate) fn snapshot(
     target: &ScanTarget,
     tree: &FileTreeStore,
     warnings: Vec<ScanWarning>,

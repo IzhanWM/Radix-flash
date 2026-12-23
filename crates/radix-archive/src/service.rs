@@ -74,6 +74,26 @@ pub enum ScanArchiveProgressPhase {
     OpeningSnapshot,
 }
 
+impl ScanArchiveProgressPhase {
+    /// Swift `rawValue`.
+    #[must_use]
+    pub const fn raw_value(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::WritingNodes => "writingNodes",
+            Self::WritingTopology => "writingTopology",
+            Self::WritingMetadata => "writingMetadata",
+            Self::ReadingManifest => "readingManifest",
+            Self::ReadingNodes => "readingNodes",
+            Self::ReadingTopology => "readingTopology",
+            Self::ValidatingTopology => "validatingTopology",
+            Self::ReadingMetadata => "readingMetadata",
+            Self::RebuildingSnapshot => "rebuildingSnapshot",
+            Self::OpeningSnapshot => "openingSnapshot",
+        }
+    }
+}
+
 /// One progress update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanArchiveProgress {
@@ -222,6 +242,7 @@ pub struct ScanArchivePreview {
     pub accessible_item_count: i64,
     pub inaccessible_item_count: i64,
     pub scan_options: Option<radix_core::snapshot::ScanOptions>,
+    pub manifest: ScanArchiveDocument,
 }
 
 impl ScanArchivePreview {
@@ -249,6 +270,7 @@ impl ScanArchivePreview {
             accessible_item_count: stats.accessible_item_count,
             inaccessible_item_count: stats.inaccessible_item_count,
             scan_options: manifest.snapshot.scan_options.clone(),
+            manifest: manifest.clone(),
         }
     }
 }

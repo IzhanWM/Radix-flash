@@ -90,6 +90,12 @@ pub struct DiscardPileVisualizationOverlay {
 }
 
 impl DiscardPileVisualizationOverlay {
+    /// The mark of each group of small items, by the folder that contains it.
+    #[must_use]
+    pub const fn aggregate_roles(&self) -> &HashMap<String, DiscardPileVisualizationOverlayRole> {
+        &self.aggregate_role_by_container_node_id
+    }
+
     /// No marks.
     #[must_use]
     pub fn empty() -> Self {

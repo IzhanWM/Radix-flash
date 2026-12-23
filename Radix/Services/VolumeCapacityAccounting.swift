@@ -39,6 +39,13 @@ nonisolated enum VolumeCapacityAccounting {
         hasActiveExclusions: Bool
     ) -> FileTreeStore {
         guard target.kind == .volume, let capacity else { return treeStore }
+        if let tree = treeStore.rustTree,
+           let updated = try? tree.reconcilingCapacity(
+               capacity, of: target, hasActiveExclusions: hasActiveExclusions
+           ),
+           let store = try? FileTreeStore(rustTree: updated) {
+            return store
+        }
 
         let root = treeStore.root
         let currentRootChildren = treeStore.children(of: root.id)

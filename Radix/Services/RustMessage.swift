@@ -44,7 +44,15 @@ nonisolated enum RustMessage {
                 let fileId: UInt64?
             }
 
+            /// Where to start and stop reading the change log. Without it, the
+            /// events and open files are those found here.
+            nonisolated struct History: Encodable, Sendable {
+                let since: Checkpoint
+                let through: Checkpoint
+            }
+
             let since: Double
+            var history: History?
             let events: [Event]
             let relistedFolders: [String]
             let filesOpenForWriting: [String]
@@ -57,6 +65,11 @@ nonisolated enum RustMessage {
 
         var changes: Changes?
         var folder: Folder?
+    }
+
+    nonisolated struct Checkpoint: Codable, Sendable {
+        let volumeUuid: String
+        let eventId: UInt64
     }
 
     nonisolated struct Identity: Codable {
@@ -209,6 +222,23 @@ nonisolated enum RustMessage {
         let kind: String
         let code: Int?
         let message: String?
+        let `case`: String?
+        let detail: String?
+
+        private var archiveError: ScanArchiveError {
+            let detail = detail ?? ""
+            return switch `case` ?? "" {
+            case "incompleteSnapshot": .incompleteSnapshot
+            case "invalidArchivePackage": .invalidArchivePackage(detail)
+            case "unsupportedFormat": .unsupportedFormat(detail)
+            case "unsupportedVersion": .unsupportedVersion(Int(detail) ?? 0)
+            case "topology": .topology(detail)
+            case "integrity": .integrity(detail)
+            case "stats": .stats(detail)
+            case "nodes": .nodes(detail)
+            default: .manifest(detail)
+            }
+        }
 
         func error(for target: ScanTarget) -> any Error {
             switch kind {
@@ -216,10 +246,75 @@ nonisolated enum RustMessage {
                 RustEngineError.cloudOnlyRoot
             case "missingRootNode":
                 RustEngineError.missingRootNode
+            case "archive":
+                archiveError
             case "posix":
                 NSError(domain: NSPOSIXErrorDomain, code: code ?? 0, userInfo: [NSURLErrorKey: target.url])
             default:
                 RustEngineError.other(message ?? kind)
+            }
+        }
+    }
+
+    nonisolated struct Comparison: Encodable {
+        nonisolated struct Scan: Encodable {
+            let target: Target
+            let warnings: [Warning]
+
+            init(_ snapshot: ScanSnapshot) {
+                target = Target(snapshot.target)
+                warnings = snapshot.scanWarnings.map(Warning.init)
+            }
+        }
+
+        let before: Scan
+        let after: Scan
+    }
+
+    nonisolated struct Reconciliation: Encodable {
+        let target: Target
+        let capacity: VolumeCapacitySnapshot
+        let hasActiveExclusions: Bool
+    }
+
+    nonisolated struct FreeSpace: Encodable {
+        let bytes: Int64
+        let name: String
+
+        init(_ node: FileNodeRecord) {
+            bytes = node.allocatedSize
+            name = node.name
+        }
+    }
+
+    nonisolated struct Marks: Encodable {
+        let renderedNodeIds: Set<String>
+        let aggregateContainerNodeIds: Set<String>
+        let queuedRootNodeIds: Set<String>
+        let movingRootNodeIds: Set<String>
+        let freeSpace: FreeSpace?
+    }
+
+    nonisolated struct MarkedNodes: Decodable {
+        let queued: Set<String>
+        let queuedRoots: Set<String>
+        let containingQueued: Set<String>
+        let moving: Set<String>
+        let movingRoots: Set<String>
+        let containingMoving: Set<String>
+        let aggregateRoles: [String: String]
+
+        var roleByContainerID: [String: DiscardPileVisualizationOverlayRole] {
+            aggregateRoles.compactMapValues { role in
+                switch role {
+                case "queuedRoot": .queuedRoot
+                case "queuedDescendant": .queuedDescendant
+                case "containsQueuedItem": .containsQueuedItem
+                case "movingToTrashRoot": .movingToTrashRoot
+                case "movingToTrashDescendant": .movingToTrashDescendant
+                case "containsMovingToTrashItem": .containsMovingToTrashItem
+                default: nil
+                }
             }
         }
     }

@@ -50,9 +50,9 @@ nonisolated final class RustTree: @unchecked Sendable {
     }
 
     /// `Operation` in `handle.rs`.
-    private nonisolated enum Operation: UInt32 {
+    nonisolated enum Operation: UInt32 {
         case remove = 1, scope, subtree, copy, summaries, treemap, sunburst, search, dropSearchIndex
-        case compare, replace
+        case compare, replace, markNodes, reconcileCapacity
     }
 
     private static let infoWords = 10
@@ -242,6 +242,18 @@ nonisolated final class RustTree: @unchecked Sendable {
         return tree
     }
 
+    /// This tree with the entry for space that no file accounts for brought up
+    /// to date.
+    func reconcilingCapacity(
+        _ capacity: VolumeCapacitySnapshot, of target: ScanTarget, hasActiveExclusions: Bool
+    ) throws -> RustTree {
+        let request = RustMessage.Reconciliation(
+            target: .init(target), capacity: capacity, hasActiveExclusions: hasActiveExclusions
+        )
+        guard let tree = try newTree(.reconcileCapacity, request, {}) else { throw RustScanTree.MalformedTree() }
+        return tree
+    }
+
     /// The same tree in Swift's own memory, with other node indices.
     func swiftCopy(cancellationCheck: () throws -> Void) throws -> FileTreeStore {
         var store: FileTreeStore?
@@ -263,53 +275,8 @@ nonisolated final class RustTree: @unchecked Sendable {
 
     // MARK: - Comparing
 
-    /// What `ScanComparisonMatch` holds. Only the sizes of the nodes it lists
-    /// are filled in.
-    nonisolated struct Differences {
-        var removed: [FileTreeNodeIndex] = []
-        var added: [FileTreeNodeIndex] = []
-        var resized: [(before: FileTreeNodeIndex, after: FileTreeNodeIndex)] = []
-        var beforeSizes: [Int64]
-        var afterSizes: [Int64]
-    }
-
-    /// Compares this tree with one of a later scan.
-    func differences(from later: RustTree, cancellationCheck: () throws -> Void) throws -> Differences {
-        func node(from reader: inout RustScanTree.Reader, sizes: inout [Int64]) throws -> FileTreeNodeIndex {
-            let index: UInt32 = try reader.value()
-            let size: Int64 = try reader.value()
-            guard sizes.indices.contains(Int(index)) else { throw RustScanTree.MalformedTree() }
-            sizes[Int(index)] = size
-            return FileTreeNodeIndex(rawValue: index)
-        }
-        var differences = Differences(
-            beforeSizes: Array(repeating: 0, count: nodeIndexUpperBound),
-            afterSizes: Array(repeating: 0, count: later.nodeIndexUpperBound)
-        )
-        try call(.compare, Data(), other: later, cancellationCheck) {
-            var reader = RustScanTree.Reader($0)
-            let removedCount: UInt64 = try reader.value()
-            for _ in 0..<removedCount {
-                let index = try node(from: &reader, sizes: &differences.beforeSizes)
-                differences.removed.append(index)
-            }
-            let addedCount: UInt64 = try reader.value()
-            for _ in 0..<addedCount {
-                let index = try node(from: &reader, sizes: &differences.afterSizes)
-                differences.added.append(index)
-            }
-            let resizedCount: UInt64 = try reader.value()
-            for _ in 0..<resizedCount {
-                let before = try node(from: &reader, sizes: &differences.beforeSizes)
-                let after = try node(from: &reader, sizes: &differences.afterSizes)
-                differences.resized.append((before, after))
-            }
-        }
-        return differences
-    }
-
-    /// Both trees on the same side. A saved scan is still in Swift, and copying
-    /// the other tree there once beats reading it node by node.
+    /// Both trees on the same side. If only one is in Swift, copying the other
+    /// there once beats reading it node by node.
     static func storesToCompare(
         _ before: FileTreeStore, _ after: FileTreeStore
     ) throws -> (before: FileTreeStore, after: FileTreeStore) {
@@ -393,16 +360,11 @@ nonisolated final class RustTree: @unchecked Sendable {
     // MARK: - Charts
 
     private nonisolated struct LayoutRequest: Encodable {
-        nonisolated struct FreeSpace: Encodable {
-            let bytes: Int64
-            let name: String
-        }
-
         let rootId: String
         let depthLimit: Int
         let width: Double
         let height: Double
-        let freeSpace: FreeSpace?
+        let freeSpace: RustMessage.FreeSpace?
     }
 
     /// What both charts' segments have in common.
@@ -537,7 +499,7 @@ nonisolated final class RustTree: @unchecked Sendable {
             depthLimit: depthLimit,
             width: Double(size.width),
             height: Double(size.height),
-            freeSpace: treeStore.freeSpaceNode.map { .init(bytes: $0.allocatedSize, name: $0.name) }
+            freeSpace: treeStore.freeSpaceNode.map(RustMessage.FreeSpace.init)
         )
         var segments: [Segment] = []
         try call(operation, JSONEncoder().encode(request), cancellationCheck) {
@@ -546,6 +508,31 @@ nonisolated final class RustTree: @unchecked Sendable {
             for _ in 0..<count { segments.append(try Segment(from: &reader, in: treeStore)) }
         }
         return segments
+    }
+
+    /// What `DiscardPileVisualizationOverlay` holds, or `nil` when Rust does not
+    /// hold the tree.
+    static func markedNodes(
+        in treeStore: DiskMapTreeStore,
+        renderedNodeIDs: Set<String>,
+        aggregateContainerNodeIDs: Set<String>,
+        queuedRootNodeIDs: Set<String>,
+        movingRootNodeIDs: Set<String>
+    ) -> RustMessage.MarkedNodes? {
+        guard let tree = treeStore.rustTree else { return nil }
+        let request = RustMessage.Marks(
+            renderedNodeIds: renderedNodeIDs,
+            aggregateContainerNodeIds: aggregateContainerNodeIDs,
+            queuedRootNodeIds: queuedRootNodeIDs,
+            movingRootNodeIds: movingRootNodeIDs,
+            freeSpace: treeStore.freeSpaceNode.map(RustMessage.FreeSpace.init)
+        )
+        var nodes: RustMessage.MarkedNodes?
+        // Swift finds them, too, only slower.
+        try? tree.call(.markNodes, JSONEncoder().encode(request), {}) {
+            nodes = try JSONDecoder().decode(RustMessage.MarkedNodes.self, from: Data($0))
+        }
+        return nodes
     }
 
     // MARK: - Calls
@@ -557,7 +544,7 @@ nonisolated final class RustTree: @unchecked Sendable {
 
     /// Runs one operation on this thread. `receive` gets the result, if there
     /// is one; its bytes are only valid during the call.
-    private func call(
+    func call(
         _ operation: Operation,
         _ request: Data,
         other: RustTree? = nil,

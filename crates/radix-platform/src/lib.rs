@@ -9,6 +9,8 @@
 //! | Available capacity including purgeable space | `NSURLVolumeAvailableCapacityForImportantUsageKey` | [`radix_scan::metadata::ImportantUsageCapacityProvider`] |
 //! | The volume root of a path | `NSURLVolumeURLKey` | [`volume_root`] |
 //! | Low Power Mode and thermal state | `NSProcessInfo` | [`radix_scan::policy::SystemConditions`] |
+//! | What changed since a scan (`FSEvents`, not Foundation) | `FSEventStreamCreateRelativeToDevice` | [`history`] |
+//! | Files open for writing (`libproc`, not Foundation) | `proc_pidfdinfo` | [`files_open_for_writing`] |
 //! | Sizes, dates and percentages in the user's locale | `ByteCountFormatter`, `DateFormatter`, `NumberFormatter` | [`radix_core::format`] via [`install_formatting`] |
 //!
 //! Elsewhere every answer is "unknown", which the scanner treats exactly as
@@ -17,9 +19,19 @@
 
 use std::sync::Arc;
 
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashSet;
+
+#[cfg(not(target_os = "macos"))]
+use radix_core::Cancelled;
 use radix_scan::metadata::ScanMetadataLoader;
 use radix_scan::package::PackageClassifier;
 use radix_scan::policy::SystemConditions;
+#[cfg(not(target_os = "macos"))]
+use radix_scan::rescan::{
+    FileSystemEventRecord,
+    history::{Checkpoint, HistoryError},
+};
 
 mod reveal;
 mod trash;
@@ -33,7 +45,50 @@ mod formatting;
 mod foundation;
 
 #[cfg(target_os = "macos")]
+mod fsevents;
+#[cfg(target_os = "macos")]
+mod open_files;
+
+#[cfg(target_os = "macos")]
 pub use formatting::FoundationFormatting;
+#[cfg(target_os = "macos")]
+pub use fsevents::{checkpoint, history};
+#[cfg(target_os = "macos")]
+pub use open_files::files_open_for_writing;
+
+/// Only macOS keeps a change log.
+///
+/// # Errors
+/// Always.
+#[cfg(not(target_os = "macos"))]
+pub fn checkpoint(_target_path: &str) -> Result<Checkpoint, HistoryError> {
+    Err(HistoryError::EventIdUnavailable)
+}
+
+/// Only macOS keeps a change log.
+///
+/// # Errors
+/// Always.
+#[cfg(not(target_os = "macos"))]
+pub fn history(
+    _target_path: &str,
+    _since: &Checkpoint,
+    _through: &Checkpoint,
+    _check: &dyn Fn() -> Result<(), Cancelled>,
+) -> Result<Vec<FileSystemEventRecord>, HistoryError> {
+    Err(HistoryError::EventIdUnavailable)
+}
+
+/// Unknown here.
+///
+/// # Errors
+/// None.
+#[cfg(not(target_os = "macos"))]
+pub fn files_open_for_writing(
+    _check: &dyn Fn() -> Result<(), Cancelled>,
+) -> Result<HashSet<String>, Cancelled> {
+    Ok(HashSet::new())
+}
 
 /// Installs Foundation's formatting for [`radix_core::format`] on macOS
 /// (elsewhere its English fallback stays). Call once at start-up, before

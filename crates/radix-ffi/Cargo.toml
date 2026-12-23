@@ -13,6 +13,7 @@ name = "radix_engine"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+radix-archive.workspace = true
 radix-charts.workspace = true
 radix-core.workspace = true
 radix-fs.workspace = true

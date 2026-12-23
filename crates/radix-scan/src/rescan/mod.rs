@@ -7,6 +7,7 @@
 
 mod events;
 mod files;
+pub mod history;
 mod shared_files;
 
 use std::collections::{HashMap, HashSet};

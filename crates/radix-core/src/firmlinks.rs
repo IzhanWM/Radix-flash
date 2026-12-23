@@ -148,6 +148,16 @@ pub fn startup_volume_path(relative_path: &str) -> Option<String> {
     })
 }
 
+/// Swift `containsFirmlinkTarget(dataVolumePath:)`: whether a folder of the
+/// Data volume contains any that a scan of `/` shows.
+#[must_use]
+pub fn contains_firmlink_target(relative_path: &str) -> bool {
+    relative_path.is_empty()
+        || system_entries()
+            .iter()
+            .any(|entry| remainder_below(&entry.data_relative_path, relative_path).is_some())
+}
+
 /// Swift `TrashSafetyPolicy.alternateStartupVolumePath(for:)` with the
 /// system's firmlinks: the same item's path through the other side of a
 /// firmlink (`/Users/a` ↔ `/System/Volumes/Data/Users/a`), if any.

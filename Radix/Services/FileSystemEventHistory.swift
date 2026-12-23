@@ -27,6 +27,7 @@ nonisolated struct DarwinFileSystemEventHistoryProvider: FileSystemEventHistoryP
     }
 
     func currentCheckpoint(for targetURL: URL) throws -> ScanIncrementalCheckpoint {
+        if let checkpoint = try? RustScanEngine.shared?.checkpoint(for: targetURL) { return checkpoint }
         let volume = try Self.volumeContext(for: targetURL)
         let eventID = FSEventsGetCurrentEventId()
         guard eventID > 0 else {

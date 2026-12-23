@@ -7,34 +7,47 @@ import OSLog
 /// Swift engine, so the rest of the app never needs to know which one ran.
 nonisolated final class RustScanEngine: @unchecked Sendable {
     /// Must match `ABI_VERSION` in `crates/radix-ffi/src/lib.rs`.
-    private static let abiVersion: UInt32 = 3
+    private static let abiVersion: UInt32 = 4
     private static let libraryName = "libradix_engine.dylib"
     private static let logger = Logger(subsystem: "com.colinkim.Radix", category: "RustScanEngine")
 
     static let shared: RustScanEngine? = load()
 
-    private typealias EventCallback = @convention(c) (
+    typealias EventCallback = @convention(c) (
         UnsafeMutableRawPointer?, UInt32, UnsafePointer<UInt8>?, Int
     ) -> Void
     private typealias VersionFunction = @convention(c) () -> UInt32
     private typealias NewCancellationFunction = @convention(c) () -> UnsafeMutableRawPointer?
     private typealias CancellationFunction = @convention(c) (UnsafeMutableRawPointer?) -> Void
-    private typealias ScanFunction = @convention(c) (
-        UnsafeRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?,
-        EventCallback
-    ) -> Int32
     private typealias RescanFunction = @convention(c) (
         UnsafeRawPointer?, UnsafeRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
         UnsafeMutableRawPointer?, EventCallback
+    ) -> Int32
+
+    /// Also those of `crates/radix-ffi/src/archive.rs` that need no tree.
+    typealias RequestFunction = @convention(c) (
+        UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, EventCallback
+    ) -> Int32
+    typealias TreeRequestFunction = @convention(c) (
+        UnsafeRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?,
+        EventCallback
+    ) -> Int32
+    private typealias CheckpointFunction = @convention(c) (
+        UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
+        @convention(c) (UnsafeMutableRawPointer?, Bool, UnsafePointer<UInt8>?, Int) -> Void
     ) -> Int32
 
     // The library is never unloaded, so these stay valid. They hold no state.
     private let newCancellation: NewCancellationFunction
     private let cancelCancellation: CancellationFunction
     private let freeCancellation: CancellationFunction
-    private let runScan: ScanFunction
+    private let runScan: TreeRequestFunction
     private let runRescan: RescanFunction
-    private let treeFunctions: RustTree.Functions
+    private let readCheckpoint: CheckpointFunction
+    let exportArchive: TreeRequestFunction
+    let importArchive: RequestFunction
+    let previewArchive: RequestFunction
+    let treeFunctions: RustTree.Functions
 
     private init?(library: UnsafeMutableRawPointer) {
         guard let version = dlsym(library, "radix_engine_abi_version"),
@@ -44,12 +57,20 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
               let freeCancellation = dlsym(library, "radix_engine_cancellation_free"),
               let runScan = dlsym(library, "radix_engine_scan"),
               let runRescan = dlsym(library, "radix_engine_rescan"),
+              let readCheckpoint = dlsym(library, "radix_engine_checkpoint"),
+              let exportArchive = dlsym(library, "radix_archive_export"),
+              let importArchive = dlsym(library, "radix_archive_import"),
+              let previewArchive = dlsym(library, "radix_archive_preview"),
               let treeFunctions = RustTree.Functions(library: library) else { return nil }
         self.newCancellation = unsafeBitCast(newCancellation, to: NewCancellationFunction.self)
         self.cancelCancellation = unsafeBitCast(cancelCancellation, to: CancellationFunction.self)
         self.freeCancellation = unsafeBitCast(freeCancellation, to: CancellationFunction.self)
-        self.runScan = unsafeBitCast(runScan, to: ScanFunction.self)
+        self.runScan = unsafeBitCast(runScan, to: TreeRequestFunction.self)
         self.runRescan = unsafeBitCast(runRescan, to: RescanFunction.self)
+        self.readCheckpoint = unsafeBitCast(readCheckpoint, to: CheckpointFunction.self)
+        self.exportArchive = unsafeBitCast(exportArchive, to: TreeRequestFunction.self)
+        self.importArchive = unsafeBitCast(importArchive, to: RequestFunction.self)
+        self.previewArchive = unsafeBitCast(previewArchive, to: RequestFunction.self)
         self.treeFunctions = treeFunctions
     }
 
@@ -183,18 +204,35 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
             update: update
         ))
         let target = baseline.target
+        return try await perform(request) { [self] in
+            RustRescanReceiver(target: target, treeFunctions: treeFunctions, reportProgress: reportProgress)
+        } call: { [self] bytes, count, cancellation, context, event in
+            withExtendedLifetime((tree, contents)) {
+                runRescan(tree.address, contents?.address, bytes, count, cancellation, context, event)
+            }
+        } result: { receiver in
+            try receiver.outcome()
+        }
+    }
+
+    /// Runs a call that reports through events on a thread of its own.
+    func perform<Receiver: RustEventReceiver, Value: Sendable>(
+        _ request: Data,
+        receiver makeReceiver: @escaping @Sendable () -> Receiver,
+        call: @escaping @Sendable (
+            UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, EventCallback
+        ) -> Int32,
+        result: @escaping @Sendable (Receiver) throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
         let cancellation = Cancellation(engine: self)
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                startThread { [self] in
-                    let receiver = RustRescanReceiver(
-                        target: target, treeFunctions: treeFunctions, reportProgress: reportProgress
-                    )
-                    let status = withExtendedLifetime((receiver, tree, contents, cancellation)) {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, any Error>) in
+                startThread {
+                    let receiver = makeReceiver()
+                    let status = withExtendedLifetime((receiver, cancellation)) {
                         request.withUnsafeBytes { bytes in
-                            runRescan(
-                                tree.address,
-                                contents?.address,
+                            call(
                                 bytes.bindMemory(to: UInt8.self).baseAddress,
                                 bytes.count,
                                 cancellation.handle,
@@ -203,12 +241,36 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
                             )
                         }
                     }
-                    continuation.resume(with: Result { try receiver.outcome(status: status) })
+                    let outcome: Result<Value, any Error> = Result {
+                        // `Status` in `crates/radix-ffi/src/lib.rs`.
+                        if status == 1 { throw CancellationError() }
+                        if let error = receiver.error { throw error }
+                        return try result(receiver)
+                    }
+                    continuation.resume(with: outcome)
                 }
             }
         } onCancel: {
             cancellation.cancel()
         }
+    }
+
+    /// The current position in the change log of the volume that holds `url`.
+    func checkpoint(for url: URL) throws -> ScanIncrementalCheckpoint {
+        let answer = RustAnswer()
+        var path = url.path
+        let status = withExtendedLifetime(answer) {
+            path.withUTF8 { bytes in
+                readCheckpoint(
+                    bytes.baseAddress, bytes.count, Unmanaged.passUnretained(answer).toOpaque(), receiveRustAnswer
+                )
+            }
+        }
+        guard status == 0 else {
+            throw RustEngineError.other(String(decoding: answer.data, as: UTF8.self))
+        }
+        let checkpoint = try JSONDecoder().decode(RustMessage.Checkpoint.self, from: answer.data)
+        return ScanIncrementalCheckpoint(volumeUUID: checkpoint.volumeUuid, eventID: checkpoint.eventId)
     }
 
     /// Stops the engine. Any thread may cancel.
@@ -229,6 +291,19 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
     }
 }
 
+/// The result of a call that has only one.
+private nonisolated final class RustAnswer {
+    var data = Data()
+}
+
+private nonisolated func receiveRustAnswer(
+    context: UnsafeMutableRawPointer?, isFailure: Bool, bytes: UnsafePointer<UInt8>?, count: Int
+) {
+    guard let context else { return }
+    Unmanaged<RustAnswer>.fromOpaque(context).takeUnretainedValue().data =
+        Data(UnsafeRawBufferPointer(start: bytes, count: count))
+}
+
 private nonisolated func receiveRustEvent(
     context: UnsafeMutableRawPointer?, kind: UInt32, bytes: UnsafePointer<UInt8>?, count: Int
 ) {
@@ -238,13 +313,15 @@ private nonisolated func receiveRustEvent(
 }
 
 /// Turns the engine's events into the app's. Only the calling thread uses it.
-private nonisolated class RustEventReceiver {
+nonisolated class RustEventReceiver {
     /// `EventKind` in `crates/radix-ffi/src/lib.rs`.
     nonisolated enum Kind: UInt32 {
         case progress = 1, warning, tree, finished, failure, rescanProgress, rescanOutcome
+        case archiveProgress, archiveManifest, archiveContents, archivePreview, archivePath
     }
 
-    let target: ScanTarget
+    /// The target of a tree, which must be known before the tree arrives.
+    final var target: ScanTarget
     private(set) var treeStore: FileTreeStore?
     private(set) var error: (any Error)?
     private let treeFunctions: RustTree.Functions
@@ -360,9 +437,7 @@ private nonisolated final class RustRescanReceiver: RustEventReceiver {
         }
     }
 
-    func outcome(status: Int32) throws -> IncrementalRescan.Outcome? {
-        if status == 1 { throw CancellationError() }
-        if let error { throw error }
+    func outcome() throws -> IncrementalRescan.Outcome? {
         guard let message else { throw RustEngineError.other("The Rust engine sent no result.") }
         switch message.kind {
         case "missingFolder":

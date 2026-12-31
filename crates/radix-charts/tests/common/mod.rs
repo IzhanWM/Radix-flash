@@ -6,15 +6,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use radix_charts::color::ColorComponents;
 use radix_charts::geometry::Rect;
 use radix_charts::source::DiskMapTreeReading;
 use radix_core::cancel::Cancelled;
 use radix_core::store::FileTreeStore;
-use radix_core::{DirectorySpec, FileNodeRecord, RecordSpec, Timestamp};
-
-/// Swift `Date.distantPast` (seconds since the reference date).
-pub const DISTANT_PAST: Timestamp = Timestamp::from_reference_seconds(-63_114_076_800.0);
+use radix_core::{DirectorySpec, FileNodeRecord, RecordSpec};
 
 /// Swift `makeTestFileNode(id:name:size:)`.
 pub fn make_test_file_node(id: &str, name: &str, size: i64) -> FileNodeRecord {
@@ -118,10 +114,6 @@ impl ChartReadProbe {
 }
 
 impl DiskMapTreeReading for ChartReadProbe {
-    fn root_id(&self) -> &str {
-        self.store.root_id()
-    }
-
     fn node(&self, id: &str) -> Option<FileNodeRecord> {
         DiskMapTreeReading::node(&self.store, id)
     }
@@ -140,10 +132,6 @@ impl DiskMapTreeReading for ChartReadProbe {
         self.projected_count
             .set(self.projected_count.get() + result.len());
         Ok(result)
-    }
-
-    fn path_to(&self, id: &str) -> Vec<FileNodeRecord> {
-        DiskMapTreeReading::path_to(&self.store, id)
     }
 }
 
@@ -170,23 +158,4 @@ pub fn contains_rect(outer: Rect, inner: Rect) -> bool {
         && inner.min_y() >= outer.min_y()
         && inner.max_x() <= outer.max_x()
         && inner.max_y() <= outer.max_y()
-}
-
-pub fn mid_x(rect: Rect) -> f64 {
-    rect.x + rect.width / 2.0
-}
-
-pub fn mid_y(rect: Rect) -> f64 {
-    rect.y + rect.height / 2.0
-}
-
-/// The number of distinct colours (Swift `Set(colors).count`).
-pub fn distinct_count(colors: &[ColorComponents]) -> usize {
-    let mut keys: Vec<(u64, u64, u64)> = colors
-        .iter()
-        .map(|c| (c.hue.to_bits(), c.saturation.to_bits(), c.brightness.to_bits()))
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    keys.len()
 }

@@ -1,30 +1,25 @@
-//! The binary tree block: a whole tree copied to Swift, for the features
-//! that still run there (see `RustTree.swiftCopy`).
+//! Nodes in binary form: the flags and values that `radix_tree_node` hands
+//! out, and trees that the app makes up (`RustTree(root:childrenByID:)`).
 //!
-//! Everything is little-endian and packed without padding, in this order:
+//! Everything is little-endian and packed without padding. A tree is:
 //!
-//! 1. Header, `u64` each: [`MAGIC`], node count *n*, then the six aggregate
-//!    stats (allocated size, logical size, files, directories, accessible
-//!    and inaccessible items).
-//! 2. Numeric columns of *n* 8-byte values, in the order of [`WIDE_COLUMNS`].
-//! 3. Numeric columns of *n* `u32` values: flags, parent (`u32::MAX` for the
-//!    root), child start, child count.
-//! 4. *n* − 1 `u32` child indices, which the spans index into.
-//! 5. Four text columns (ID, name, path, identity bytes): *n* `u64` end
-//!    offsets, then that many UTF-8 (or, for the last, raw) bytes. The path
-//!    is empty unless [`HAS_PATH`] is set, that is, when it is not the ID.
-//! 6. Allocation summaries: a `u64` count, then each summary's owner ID,
-//!    minimum allocated size, member count and members.
+//! 1. [`MAGIC`] and the root node.
+//! 2. A `u64` count of folders. For each, its ID, a `u64` count of children
+//!    and those nodes, in any order.
 //!
-//! Nodes are in display preorder, so the root is node 0 and the order column
-//! Swift's store wants is simply 0, 1, 2, …
+//! A node is its `u32` flags, a `u64` for each of [`WIDE_COLUMNS`], and four
+//! texts: ID, name, path and identity bytes. The path is empty unless
+//! [`HAS_PATH`] is set, that is, when it is not the ID. A text is a `u64`
+//! length and that many bytes.
 
-use radix_core::record::{FileIdentity, FileNodeRecord, ResourceEvidence};
-use radix_core::shared_allocation::SharedAllocationClaim;
+use std::collections::HashMap;
+
+use radix_core::RecordSpec;
+use radix_core::record::{CloneIdentity, FileIdentity, FileNodeRecord, ResourceEvidence, Timestamp};
 use radix_core::store::FileTreeStore;
 
-/// `"RDXTREE1"`.
-pub const MAGIC: u64 = u64::from_le_bytes(*b"RDXTREE1");
+/// `"RDXTREE2"`.
+pub const MAGIC: u64 = u64::from_le_bytes(*b"RDXTREE2");
 
 pub const IS_DIRECTORY: u32 = 1;
 pub const IS_SYMBOLIC_LINK: u32 = 1 << 1;
@@ -38,17 +33,17 @@ pub const HAS_LAST_MODIFIED: u32 = 1 << 8;
 pub const HAS_CLONE_IDENTITY: u32 = 1 << 9;
 /// The identity is a device and inode.
 pub const HAS_FILE_SYSTEM_IDENTITY: u32 = 1 << 10;
-/// The identity is the resource identifier in the bytes column.
+/// The identity is the resource identifier in the identity bytes.
 pub const HAS_RESOURCE_IDENTITY: u32 = 1 << 11;
 pub const HAS_BIRTH_TIME: u32 = 1 << 12;
 pub const HAS_VOLUME_TOKEN: u32 = 1 << 13;
-/// The evidence for a device and inode is in the bytes column.
+/// The evidence for a device and inode is in the identity bytes.
 pub const HAS_EVIDENCE_IDENTIFIER: u32 = 1 << 14;
-/// A resource identity's scan device is in the device column.
+/// A resource identity's scan device is the identity device.
 pub const HAS_SCAN_DEVICE: u32 = 1 << 15;
 pub const HAS_PATH: u32 = 1 << 16;
 
-/// The names of the 8-byte columns, in order.
+/// The names of the 8-byte values, in order.
 pub const WIDE_COLUMNS: [&str; 13] = [
     "allocated size",
     "unduplicated allocated size",
@@ -142,107 +137,115 @@ pub(crate) fn node_flags(node: &FileNodeRecord) -> u32 {
     .fold(0, |flags, (_, flag)| flags | flag)
 }
 
-/// Encodes a finished scan's tree.
+/// The tree in a block, or `None` if the block does not add up. As when the
+/// app reads a folder, repeated IDs keep their first node, children are put
+/// in display order and folders get the totals of their children.
 #[must_use]
-pub fn encode(store: &FileTreeStore) -> Vec<u8> {
-    let order = store.indexed_node_indices();
-    let count = order.len();
-    // Where each stored node ends up in the block.
-    let mut position = vec![u32::MAX; store.backing_node_capacity()];
-    for (offset, index) in (0u32..).zip(order) {
-        position[index.as_usize()] = offset;
+pub fn decode(block: &[u8]) -> Option<FileTreeStore> {
+    let mut reader = Reader(block);
+    if reader.u64()? != MAGIC {
+        return None;
     }
-    let nodes: Vec<&FileNodeRecord> = order
-        .iter()
-        .map(|&index| store.node(index).unwrap_or_else(|| store.root()))
-        .collect();
-    let identities: Vec<IdentityParts<'_>> = nodes
-        .iter()
-        .map(|node| IdentityParts::new(node.file_identity.as_ref()))
-        .collect();
-
-    let mut block = Block::default();
-    let stats = store.aggregate_stats();
-    block.u64(MAGIC);
-    block.u64(count as u64);
-    for value in [
-        stats.total_allocated_size,
-        stats.total_logical_size,
-        stats.file_count,
-        stats.directory_count,
-        stats.accessible_item_count,
-        stats.inaccessible_item_count,
-    ] {
-        block.i64(value);
+    let root = reader.node()?;
+    let folder_count = reader.u64()?;
+    let mut children_by_id = HashMap::new();
+    for _ in 0..folder_count {
+        let id = reader.string()?;
+        let child_count = reader.u64()?;
+        let children = (0..child_count)
+            .map(|_| reader.node())
+            .collect::<Option<Vec<_>>>()?;
+        children_by_id.insert(id, children);
     }
-
-    block.signed(&nodes, |node| node.allocated_size);
-    block.signed(&nodes, |node| node.unduplicated_allocated_size);
-    block.signed(&nodes, |node| node.data_allocated_size);
-    block.signed(&nodes, |node| node.logical_size);
-    block.signed(&nodes, |node| node.descendant_file_count);
-    block.unsigned(&nodes, |node| {
-        node.last_modified.map_or(0, |date| date.bit_pattern())
-    });
-    block.unsigned(&nodes, |node| node.link_count);
-    block.unsigned(&nodes, |node| node.clone_identity.map_or(0, |clone| clone.device));
-    block.unsigned(&nodes, |node| {
-        node.clone_identity.map_or(0, |clone| clone.clone_id)
-    });
-    block.unsigned(&identities, |identity| identity.device);
-    block.unsigned(&identities, |identity| identity.inode);
-    block.unsigned(&identities, |identity| identity.volume_token);
-    block.unsigned(&identities, |identity| identity.birth_time);
-
-    for (node, identity) in nodes.iter().zip(&identities) {
-        block.u32(node_flags(node) | identity.flags);
-    }
-    for &index in order {
-        block.u32(
-            store
-                .parent_index(index)
-                .map_or(u32::MAX, |parent| position[parent.as_usize()]),
-        );
-    }
-    let child_counts: Vec<u32> = order
-        .iter()
-        .map(|&index| u32::try_from(store.child_indices(index).len()).unwrap_or(u32::MAX))
-        .collect();
-    let mut start = 0u32;
-    for &child_count in &child_counts {
-        block.u32(start);
-        start = start.saturating_add(child_count);
-    }
-    for &child_count in &child_counts {
-        block.u32(child_count);
-    }
-    for &index in order {
-        for child in store.child_indices(index) {
-            block.u32(position[child.as_usize()]);
-        }
-    }
-
-    block.text(&nodes, |node| node.id.as_bytes());
-    block.text(&nodes, |node| node.name.as_bytes());
-    block.text(&nodes, |node| {
-        if node.path == node.id {
-            &[]
-        } else {
-            node.path.as_bytes()
-        }
-    });
-    block.text(&identities, |identity| identity.bytes);
-
-    block.summaries(store);
-    block.0
+    reader
+        .0
+        .is_empty()
+        .then(|| FileTreeStore::from_children(root, &children_by_id))
 }
 
-/// Encodes only the allocation summaries, as in the tree block.
-#[must_use]
-pub fn encode_summaries(store: &FileTreeStore) -> Vec<u8> {
-    let mut block = Block::default();
-    block.summaries(store);
-    block.0
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (bytes, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(bytes)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.bytes(8)?.try_into().ok()?))
+    }
+
+    fn text(&mut self) -> Option<&'a [u8]> {
+        let length = usize::try_from(self.u64()?).ok()?;
+        self.bytes(length)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        String::from_utf8(self.text()?.to_vec()).ok()
+    }
+
+    fn node(&mut self) -> Option<FileNodeRecord> {
+        let flags = self.u32()?;
+        let has = |flag: u32| flags & flag != 0;
+        let mut wide = [0; WIDE_COLUMNS.len()];
+        for value in &mut wide {
+            *value = self.u64()?;
+        }
+        let (id, name, path) = (self.string()?, self.string()?, self.string()?);
+        let identity_bytes = self.text()?;
+        let birth_time = has(HAS_BIRTH_TIME).then(|| Timestamp::from_bit_pattern(wide[12]));
+        let file_identity = if has(HAS_RESOURCE_IDENTITY) {
+            Some(FileIdentity::ResourceIdentifier {
+                data: identity_bytes.to_vec(),
+                scan_device: has(HAS_SCAN_DEVICE).then_some(wide[9]),
+                birth_time,
+            })
+        } else if has(HAS_FILE_SYSTEM_IDENTITY) {
+            let resource_evidence = if has(HAS_VOLUME_TOKEN) {
+                Some(ResourceEvidence::VolumeToken(wide[11]))
+            } else {
+                has(HAS_EVIDENCE_IDENTIFIER).then(|| ResourceEvidence::Identifier(identity_bytes.to_vec()))
+            };
+            Some(FileIdentity::FileSystem {
+                device: wide[9],
+                inode: wide[10],
+                resource_evidence,
+                birth_time,
+            })
+        } else {
+            None
+        };
+        Some(FileNodeRecord::new(RecordSpec {
+            path: if has(HAS_PATH) { path } else { id.clone() },
+            id,
+            name,
+            is_directory: has(IS_DIRECTORY),
+            is_symbolic_link: has(IS_SYMBOLIC_LINK),
+            allocated_size: wide[0].cast_signed(),
+            unduplicated_allocated_size: Some(wide[1].cast_signed()),
+            data_allocated_size: Some(wide[2].cast_signed()),
+            logical_size: wide[3].cast_signed(),
+            descendant_file_count: wide[4].cast_signed(),
+            last_modified: has(HAS_LAST_MODIFIED).then(|| Timestamp::from_bit_pattern(wide[5])),
+            file_identity,
+            link_count: wide[6],
+            clone_identity: has(HAS_CLONE_IDENTITY).then_some(CloneIdentity {
+                device: wide[7],
+                clone_id: wide[8],
+            }),
+            may_share_data_blocks: has(MAY_SHARE_DATA_BLOCKS),
+            is_package: has(IS_PACKAGE),
+            is_accessible: has(IS_ACCESSIBLE),
+            is_self_accessible: has(IS_SELF_ACCESSIBLE),
+            is_synthetic: has(IS_SYNTHETIC),
+            is_auto_summarized: has(IS_AUTO_SUMMARIZED),
+        }))
+    }
 }
 
 /// Packed little-endian output.
@@ -265,70 +268,5 @@ impl Block {
     pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.u64(bytes.len() as u64);
         self.0.extend_from_slice(bytes);
-    }
-
-    fn signed<T>(&mut self, rows: &[T], value: impl Fn(&T) -> i64) {
-        self.0.reserve(rows.len() * 8);
-        for row in rows {
-            self.i64(value(row));
-        }
-    }
-
-    fn unsigned<T>(&mut self, rows: &[T], value: impl Fn(&T) -> u64) {
-        self.0.reserve(rows.len() * 8);
-        for row in rows {
-            self.u64(value(row));
-        }
-    }
-
-    fn text<T>(&mut self, rows: &[T], value: impl Fn(&T) -> &[u8]) {
-        let mut end = 0;
-        for row in rows {
-            end += value(row).len();
-            self.u64(end as u64);
-        }
-        self.0.reserve(end);
-        for row in rows {
-            self.0.extend_from_slice(value(row));
-        }
-    }
-
-    fn summaries(&mut self, store: &FileTreeStore) {
-        let summaries = store.summarized_allocations();
-        self.u64(summaries.len() as u64);
-        for (owner_id, summary) in summaries {
-            self.bytes(owner_id.as_bytes());
-            self.i64(summary.minimum_allocated_size());
-            let members = summary.claims().summarized_members();
-            self.u64(members.len() as u64);
-            for member in members {
-                self.claim(member);
-            }
-        }
-    }
-
-    /// Flags, device, inode, volume token, birth time, clone device, clone
-    /// ID, allocated size, clone allocated size and link count, then the
-    /// identity bytes, owner ID and path.
-    fn claim(&mut self, claim: &SharedAllocationClaim) {
-        let identity = IdentityParts::new(claim.hard_link_identity.as_ref());
-        let clone_flag = if claim.clone_identity.is_some() {
-            HAS_CLONE_IDENTITY
-        } else {
-            0
-        };
-        self.u32(identity.flags | clone_flag);
-        self.u64(identity.device);
-        self.u64(identity.inode);
-        self.u64(identity.volume_token);
-        self.u64(identity.birth_time);
-        self.u64(claim.clone_identity.map_or(0, |clone| clone.device));
-        self.u64(claim.clone_identity.map_or(0, |clone| clone.clone_id));
-        self.i64(claim.allocated_size);
-        self.i64(claim.clone_allocated_size);
-        self.u64(claim.link_count);
-        self.bytes(identity.bytes);
-        self.bytes(claim.owner_node_id.as_bytes());
-        self.bytes(claim.path.as_bytes());
     }
 }

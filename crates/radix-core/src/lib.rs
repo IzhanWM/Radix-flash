@@ -3,23 +3,20 @@
 //! This crate must stay free of macOS-only dependencies so that it builds and
 //! tests on Linux (cloud sessions and the Linux CI job).
 //!
-//! Milestone M0 contains the node record types, a minimal tree, aggregate
-//! statistics and the scan-result fingerprints used as the parity oracle
-//! against the Swift app. The full `FileTreeStore` port lands in M1.
+//! It holds the tree of a scan and everything that is worked out from it: the
+//! rows of the file table, search, comparisons and volume capacity.
 
 pub mod browser;
 pub mod cancel;
-pub mod cloud;
 pub mod collation;
 pub mod comparison;
-pub mod discard;
 pub mod exclusion;
 pub mod fingerprint;
 pub mod firmlinks;
-pub mod format;
+pub mod folding;
 pub mod labels;
 pub mod math;
-pub mod navigation;
+pub mod node_ids;
 pub mod parallel;
 pub mod path;
 pub mod progress;
@@ -30,7 +27,6 @@ pub mod sort;
 pub mod stats;
 pub mod store;
 pub mod text;
-pub mod trash;
 pub mod tree;
 pub mod volume;
 

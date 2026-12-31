@@ -1,24 +1,19 @@
-//! Port of `SunburstLayout`, `SunburstRenderer`, `SunburstCenterHitTester`,
-//! `SunburstSegmentIndex` and `SunburstHitTestIndex`.
+//! Port of `SunburstLayout` and `SunburstRings`.
 //!
 //! Rings of arcs: each child spans an angle proportional to its allocation
 //! within its parent's arc. Angles are radians clockwise from 12 o'clock;
 //! radii are fractions of half the chart's short side.
 
-use std::collections::{BTreeMap, HashMap};
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{PI, TAU};
 
 use radix_core::FileNodeRecord;
 use radix_core::cancel::Cancelled;
 use radix_core::labels::display_name;
 
-use crate::color::{ColorBranch, ColorBranchContext, ColorRole, ColorToken};
-use crate::geometry::{Point, Size};
+use crate::color::{ColorBranch, ColorBranchContext, ColorToken};
 use crate::grouping;
-use crate::source::DiskMapTreeReading;
+use crate::source::{DiskMapTreeReading, is_capacity, is_free_space};
 
-/// Radius of the centre disc (the focused node).
-pub const CENTER_RADIUS: f64 = 0.22;
 /// Default minimum arc before children fold into "Smaller Items" (2°).
 pub const DEFAULT_MINIMUM_ANGLE: f64 = PI / 90.0;
 
@@ -39,6 +34,64 @@ pub struct SunburstSegment {
     pub color_token: ColorToken,
     pub total_size: i64,
     pub is_aggregate: bool,
+    /// How many items an aggregate stands for.
+    pub grouped_item_count: Option<usize>,
+}
+
+/// Splits the disc between the readout in the middle and the rings around it.
+///
+/// The outer edge never moves, so opening a shallow folder doesn't shrink the
+/// map. Fewer levels leave a larger middle instead of a few very thick rings.
+/// Inner rings are thicker because they hold the largest items.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rings {
+    edges: Vec<f64>,
+}
+
+impl Rings {
+    /// The outer edge of the outermost ring.
+    pub const OUTER_RADIUS: f64 = 0.99;
+    const INNERMOST_RING_EMPHASIS: f64 = 0.36;
+
+    #[must_use]
+    pub fn new(level_count: usize) -> Self {
+        let level_count = level_count.max(1);
+        let center_radius = match level_count {
+            1 => 0.52,
+            2 => 0.42,
+            3 => 0.38,
+            _ => 0.35,
+        };
+        let available = Self::OUTER_RADIUS - center_radius;
+        let last_index = count_f64((level_count - 1).max(1));
+        let weights: Vec<f64> = (0..level_count)
+            .map(|index| 1.0 + Self::INNERMOST_RING_EMPHASIS * (1.0 - 2.0 * count_f64(index) / last_index))
+            .collect();
+        let total_weight = weights.iter().fold(0.0, |total, weight| total + weight);
+        let mut edge = center_radius;
+        let edges = std::iter::once(center_radius)
+            .chain(weights.iter().map(|weight| {
+                edge += available * weight / total_weight;
+                edge
+            }))
+            .collect();
+        Self { edges }
+    }
+
+    #[must_use]
+    pub fn center_radius(&self) -> f64 {
+        self.edges[0]
+    }
+
+    #[must_use]
+    pub fn inner_radius(&self, level: usize) -> f64 {
+        self.edges[level.min(self.edges.len() - 2)]
+    }
+
+    #[must_use]
+    pub fn outer_radius(&self, level: usize) -> f64 {
+        self.edges[(level + 1).min(self.edges.len() - 1)]
+    }
 }
 
 struct GroupEntry {
@@ -47,7 +100,7 @@ struct GroupEntry {
     label: String,
     total_size: i64,
     layout_weight: i64,
-    is_aggregate: bool,
+    grouped_item_count: Option<usize>,
     color_id: String,
     node: Option<FileNodeRecord>,
 }
@@ -60,7 +113,7 @@ impl GroupEntry {
             label: display_name(&node).to_owned(),
             total_size: node.allocated_size.max(0),
             layout_weight: node.allocated_size.max(1),
-            is_aggregate: false,
+            grouped_item_count: None,
             color_id: node.id.clone(),
             node: Some(node),
         }
@@ -102,12 +155,10 @@ pub fn segments(
     } else {
         root_children
     };
-    let ring_width = (0.98 - CENTER_RADIUS) / count_f64(depth_limit.max(1));
     let denominator = f64::max(to_f64(root.allocated_size), count_f64(visible.len()));
     let mut layout = Layout {
         tree,
         depth_limit,
-        ring_width,
         minimum_angle,
         result: Vec::new(),
     };
@@ -119,13 +170,21 @@ pub fn segments(
         depth: 0,
     };
     layout.append(visible, &arc, None, None, check)?;
-    Ok(layout.result)
+
+    // Ring sizes depend on how many levels were actually found.
+    let mut segments = layout.result;
+    let deepest = segments.iter().map(|segment| segment.depth).max().unwrap_or(0);
+    let rings = Rings::new(deepest + 1);
+    for segment in &mut segments {
+        segment.inner_radius = rings.inner_radius(segment.depth);
+        segment.outer_radius = rings.outer_radius(segment.depth);
+    }
+    Ok(segments)
 }
 
 struct Layout<'t, T> {
     tree: &'t T,
     depth_limit: usize,
-    ring_width: f64,
     minimum_angle: f64,
     result: Vec<SunburstSegment>,
 }
@@ -161,9 +220,9 @@ impl<T: DiskMapTreeReading> Layout<'_, T> {
         let denominator = arc.denominator.max(child_total);
         let total_angle = arc.end - arc.start;
         let first_child_id = children.first().map(|child| child.id.clone());
-        let child_records = children.clone();
         let (visible, grouped) = grouping::group(children, check, |child| {
             total_angle * (to_f64(child.allocated_size.max(1)) / denominator.max(1.0)) < self.minimum_angle
+                && !is_capacity(child)
         })?;
         let mut entries: Vec<GroupEntry> = visible.into_iter().map(GroupEntry::from_node).collect();
         if let (Some(grouped), Some(first)) = (grouped, first_child_id) {
@@ -174,19 +233,25 @@ impl<T: DiskMapTreeReading> Layout<'_, T> {
                 label: "Smaller Items".to_owned(),
                 total_size: grouped.size,
                 layout_weight: grouped.layout_weight,
-                is_aggregate: true,
+                grouped_item_count: Some(grouped.count),
                 color_id: id,
                 node: None,
             });
+        }
+        // Free space closes the circle, so the items run clockwise from the
+        // top in the same order as the list.
+        if let Some(position) = entries
+            .iter()
+            .position(|entry| entry.node.as_ref().is_some_and(is_free_space))
+        {
+            let free_space = entries.remove(position);
+            entries.push(free_space);
         }
         let owned_branches;
         let branches = match color_branches {
             Some(branches) => branches,
             None => {
                 owned_branches = ColorBranchContext::new(
-                    self.tree,
-                    arc.parent_id,
-                    &child_records,
                     entries.iter().filter_map(|entry| entry.node_id.as_deref()),
                     check,
                 )?;
@@ -212,20 +277,20 @@ impl<T: DiskMapTreeReading> Layout<'_, T> {
                 label: entry.label.clone(),
                 start_angle: cursor,
                 end_angle: segment_end,
-                inner_radius: CENTER_RADIUS + count_f64(arc.depth) * self.ring_width,
-                outer_radius: CENTER_RADIUS + count_f64(arc.depth + 1) * self.ring_width - 0.015,
+                inner_radius: 0.0,
+                outer_radius: 0.0,
                 depth: arc.depth,
-                color_token: ColorToken::new(
-                    branch.id.clone(),
-                    entry.color_id.clone(),
-                    branch.index,
-                    0,
-                    1,
-                    arc.depth,
-                    ColorRole::new(entry.node_id.as_deref(), entry.is_aggregate),
-                ),
+                color_token: ColorToken {
+                    branch_id: branch.id.clone(),
+                    local_id: entry.color_id.clone(),
+                    branch_index: branch.index,
+                    sibling_index: 0,
+                    sibling_count: 1,
+                    depth: arc.depth,
+                },
                 total_size: entry.total_size,
-                is_aggregate: entry.is_aggregate,
+                is_aggregate: entry.grouped_item_count.is_some(),
+                grouped_item_count: entry.grouped_item_count,
             });
             if let Some(node) = &entry.node
                 && arc.depth + 1 < self.depth_limit
@@ -247,212 +312,5 @@ impl<T: DiskMapTreeReading> Layout<'_, T> {
             cursor = segment_end;
         }
         Ok(())
-    }
-}
-
-/// An annular sector in screen space, for building a path or mesh. Angles
-/// are standard math radians measured from +x, increasing clockwise on screen
-/// (y down), as Core Graphics arcs with `clockwise: false` in a flipped view.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScreenArc {
-    pub center: Point,
-    pub inner_radius: f64,
-    pub outer_radius: f64,
-    pub start_angle: f64,
-    pub end_angle: f64,
-}
-
-/// The segment's sector in a chart of `size` points (Swift `SunburstRenderer.path`).
-#[must_use]
-pub fn screen_arc(segment: &SunburstSegment, size: Size) -> ScreenArc {
-    let max_radius = size.width.min(size.height) / 2.0;
-    ScreenArc {
-        center: Point::new(size.width / 2.0, size.height / 2.0),
-        inner_radius: max_radius * segment.inner_radius,
-        outer_radius: max_radius * segment.outer_radius,
-        start_angle: segment.start_angle - FRAC_PI_2,
-        end_angle: segment.end_angle - FRAC_PI_2,
-    }
-}
-
-impl ScreenArc {
-    /// The sector's outline: the outer arc forwards, then the inner arc back,
-    /// with at most `max_step` radians between points.
-    #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub fn outline(&self, max_step: f64) -> Vec<Point> {
-        let sweep = self.end_angle - self.start_angle;
-        let steps = ((sweep.abs() / max_step.max(1e-6)).ceil() as usize).max(1);
-        let point = |radius: f64, angle: f64| {
-            Point::new(
-                self.center.x + radius * angle.cos(),
-                self.center.y + radius * angle.sin(),
-            )
-        };
-        let mut points = Vec::with_capacity(2 * (steps + 1));
-        for step in 0..=steps {
-            points.push(point(
-                self.outer_radius,
-                self.start_angle + sweep * count_f64(step) / count_f64(steps),
-            ));
-        }
-        for step in (0..=steps).rev() {
-            points.push(point(
-                self.inner_radius,
-                self.start_angle + sweep * count_f64(step) / count_f64(steps),
-            ));
-        }
-        points
-    }
-}
-
-/// Whether `point` is inside the centre disc.
-#[must_use]
-pub fn center_contains(point: Point, size: Size, radius: f64) -> bool {
-    let max_radius = size.width.min(size.height) / 2.0;
-    if max_radius <= 0.0 || radius <= 0.0 {
-        return false;
-    }
-    let (dx, dy) = (point.x - size.width / 2.0, point.y - size.height / 2.0);
-    dx.hypot(dy) / max_radius < radius
-}
-
-/// Segments by depth, ID and node ID.
-#[derive(Clone, Debug, Default)]
-pub struct SunburstSegmentIndex {
-    by_depth: BTreeMap<usize, Vec<SunburstSegment>>,
-    index_by_id: HashMap<String, (usize, usize)>,
-    entry_by_node_id: HashMap<String, (usize, usize, usize)>,
-    segment_count: usize,
-}
-
-impl SunburstSegmentIndex {
-    #[must_use]
-    pub fn new(segments: Vec<SunburstSegment>) -> Self {
-        let mut index = Self {
-            segment_count: segments.len(),
-            ..Self::default()
-        };
-        for (layout_index, segment) in segments.into_iter().enumerate() {
-            let ring = index.by_depth.entry(segment.depth).or_default();
-            let position = (segment.depth, ring.len());
-            index.index_by_id.insert(segment.id.clone(), position);
-            if let Some(node_id) = &segment.node_id {
-                index
-                    .entry_by_node_id
-                    .insert(node_id.clone(), (layout_index, position.0, position.1));
-            }
-            ring.push(segment);
-        }
-        index
-    }
-
-    /// Depths present, ascending.
-    pub fn depths(&self) -> impl Iterator<Item = usize> + '_ {
-        self.by_depth.keys().copied()
-    }
-
-    #[must_use]
-    pub const fn segment_count(&self) -> usize {
-        self.segment_count
-    }
-
-    #[must_use]
-    pub fn segments_at_depth(&self, depth: usize) -> &[SunburstSegment] {
-        self.by_depth.get(&depth).map_or(&[], Vec::as_slice)
-    }
-
-    #[must_use]
-    pub fn segment(&self, id: &str) -> Option<&SunburstSegment> {
-        let &(depth, position) = self.index_by_id.get(id)?;
-        self.by_depth.get(&depth).map(|ring| &ring[position])
-    }
-
-    #[must_use]
-    pub fn segment_for_node(&self, node_id: &str) -> Option<&SunburstSegment> {
-        self.indexed_segment(node_id).map(|(_, segment)| segment)
-    }
-
-    /// The node's segment with its position in layout order.
-    #[must_use]
-    pub fn indexed_segment(&self, node_id: &str) -> Option<(usize, &SunburstSegment)> {
-        let &(layout_index, depth, position) = self.entry_by_node_id.get(node_id)?;
-        self.by_depth
-            .get(&depth)
-            .map(|ring| (layout_index, &ring[position]))
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Ring {
-    min_inner_radius: f64,
-    max_outer_radius: f64,
-    segments: Vec<SunburstSegment>,
-}
-
-impl Ring {
-    fn new(segments: &[SunburstSegment]) -> Self {
-        let mut sorted = segments.to_vec();
-        sorted.sort_by(|lhs, rhs| lhs.start_angle.total_cmp(&rhs.start_angle));
-        let min_inner = segments
-            .iter()
-            .map(|segment| segment.inner_radius)
-            .fold(f64::MAX, f64::min);
-        let max_outer = segments
-            .iter()
-            .map(|segment| segment.outer_radius)
-            .fold(0.0, f64::max);
-        Self {
-            min_inner_radius: if min_inner == f64::MAX { 0.0 } else { min_inner },
-            max_outer_radius: max_outer,
-            segments: sorted,
-        }
-    }
-
-    fn contains(&self, normalized_distance: f64) -> bool {
-        normalized_distance >= self.min_inner_radius && normalized_distance <= self.max_outer_radius
-    }
-
-    fn segment_containing(&self, radians: f64) -> Option<&SunburstSegment> {
-        let upper = self
-            .segments
-            .partition_point(|segment| segment.start_angle <= radians);
-        let candidate = self.segments.get(upper.saturating_sub(1))?;
-        (radians >= candidate.start_angle && radians <= candidate.end_angle).then_some(candidate)
-    }
-}
-
-/// Ring-then-angle hit-testing.
-#[derive(Clone, Debug)]
-pub struct SunburstHitTestIndex {
-    rings: Vec<Ring>,
-}
-
-impl SunburstHitTestIndex {
-    #[must_use]
-    pub fn new(index: &SunburstSegmentIndex) -> Self {
-        Self {
-            rings: index
-                .depths()
-                .map(|depth| Ring::new(index.segments_at_depth(depth)))
-                .collect(),
-        }
-    }
-
-    /// The segment at `point` in a chart of `size` points.
-    #[must_use]
-    pub fn segment_at(&self, point: Point, size: Size) -> Option<&SunburstSegment> {
-        let max_radius = size.width.min(size.height) / 2.0;
-        if self.rings.is_empty() || max_radius <= 0.0 {
-            return None;
-        }
-        let (dx, dy) = (point.x - size.width / 2.0, point.y - size.height / 2.0);
-        let distance = dx.hypot(dy) / max_radius;
-        let ring = self.rings.iter().find(|ring| ring.contains(distance))?;
-        let mut radians = dy.atan2(dx) + FRAC_PI_2;
-        if radians < 0.0 {
-            radians += TAU;
-        }
-        ring.segment_containing(radians)
     }
 }

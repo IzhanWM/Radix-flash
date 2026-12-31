@@ -11,7 +11,6 @@
 //! | Low Power Mode and thermal state | `NSProcessInfo` | [`radix_scan::policy::SystemConditions`] |
 //! | What changed since a scan (`FSEvents`, not Foundation) | `FSEventStreamCreateRelativeToDevice` | [`history`] |
 //! | Files open for writing (`libproc`, not Foundation) | `proc_pidfdinfo` | [`files_open_for_writing`] |
-//! | Sizes, dates and percentages in the user's locale | `ByteCountFormatter`, `DateFormatter`, `NumberFormatter` | [`radix_core::format`] via [`install_formatting`] |
 //!
 //! Elsewhere every answer is "unknown", which the scanner treats exactly as
 //! Swift treats a Foundation error, so [`scan_metadata_loader`] and
@@ -34,15 +33,7 @@ use radix_scan::rescan::{
     watch::{WatchedEvent, WatchedFolder},
 };
 
-mod reveal;
-mod trash;
-
-pub use reveal::{exists, reveal};
-pub use trash::move_to_trash;
-
 pub mod deletion;
-#[cfg(target_os = "macos")]
-mod formatting;
 #[cfg(target_os = "macos")]
 mod foundation;
 
@@ -51,8 +42,6 @@ mod fsevents;
 #[cfg(target_os = "macos")]
 mod open_files;
 
-#[cfg(target_os = "macos")]
-pub use formatting::FoundationFormatting;
 #[cfg(target_os = "macos")]
 pub use fsevents::{FolderWatch, checkpoint, history, watch};
 #[cfg(target_os = "macos")]
@@ -108,20 +97,6 @@ pub fn files_open_for_writing(
     _check: &dyn Fn() -> Result<(), Cancelled>,
 ) -> Result<HashSet<String>, Cancelled> {
     Ok(HashSet::new())
-}
-
-/// Installs Foundation's formatting for [`radix_core::format`] on macOS
-/// (elsewhere its English fallback stays). Call once at start-up, before
-/// any text is formatted; `false` if formatting was already in use.
-pub fn install_formatting() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        radix_core::format::install(Box::new(FoundationFormatting))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
 }
 
 /// A metadata loader wired to the platform's Foundation providers.

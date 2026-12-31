@@ -4,9 +4,8 @@ nonisolated extension RustTree {
     /// Compares two scans in Rust (`crates/radix-core/src/comparison`). This is
     /// the tree of the earlier one. The result is laid out as
     /// `crates/radix-ffi/src/comparison.rs` describes.
-    func comparison(
-        of before: ScanSnapshot, with after: ScanSnapshot, laterTree: RustTree
-    ) throws -> ScanComparison {
+    func comparison(of before: ScanSnapshot, with after: ScanSnapshot) throws -> ScanComparison {
+        let laterTree = after.treeStore.rustTree
         let request = RustMessage.Comparison(before: .init(before), after: .init(after))
         var comparison: ScanComparison?
         try call(.compare, JSONEncoder().encode(request), other: laterTree, { try Task.checkCancellation() }) {

@@ -154,6 +154,19 @@ mod tests {
                 Some("/alias/new"),
             ),
             ("/private", "/private", "/private/tmp/x", Some("/private/tmp/x")),
+            (
+                "/tmp/scan",
+                "/private/tmp/scan",
+                "/private/tmp/scan/x",
+                Some("/tmp/scan/x"),
+            ),
+            // A slash and a combining mark look like one character.
+            (
+                "/Users/a",
+                "/Users/a",
+                "/Users/a/\u{301}b",
+                Some("/Users/a/\u{301}b"),
+            ),
             ("/Users/a", "/Users/a", "/Users/ab/x", None),
         ] {
             let found = event(&folder(path, resolved), found, CREATED, 11);

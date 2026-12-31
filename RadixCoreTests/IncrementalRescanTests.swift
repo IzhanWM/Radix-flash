@@ -745,11 +745,6 @@ struct IncrementalRescanTests {
         #expect(
             actual.aggregateStats.totalAllocatedSize == expected.aggregateStats.totalAllocatedSize,
             comment, sourceLocation: sourceLocation)
-        // A package may still remember a clone whose last counterpart is gone.
-        #expect(
-            Set(actual.treeStore.summarizedAllocations.keys)
-                .isSuperset(of: expected.treeStore.summarizedAllocations.keys),
-            comment, sourceLocation: sourceLocation)
         #expect(
             actual.scanWarnings.map(describe).sorted() == expected.scanWarnings.map(describe).sorted(),
             comment, sourceLocation: sourceLocation)
@@ -770,7 +765,7 @@ private func finished(
     throw CancellationError()
 }
 
-private struct SplitMix: RandomNumberGenerator {
+struct SplitMix: RandomNumberGenerator {
     var state: UInt64
 
     mutating func next() -> UInt64 {

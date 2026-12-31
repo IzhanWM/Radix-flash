@@ -1,4 +1,5 @@
 use crate::browser::search::{node_matches, normalize, query_includes_path};
+use crate::labels::KindTitles;
 use crate::record::FileNodeRecord;
 
 /// What the user typed and picked in the search field.
@@ -193,11 +194,12 @@ impl PreparedQuery {
 
     /// Whether `node` matches every criterion.
     #[must_use]
-    pub fn matches(&self, node: &FileNodeRecord) -> bool {
+    pub fn matches(&self, node: &FileNodeRecord, kind_titles: &KindTitles) -> bool {
         self.matches_metadata(node.allocated_size, ItemKindFilter::classification(node))
             && (!self.has_text()
                 || node_matches(
                     node,
+                    kind_titles,
                     &self.normalized_text,
                     &self.normalized_path_text,
                     self.includes_path,

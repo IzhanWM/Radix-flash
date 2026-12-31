@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use radix_engine::archive::{radix_archive_export, radix_archive_import, radix_archive_preview};
 use radix_engine::handle::{
     INFO_WORDS, NO_NODE, NODE_WORDS, Operation, Tree, radix_tree_call, radix_tree_children, radix_tree_find,
-    radix_tree_free, radix_tree_info, radix_tree_node, radix_tree_parent,
+    radix_tree_free, radix_tree_info, radix_tree_new, radix_tree_node, radix_tree_parent,
 };
-use radix_engine::tree::{HAS_PATH, IS_DIRECTORY, MAGIC, WIDE_COLUMNS};
+use radix_engine::tree::{IS_ACCESSIBLE, IS_DIRECTORY, IS_SELF_ACCESSIBLE, MAGIC, WIDE_COLUMNS};
 use radix_engine::{
     ABI_VERSION, EventKind, Status, radix_engine_abi_version, radix_engine_cancellation_cancel,
     radix_engine_cancellation_free, radix_engine_cancellation_new, radix_engine_rescan, radix_engine_scan,
@@ -166,19 +166,23 @@ impl Handle {
 
 /// The tree a finished scan of `root` hands over.
 fn scanned(root: &TempDir) -> Handle {
-    let (status, events) = run(&request(root.0.to_str().unwrap()), false);
+    scanned_path(root.0.to_str().unwrap())
+}
+
+fn scanned_path(path: &str) -> Handle {
+    let (status, events) = run(&request(path), false);
     assert_eq!(status, Status::Finished as i32);
     let (kind, address) = &events[events.len() - 2];
     assert_eq!(*kind, EventKind::Tree as u32);
     Handle::new(address)
 }
 
-fn u64_at(block: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap())
-}
-
 fn u32_at(block: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap())
+}
+
+fn u64_at(block: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap())
 }
 
 #[test]
@@ -199,36 +203,8 @@ fn scan_sends_the_tree_and_then_the_summary() {
     );
 
     let tree = Handle::new(&events[events.len() - 2].1);
-    let block = &tree.call(Operation::Copy, &serde_json::Value::Null).unwrap();
-    let count = 4;
-    assert_eq!(u64_at(block, 0), MAGIC);
-    assert_eq!(u64_at(block, 8), count as u64);
-    assert_eq!(u64_at(block, 4 * 8), 2, "files");
-    let flags = 8 * 8 + WIDE_COLUMNS.len() * count * 8;
-    let parents = flags + count * 4;
-    let starts = parents + count * 4;
-    let child_counts = starts + count * 4;
-    let children = child_counts + count * 4;
-    // Preorder: root, folder (larger), big.dat, small.txt.
-    let column = |start: usize, length: usize| -> Vec<u32> {
-        (0..length).map(|row| u32_at(block, start + row * 4)).collect()
-    };
-    let is_directory: Vec<bool> = column(flags, count)
-        .iter()
-        .map(|flags| flags & IS_DIRECTORY != 0)
-        .collect();
-    assert_eq!(is_directory, [true, true, false, false]);
-    assert!(column(flags, count).iter().all(|flags| flags & HAS_PATH == 0));
-    assert_eq!(column(parents, count), [u32::MAX, 0, 1, 0]);
-    assert_eq!(column(starts, count), [0, 2, 3, 3]);
-    assert_eq!(column(child_counts, count), [2, 1, 0, 0]);
-    assert_eq!(column(children, count - 1), [1, 3, 2]);
-
-    let ids = children + (count - 1) * 4;
-    let text = ids + count * 8;
-    let end = |row: usize| usize::try_from(u64_at(block, ids + row * 8)).unwrap();
-    assert_eq!(&block[text..text + end(0)], root.0.to_str().unwrap().as_bytes());
-    assert!(block[text + end(1)..text + end(2)].ends_with(b"/folder/big.dat"));
+    assert_eq!(tree.info()[0], 4, "nodes");
+    assert_eq!(tree.info()[5], 2, "files");
 
     let finished: serde_json::Value = serde_json::from_slice(&events.last().unwrap().1).unwrap();
     assert_eq!(finished["isComplete"], true);
@@ -305,14 +281,25 @@ fn operations_make_new_trees() {
     assert_eq!(scope.info()[0], 2);
     assert_eq!(scope.find(&id("/small.txt")), NO_NODE);
     let request = serde_json::json!({ "nodeId": "missing" });
-    assert!(tree.call(Operation::Subtree, &request).is_none());
+    assert!(tree.call(Operation::Scope, &request).is_none());
 
     let request = serde_json::json!({
         "text": "BIG", "itemKind": "file", "sizeRelation": "atLeast", "sizeBytes": 1,
         "sort": [{ "field": "name", "isReversed": true }], "hiddenNodeIds": [],
+        "kindTitles": ["System Data", "Summarized", "Alias", "Package", "Folder", "File"],
     });
     let found = tree.call(Operation::Search, &request).unwrap();
     assert_eq!(found, tree.find(&id("/folder/big.dat")).to_le_bytes());
+
+    let [folder, small] = ["/folder", "/small.txt"].map(|name| tree.find(&id(name)));
+    let mut table = request.clone();
+    (table["text"], table["itemKind"], table["sizeRelation"]) = ("".into(), ().into(), ().into());
+    let request = serde_json::json!({ "folder": tree.find(&id("")), "search": table });
+    let rows = tree.call(Operation::FolderContents, &request).unwrap();
+    assert_eq!(rows, [small, folder].map(u32::to_le_bytes).concat());
+    let request = serde_json::json!({ "nodes": [folder], "search": table });
+    let rows = tree.call(Operation::FolderContents, &request).unwrap();
+    assert_eq!(rows, folder.to_le_bytes());
     assert!(
         tree.call(Operation::DropSearchIndex, &serde_json::Value::Null)
             .is_none()
@@ -347,6 +334,84 @@ fn a_failed_or_cancelled_operation_says_so() {
     assert_eq!(call(always), Status::Cancelled as i32);
     assert_eq!(call(never), Status::Failed as i32);
     assert!(output.is_some_and(|(is_failure, _)| is_failure));
+}
+
+#[test]
+fn a_folder_read_again_is_only_unchanged_if_nothing_in_it_changed() {
+    let root = TempDir::new();
+    fs::create_dir(root.0.join("folder")).unwrap();
+    fs::write(root.0.join("folder/a.dat"), vec![1; 100]).unwrap();
+    fs::write(root.0.join("b.dat"), vec![1; 100]).unwrap();
+    let tree = scanned(&root);
+    let is_unchanged = || {
+        let contents = scanned_path(root.0.join("folder").to_str().unwrap());
+        tree.call_with(
+            Some(&contents),
+            Operation::HasUnchangedFolder,
+            &serde_json::Value::Null,
+        )
+        .is_some()
+    };
+    assert!(is_unchanged());
+    fs::write(root.0.join("b.dat"), vec![1; 9_000]).unwrap();
+    assert!(is_unchanged(), "the change is elsewhere");
+    fs::write(root.0.join("folder/a.dat"), vec![1; 101]).unwrap();
+    assert!(!is_unchanged());
+}
+
+/// Writes a node as the app does.
+fn write_node(block: &mut Vec<u8>, flags: u32, size: i64, id: &str, name: &str) {
+    block.extend((flags | IS_ACCESSIBLE | IS_SELF_ACCESSIBLE).to_le_bytes());
+    let mut wide = [0_i64; WIDE_COLUMNS.len()];
+    (wide[0], wide[1], wide[2], wide[3], wide[6]) = (size, size, size, size, 1);
+    for value in wide {
+        block.extend(value.to_le_bytes());
+    }
+    for text in [id, name, "", ""] {
+        block.extend((text.len() as u64).to_le_bytes());
+        block.extend(text.as_bytes());
+    }
+}
+
+/// Makes a tree from a block, or returns `None` if the engine refuses it.
+fn made(block: &[u8]) -> Option<Handle> {
+    let mut output: Option<(bool, Vec<u8>)> = None;
+    // SAFETY: everything passed is live for the call.
+    let status = unsafe { radix_tree_new(block.as_ptr(), block.len(), (&raw mut output).cast(), keep) };
+    let (is_failure, bytes) = output.unwrap();
+    assert_eq!(is_failure, status != Status::Finished as i32);
+    (!is_failure).then(|| Handle::new(&bytes))
+}
+
+#[test]
+fn the_app_can_make_a_tree() {
+    let mut block = MAGIC.to_le_bytes().to_vec();
+    write_node(&mut block, IS_DIRECTORY, 0, "/root", "root");
+    block.extend(1_u64.to_le_bytes());
+    block.extend(5_u64.to_le_bytes());
+    block.extend(b"/root");
+    block.extend(2_u64.to_le_bytes());
+    write_node(&mut block, 0, 3, "/root/small", "small");
+    write_node(&mut block, 0, 7, "/root/large", "large");
+
+    let tree = made(&block).unwrap();
+    assert_eq!(tree.info()[0], 3);
+    assert_eq!(tree.info()[3], 10, "the root has the total of its children");
+    let mut children = std::ptr::null();
+    // SAFETY: the tree is live and has two children.
+    unsafe {
+        assert_eq!(
+            radix_tree_children(tree.0, tree.find("/root"), &raw mut children),
+            2
+        );
+        assert_eq!((*children).raw(), tree.find("/root/large"));
+    }
+
+    for length in 0..block.len() {
+        assert!(made(&block[..length]).is_none(), "cut off after {length} bytes");
+    }
+    block.push(0);
+    assert!(made(&block).is_none());
 }
 
 /// Updates `baseline` and returns what came of it, and the new tree.
@@ -447,10 +512,7 @@ fn a_new_scan_of_a_folder_takes_its_place() {
     let tree = scanned(&root);
     fs::rename(root.0.join("folder/old.dat"), root.0.join("folder/new.dat")).unwrap();
     let folder = scanned(&root)
-        .call(
-            Operation::Subtree,
-            &serde_json::json!({ "nodeId": id("/folder") }),
-        )
+        .call(Operation::Scope, &serde_json::json!({ "nodeId": id("/folder") }))
         .map(|address| Handle::new(&address))
         .unwrap();
 
@@ -527,7 +589,7 @@ fn a_saved_scan_opens_again() {
         "path": "/x", "message": "m", "category": "permissionDenied", "affectsCoverage": true,
     });
     let request = serde_json::json!({
-        "path": path, "appVersion": "1.0", "formatVersion": 6, "keepBoth": false,
+        "path": path, "appVersion": "1.0", "keepBoth": false,
         "id": "11111111-2222-3333-4444-555555555555", "target": target(root.0.to_str().unwrap()),
         "startedAt": 10.0, "finishedAt": 20.0, "isComplete": true, "warnings": [warning],
     })

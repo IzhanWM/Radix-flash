@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use radix_core::Cancelled;
-use radix_core::labels::item_kind;
+use radix_core::labels::ItemKind;
 use radix_core::record::{FileIdentity, FileNodeRecord};
 use radix_core::snapshot::{ScanOptions, ScanSnapshot, ScanTarget};
 use radix_fs::posix::{PosixDirectory, PosixFileSystem};
@@ -207,7 +207,7 @@ fn symbolic_links_are_not_traversed() {
     let alias = child_named(&root_children(&snapshot), "Alias");
     assert!(alias.is_symbolic_link);
     assert!(!snapshot.tree_store.contains_children(Some(&alias.id)));
-    assert_eq!(item_kind(&alias), "Alias");
+    assert_eq!(ItemKind::of(&alias), ItemKind::Alias);
     assert_eq!(alias.descendant_file_count, 0);
     assert_eq!(snapshot.aggregate_stats().file_count, 1);
 }

@@ -7,243 +7,73 @@ nonisolated struct SunburstSegment: Identifiable, Hashable, Sendable {
     let label: String
     let startAngle: Angle
     let endAngle: Angle
-    let innerRadius: CGFloat
-    let outerRadius: CGFloat
+    var innerRadius: CGFloat
+    var outerRadius: CGFloat
     let depth: Int
     let colorToken: SunburstColorToken
     let totalSize: Int64
     let isAggregate: Bool
+    /// How many items an aggregate stands for.
+    var groupedItemCount: Int?
 }
 
 nonisolated enum SunburstLayout {
-    nonisolated static let centerRadius: CGFloat = 0.22
+    /// How large the middle is around a single ring, as in `sunburst.rs`.
+    static let centerRadiusOfOneRing: CGFloat = 0.52
 
-    typealias CancellationCheck = () throws -> Void
+    /// Lays out the map in Rust (`crates/radix-charts/src/sunburst.rs`).
+    static func segments(
+        in treeStore: DiskMapTreeStore,
+        rootID: String,
+        depthLimit: Int,
+        minimumAngle: Double = .pi / 90,
+        cancellationCheck: () throws -> Void
+    ) throws -> [SunburstSegment] {
+        try RustTree.sunburstSegments(
+            in: treeStore, rootID: rootID, depthLimit: depthLimit, minimumAngle: minimumAngle,
+            cancellationCheck: cancellationCheck
+        )
+    }
 
-    nonisolated static func segments(
-        in treeStore: some DiskMapTreeReading,
+    static func segments(
+        in treeStore: DiskMapTreeStore,
         rootID: String,
         depthLimit: Int,
         minimumAngle: Double = .pi / 90
     ) -> [SunburstSegment] {
         (try? segments(
-            in: treeStore,
-            rootID: rootID,
-            depthLimit: depthLimit,
-            minimumAngle: minimumAngle,
+            in: treeStore, rootID: rootID, depthLimit: depthLimit, minimumAngle: minimumAngle,
             cancellationCheck: {}
         )) ?? []
-    }
-
-    nonisolated static func segments(
-        in treeStore: some DiskMapTreeReading,
-        rootID: String,
-        depthLimit: Int,
-        minimumAngle: Double = .pi / 90,
-        cancellationCheck: CancellationCheck
-    ) throws -> [SunburstSegment] {
-        guard depthLimit > 0 else { return [] }
-        try cancellationCheck()
-        guard let root = treeStore.node(id: rootID) else { return [] }
-
-        let rootChildren = try treeStore.children(of: root.id, cancellationCheck: cancellationCheck)
-        let visibleChildren = rootChildren.isEmpty ? [root] : rootChildren
-        let ringStart = centerRadius
-        let ringWidth = (0.98 - ringStart) / CGFloat(max(depthLimit, 1))
-        let denominator = max(Double(root.allocatedSize), Double(visibleChildren.count))
-
-        var result: [SunburstSegment] = []
-        try appendSegments(
-            in: treeStore,
-            children: visibleChildren,
-            parentID: root.id,
-            parentDenominator: denominator,
-            startAngle: 0,
-            endAngle: .pi * 2,
-            depth: 0,
-            depthLimit: depthLimit,
-            ringStart: ringStart,
-            ringWidth: ringWidth,
-            branchContext: nil,
-            colorBranchContext: nil,
-            minimumAngle: minimumAngle,
-            cancellationCheck: cancellationCheck,
-            into: &result
-        )
-        return result
-    }
-
-    private nonisolated static func appendSegments(
-        in treeStore: some DiskMapTreeReading,
-        children: [FileNodeRecord],
-        parentID: FileNodeRecord.ID,
-        parentDenominator: Double,
-        startAngle: Double,
-        endAngle: Double,
-        depth: Int,
-        depthLimit: Int,
-        ringStart: CGFloat,
-        ringWidth: CGFloat,
-        branchContext: DiskMapColorBranch?,
-        colorBranchContext: DiskMapColorBranchContext?,
-        minimumAngle: Double,
-        cancellationCheck: CancellationCheck,
-        into segments: inout [SunburstSegment]
-    ) throws {
-        guard depth < depthLimit else { return }
-
-        try cancellationCheck()
-        var effectiveChildTotal = 0.0
-        for start in stride(from: 0, to: children.count, by: 256) {
-            try cancellationCheck()
-            let end = min(start + 256, children.count)
-            effectiveChildTotal = children[start..<end].reduce(effectiveChildTotal) { total, child in
-                total + Double(max(child.allocatedSize, 1))
-            }
-        }
-        let safeDenominator = max(parentDenominator, effectiveChildTotal)
-        let totalAngle = endAngle - startAngle
-        let grouped = try groupedChildren(
-            children,
-            denominator: safeDenominator,
-            totalAngle: totalAngle,
-            minimumAngle: minimumAngle,
-            cancellationCheck: cancellationCheck
-        )
-
-        let colorBranchContext = try colorBranchContext ?? DiskMapColorBranchContext(
-            in: treeStore,
-            layoutRootID: parentID,
-            layoutRootChildren: children,
-            visibleNodeIDs: grouped.lazy.compactMap(\.nodeID),
-            cancellationCheck: cancellationCheck
-        )
-        var cursor = startAngle
-        for entry in grouped {
-            try cancellationCheck()
-            let proportion = Double(entry.layoutWeight) / safeDenominator
-            let segmentEnd = cursor + (totalAngle * proportion)
-            let branch = branchContext ?? colorBranchContext.branch(forNodeID: entry.nodeID)
-                ?? DiskMapColorBranch(id: entry.colorID, index: 0)
-            let colorToken = SunburstColorToken(
-                branchID: branch.id,
-                localID: entry.colorID,
-                branchIndex: branch.index,
-                siblingIndex: 0,
-                siblingCount: 1,
-                depth: depth,
-                role: SunburstColorRole(nodeID: entry.nodeID, isAggregate: entry.isAggregate)
-            )
-            let segment = SunburstSegment(
-                id: entry.id,
-                nodeID: entry.nodeID,
-                containerNodeID: parentID,
-                label: entry.label,
-                startAngle: .radians(cursor),
-                endAngle: .radians(segmentEnd),
-                innerRadius: ringStart + CGFloat(depth) * ringWidth,
-                outerRadius: ringStart + CGFloat(depth + 1) * ringWidth - 0.015,
-                depth: depth,
-                colorToken: colorToken,
-                totalSize: entry.totalSize,
-                isAggregate: entry.isAggregate
-            )
-            segments.append(segment)
-
-            if let node = entry.node,
-               depth + 1 < depthLimit,
-               node.isDirectory,
-               node.allocatedSize > 0 {
-                let childNodes = try treeStore.children(of: node.id, cancellationCheck: cancellationCheck)
-                guard !childNodes.isEmpty else {
-                    cursor = segmentEnd
-                    continue
-                }
-
-                try appendSegments(
-                    in: treeStore,
-                    children: childNodes,
-                    parentID: node.id,
-                    parentDenominator: Double(node.allocatedSize),
-                    startAngle: cursor,
-                    endAngle: segmentEnd,
-                    depth: depth + 1,
-                    depthLimit: depthLimit,
-                    ringStart: ringStart,
-                    ringWidth: ringWidth,
-                    branchContext: branch,
-                    colorBranchContext: colorBranchContext,
-                    minimumAngle: minimumAngle,
-                    cancellationCheck: cancellationCheck,
-                    into: &segments
-                )
-            }
-
-            cursor = segmentEnd
-        }
-    }
-
-    private nonisolated static func groupedChildren(
-        _ children: [FileNodeRecord],
-        denominator: Double,
-        totalAngle: Double,
-        minimumAngle: Double,
-        cancellationCheck: CancellationCheck
-    ) throws -> [GroupEntry] {
-        let (visible, grouped) = try DiskMapChildGrouping.group(
-            children,
-            cancellationCheck: cancellationCheck
-        ) { child in
-            totalAngle * (Double(max(child.allocatedSize, 1)) / max(denominator, 1)) < minimumAngle
-        }
-        var entries = visible.map(entry(for:))
-        if let grouped {
-            let aggregateID = "aggregate-\(children[0].id)"
-            entries.append(GroupEntry(
-                id: aggregateID,
-                nodeID: nil,
-                label: String(localized: "Smaller Items", comment: "Disk map group for items too small to display individually."),
-                totalSize: grouped.size,
-                layoutWeight: grouped.layoutWeight,
-                isAggregate: true,
-                colorID: aggregateID,
-                node: nil
-            ))
-        }
-        return entries
-    }
-
-    private nonisolated static func entry(for node: FileNodeRecord) -> GroupEntry {
-        GroupEntry(
-            id: node.id,
-            nodeID: node.id,
-            label: node.displayName,
-            totalSize: max(node.allocatedSize, 0),
-            layoutWeight: max(node.allocatedSize, 1),
-            isAggregate: false,
-            colorID: node.id,
-            node: node
-        )
-    }
-
-    private nonisolated struct GroupEntry {
-        let id: String
-        let nodeID: String?
-        let label: String
-        let totalSize: Int64
-        let layoutWeight: Int64
-        let isAggregate: Bool
-        let colorID: String
-        let node: FileNodeRecord?
     }
 }
 
 enum SunburstRenderer {
     nonisolated static func path(for segment: SunburstSegment, in size: CGSize) -> Path {
+        path(for: segment, outerRadius: segment.outerRadius, in: size)
+    }
+
+    /// A segment together with everything it contains.
+    nonisolated static func branchPath(for segment: SunburstSegment, in size: CGSize) -> Path {
+        path(for: segment, outerRadius: 1, in: size)
+    }
+
+    nonisolated static func discPath(in size: CGSize) -> Path {
+        let side = min(size.width, size.height)
+        return Path(ellipseIn: CGRect(
+            x: (size.width - side) / 2, y: (size.height - side) / 2, width: side, height: side
+        ))
+    }
+
+    private nonisolated static func path(
+        for segment: SunburstSegment,
+        outerRadius: CGFloat,
+        in size: CGSize
+    ) -> Path {
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let maxRadius = min(size.width, size.height) / 2
         let innerRadius = maxRadius * segment.innerRadius
-        let outerRadius = maxRadius * segment.outerRadius
+        let outerRadius = maxRadius * outerRadius
 
         let start = segment.startAngle.radians - (.pi / 2)
         let end = segment.endAngle.radians - (.pi / 2)
@@ -272,7 +102,7 @@ nonisolated enum SunburstCenterHitTester {
     nonisolated static func contains(
         point: CGPoint,
         in size: CGSize,
-        radius: CGFloat = SunburstLayout.centerRadius
+        radius: CGFloat
     ) -> Bool {
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let maxRadius = min(size.width, size.height) / 2
@@ -297,6 +127,7 @@ nonisolated final class SunburstSegmentIndex: Sendable {
     private let segmentsByDepth: [Int: [SunburstSegment]]
     private let segmentByID: [SunburstSegment.ID: SunburstSegment]
     private let nodeEntryByID: [String: NodeEntry]
+    private let groupByFolderID: [String: SunburstSegment]
 
     nonisolated init(segments: [SunburstSegment]) {
         var segmentsByDepth: [Int: [SunburstSegment]] = [:]
@@ -304,9 +135,11 @@ nonisolated final class SunburstSegmentIndex: Sendable {
         segmentByID.reserveCapacity(segments.count)
         var nodeEntryByID: [String: NodeEntry] = [:]
         nodeEntryByID.reserveCapacity(segments.count)
+        var groupByFolderID: [String: SunburstSegment] = [:]
         for (index, segment) in segments.enumerated() {
             segmentsByDepth[segment.depth, default: []].append(segment)
             segmentByID[segment.id] = segment
+            if segment.isAggregate { groupByFolderID[segment.containerNodeID] = segment }
             if let nodeID = segment.nodeID {
                 nodeEntryByID[nodeID] = NodeEntry(
                     segment: segment,
@@ -320,6 +153,12 @@ nonisolated final class SunburstSegmentIndex: Sendable {
         self.segmentsByDepth = segmentsByDepth
         self.segmentByID = segmentByID
         self.nodeEntryByID = nodeEntryByID
+        self.groupByFolderID = groupByFolderID
+    }
+
+    /// The folder's items that are too small to draw on their own.
+    nonisolated func group(inFolder folderID: String) -> SunburstSegment? {
+        groupByFolderID[folderID]
     }
 
     nonisolated func segments(atDepth depth: Int) -> [SunburstSegment] {

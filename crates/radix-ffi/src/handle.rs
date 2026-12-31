@@ -17,13 +17,14 @@ use std::sync::{Mutex, PoisonError};
 use radix_charts::color::ColorToken;
 use radix_charts::geometry::Size;
 use radix_charts::overlay::{DiscardPileVisualizationOverlay, DiscardPileVisualizationOverlayRole as Role};
-use radix_charts::source::DiskMapTreeStore;
+use radix_charts::source::{DiskMapTreeStore, Space};
 use radix_charts::{sunburst, treemap};
 use radix_core::browser::{
     AllocatedSizeFilter, FileBrowserQuery, FileNodeTableComparator, FileSearchService, ItemKindFilter,
-    SizeRelation, SortField, SortOrder,
+    SizeRelation, SortField, SortOrder, TableOrder, folder_contents,
 };
 use radix_core::comparison::ScanComparisonService;
+use radix_core::labels::KindTitles;
 use radix_core::record::ScanWarning;
 use radix_core::store::{FileTreeStore, StoreError};
 use radix_core::volume::reconciled_store;
@@ -33,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::comparison::encode_comparison;
 use crate::message::{ComparedScan, Comparison, Reconciliation};
-use crate::tree::{Block, IdentityParts, encode, encode_summaries, node_flags};
+use crate::tree::{Block, IdentityParts, decode, node_flags};
 use crate::{Status, snapshot};
 
 /// No such node.
@@ -81,30 +82,29 @@ pub enum Operation {
     Remove = 1,
     /// [`NodeId`]; a new tree's address, or nothing if there is no such node.
     Scope = 2,
-    /// As [`Self::Scope`], but a compact copy.
-    Subtree = 3,
-    /// No request; the block described in [`crate::tree`].
-    Copy = 4,
-    /// No request; the last part of that block.
-    Summaries = 5,
     /// [`Layout`]; segments.
-    Treemap = 6,
+    Treemap = 3,
     /// [`Layout`]; segments.
-    Sunburst = 7,
+    Sunburst = 4,
     /// [`Search`]; `u32` node indices.
-    Search = 8,
+    Search = 5,
     /// No request or result; frees the search index.
-    DropSearchIndex = 9,
+    DropSearchIndex = 6,
+    /// [`FolderContents`]; `u32` node indices.
+    FolderContents = 7,
+    /// No request; one byte if the other tree, a new scan of a folder, found
+    /// the same there as this tree has, and nothing otherwise.
+    HasUnchangedFolder = 8,
     /// [`Comparison`] with the other tree, that of a later scan; the block that
     /// [`crate::comparison`] describes.
-    Compare = 10,
+    Compare = 9,
     /// [`NodeId`]; the address of a new tree with the other one in that node's
     /// place, or nothing if there is no such node.
-    Replace = 11,
+    Replace = 10,
     /// [`Marks`]; JSON [`MarkedNodes`].
-    MarkNodes = 12,
+    MarkNodes = 11,
     /// [`Reconciliation`]; a new tree's address.
-    ReconcileCapacity = 13,
+    ReconcileCapacity = 12,
 }
 
 impl Operation {
@@ -112,13 +112,12 @@ impl Operation {
         [
             Self::Remove,
             Self::Scope,
-            Self::Subtree,
-            Self::Copy,
-            Self::Summaries,
             Self::Treemap,
             Self::Sunburst,
             Self::Search,
             Self::DropSearchIndex,
+            Self::FolderContents,
+            Self::HasUnchangedFolder,
             Self::Compare,
             Self::Replace,
             Self::MarkNodes,
@@ -154,13 +153,23 @@ pub struct Layout {
     pub width: f64,
     #[serde(default)]
     pub height: f64,
-    pub free_space: Option<FreeSpace>,
+    /// The smallest angle or tile area of an item that is drawn on its own.
+    pub minimum: Option<f64>,
+    pub volume_space: Option<VolumeSpace>,
 }
 
-/// Free space to show next to the scan.
+/// The rest of a volume, to show next to the scan of its files.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreeSpace {
+pub struct VolumeSpace {
+    pub free: SpaceNode,
+    /// Space in use that no item accounts for.
+    pub unlisted: Option<SpaceNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceNode {
     pub bytes: i64,
     pub name: String,
 }
@@ -174,7 +183,7 @@ pub struct Marks {
     pub aggregate_container_node_ids: HashSet<String>,
     pub queued_root_node_ids: HashSet<String>,
     pub moving_root_node_ids: HashSet<String>,
-    pub free_space: Option<FreeSpace>,
+    pub volume_space: Option<VolumeSpace>,
 }
 
 /// Swift `DiscardPileVisualizationOverlay`.
@@ -197,7 +206,7 @@ impl Marks {
             &self.aggregate_container_node_ids,
             &self.queued_root_node_ids,
             &self.moving_root_node_ids,
-            &chart_tree(store, self.free_space.as_ref()),
+            &chart_tree(store, self.volume_space.as_ref()),
         );
         let role = |role: &Role| match role {
             Role::QueuedRoot => "queuedRoot",
@@ -223,7 +232,23 @@ impl Marks {
     }
 }
 
-/// A search of the whole tree.
+/// The rows of a folder, or of a list of nodes.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderContents {
+    /// The folder, unless `nodes` says which rows there are.
+    pub folder: Option<u32>,
+    #[serde(default)]
+    pub nodes: Vec<NodeIndexValue>,
+    pub search: Search,
+}
+
+/// A node index in JSON.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(transparent)]
+pub struct NodeIndexValue(pub u32);
+
+/// What the file table shows, and in which order.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Search {
@@ -234,6 +259,9 @@ pub struct Search {
     pub size_bytes: i64,
     pub sort: Vec<Sort>,
     pub hidden_node_ids: HashSet<String>,
+    /// The names of the kinds in the app's language, in the order of
+    /// [`radix_core::labels::ItemKind`].
+    pub kind_titles: [String; 6],
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -411,6 +439,32 @@ pub unsafe extern "C" fn radix_tree_children(
     indices.len()
 }
 
+/// Makes a tree from the block that [`decode`] describes, for scans the app
+/// makes up, as in its settings and tests. `output` gets the tree's address or
+/// says why there is none.
+///
+/// # Safety
+/// `block` points at `length` readable bytes and `output` accepts `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn radix_tree_new(
+    block: *const u8,
+    length: usize,
+    context: *mut c_void,
+    output: OutputCallback,
+) -> i32 {
+    // SAFETY: readable, as the caller promises.
+    let block = unsafe { bytes(block, length) };
+    // A panic must not unwind into Swift.
+    let tree = catch_unwind(AssertUnwindSafe(|| decode(block).map(new_tree)));
+    if let Ok(Some(address)) = tree {
+        output(context, false, address.as_ptr(), address.len());
+        return Status::Finished as i32;
+    }
+    let message = "the tree is malformed";
+    output(context, true, message.as_ptr(), message.len());
+    Status::Failed as i32
+}
+
 /// Runs an [`Operation`] on the calling thread and returns a [`Status`]. Both
 /// callbacks are only called on this thread, before the function returns; a
 /// failure is text.
@@ -510,20 +564,14 @@ impl Tree {
                 let NodeId { node_id } = parse(request)?;
                 store.logical_scope(&node_id, check)?.map(new_tree)
             }
-            Operation::Subtree => {
-                let NodeId { node_id } = parse(request)?;
-                store.subtree(&node_id, check)?.map(new_tree)
-            }
-            Operation::Copy => Some(encode(store)),
-            Operation::Summaries => Some(encode_summaries(store)),
             Operation::Treemap => {
                 let layout: Layout = parse(request)?;
                 let segments = treemap::segments(
-                    &chart_tree(store, layout.free_space.as_ref()),
+                    &chart_tree(store, layout.volume_space.as_ref()),
                     &layout.root_id,
                     layout.depth_limit,
                     Size::new(layout.width, layout.height),
-                    treemap::DEFAULT_MINIMUM_TILE_AREA,
+                    layout.minimum.unwrap_or(treemap::DEFAULT_MINIMUM_TILE_AREA),
                     check,
                 )?;
                 Some(encode_treemap(&segments))
@@ -531,40 +579,62 @@ impl Tree {
             Operation::Sunburst => {
                 let layout: Layout = parse(request)?;
                 let segments = sunburst::segments(
-                    &chart_tree(store, layout.free_space.as_ref()),
+                    &chart_tree(store, layout.volume_space.as_ref()),
                     &layout.root_id,
                     layout.depth_limit,
-                    sunburst::DEFAULT_MINIMUM_ANGLE,
+                    layout.minimum.unwrap_or(sunburst::DEFAULT_MINIMUM_ANGLE),
                     check,
                 )?;
                 Some(encode_sunburst(&segments))
             }
             Operation::Search => {
                 let search: Search = parse(request)?;
+                let (sort_order, kind_titles) = (search.sort_order(), search.kind_titles());
                 let nodes = self
                     .search
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .search(
-                        // Each tree has its own index, so there is nothing to tell apart.
-                        0,
                         store,
                         &search.query(),
-                        &search.sort_order(),
+                        TableOrder {
+                            comparators: &sort_order,
+                            kind_titles: &kind_titles,
+                        },
                         &search.hidden_node_ids,
                         check,
                     )?;
-                let mut block = Block::default();
-                for index in nodes.iter().filter_map(|node| store.node_index(&node.id)) {
-                    block.u32(index.raw());
-                }
-                Some(block.0)
+                Some(encode_indices(&nodes))
             }
+            Operation::FolderContents => {
+                let FolderContents {
+                    folder,
+                    nodes,
+                    search,
+                } = parse(request)?;
+                let (sort_order, kind_titles) = (search.sort_order(), search.kind_titles());
+                let nodes: Vec<NodeIndex> = nodes
+                    .into_iter()
+                    .map(|NodeIndexValue(index)| NodeIndex::from_raw(index))
+                    .collect();
+                let rows = folder_contents(
+                    store,
+                    folder.map_or(nodes.as_slice(), |folder| {
+                        store.child_indices(NodeIndex::from_raw(folder))
+                    }),
+                    &search.query(),
+                    TableOrder {
+                        comparators: &sort_order,
+                        kind_titles: &kind_titles,
+                    },
+                    &search.hidden_node_ids,
+                    check,
+                )?;
+                Some(encode_indices(&rows))
+            }
+            Operation::HasUnchangedFolder => store.has_unchanged_folder(other()?, check)?.then(|| vec![1]),
             Operation::DropSearchIndex => {
-                self.search
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .prune_indexes(None);
+                *self.search.lock().unwrap_or_else(PoisonError::into_inner) = FileSearchService::new();
                 None
             }
             Operation::Compare => {
@@ -604,13 +674,27 @@ impl Tree {
     }
 }
 
-fn chart_tree(store: &FileTreeStore, free_space: Option<&FreeSpace>) -> DiskMapTreeStore {
-    match free_space {
+fn chart_tree(store: &FileTreeStore, space: Option<&VolumeSpace>) -> DiskMapTreeStore {
+    let node = |space: &SpaceNode| Space {
+        bytes: space.bytes,
+        name: space.name.clone(),
+    };
+    match space {
         None => DiskMapTreeStore::new(store.clone()),
-        Some(space) => {
-            DiskMapTreeStore::with_free_space(store.clone(), space.bytes, space.name.clone(), None)
-        }
+        Some(space) => DiskMapTreeStore::with_volume_space(
+            store.clone(),
+            node(&space.free),
+            space.unlisted.as_ref().map(node),
+        ),
     }
+}
+
+fn encode_indices(nodes: &[NodeIndex]) -> Vec<u8> {
+    let mut block = Block::default();
+    for index in nodes {
+        block.u32(index.raw());
+    }
+    block.0
 }
 
 impl Search {
@@ -632,6 +716,10 @@ impl Search {
                 bytes: self.size_bytes,
             }),
         }
+    }
+
+    fn kind_titles(&self) -> KindTitles {
+        KindTitles(self.kind_titles.clone())
     }
 
     fn sort_order(&self) -> Vec<FileNodeTableComparator> {
@@ -786,7 +874,7 @@ fn encode_sunburst(segments: &[sunburst::SunburstSegment]) -> Vec<u8> {
             ],
             depth: segment.depth,
             total_size: segment.total_size,
-            grouped_item_count: None,
+            grouped_item_count: segment.grouped_item_count,
             color: &segment.color_token,
         }
         .write(&mut block);

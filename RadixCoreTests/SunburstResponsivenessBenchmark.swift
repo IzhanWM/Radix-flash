@@ -403,11 +403,6 @@ struct SunburstResponsivenessBenchmark {
         )
         var denseChildren: [FileTreeNodeIndex] = []
         denseChildren.reserveCapacity(fileCount)
-        var parentIndices = [FileTreeNodeIndex?](
-            repeating: nil,
-            count: fileCount + 2
-        )
-        parentIndices[Int(denseIndex.rawValue)] = rootIndex
 
         for fileOffset in 0..<fileCount {
             let fileID = String(format: "%@/item-%07d.dat", denseDirectoryID, fileOffset)
@@ -421,28 +416,11 @@ struct SunburstResponsivenessBenchmark {
                     descendantFileCount: 1
                 ))
             denseChildren.append(fileIndex)
-            parentIndices[Int(fileIndex.rawValue)] = denseIndex
         }
         childIndicesByIndex[Int(rootIndex.rawValue)] = [denseIndex]
         childIndicesByIndex[Int(denseIndex.rawValue)] = denseChildren
 
-        let store = FileTreeStore(
-            verifiedRootIndex: rootIndex,
-            nodes: nodes,
-            childIndicesByIndex: childIndicesByIndex,
-            parentIndices: parentIndices,
-            orderedNodeIndices: nodes.indices.map {
-                FileTreeNodeIndex(rawValue: UInt32($0))
-            },
-            aggregateStats: ScanAggregateStats(
-                totalAllocatedSize: Int64(fileCount),
-                totalLogicalSize: Int64(fileCount),
-                fileCount: fileCount,
-                directoryCount: 2,
-                accessibleItemCount: fileCount + 2,
-                inaccessibleItemCount: 0
-            )
-        )
+        let store = FileTreeStore(nodes: nodes, childIndicesByIndex: childIndicesByIndex)
         return SunburstDenseBenchmarkFixture(
             store: store,
             denseDirectoryID: denseDirectoryID
@@ -470,10 +448,6 @@ struct SunburstResponsivenessBenchmark {
             repeating: [FileTreeNodeIndex](),
             count: nodeCount
         )
-        var parentIndices = [FileTreeNodeIndex?](
-            repeating: nil,
-            count: nodeCount
-        )
         childIndicesByIndex[Int(rootIndex.rawValue)].reserveCapacity(branchCount)
 
         for branchOffset in 0..<branchCount {
@@ -495,29 +469,12 @@ struct SunburstResponsivenessBenchmark {
                         allocatedSize: 1,
                         descendantFileCount: 1
                     ))
-                parentIndices[Int(index.rawValue)] = parentIndex
                 childIndicesByIndex[Int(parentIndex.rawValue)].append(index)
                 parentIndex = index
             }
         }
 
-        let store = FileTreeStore(
-            verifiedRootIndex: rootIndex,
-            nodes: nodes,
-            childIndicesByIndex: childIndicesByIndex,
-            parentIndices: parentIndices,
-            orderedNodeIndices: nodes.indices.map {
-                FileTreeNodeIndex(rawValue: UInt32($0))
-            },
-            aggregateStats: ScanAggregateStats(
-                totalAllocatedSize: Int64(branchCount),
-                totalLogicalSize: Int64(branchCount),
-                fileCount: branchCount,
-                directoryCount: 1 + (branchCount * max(renderedDepth - 1, 0)),
-                accessibleItemCount: nodeCount,
-                inaccessibleItemCount: 0
-            )
-        )
+        let store = FileTreeStore(nodes: nodes, childIndicesByIndex: childIndicesByIndex)
         return SunburstInteractionBenchmarkFixture(store: store)
     }
 

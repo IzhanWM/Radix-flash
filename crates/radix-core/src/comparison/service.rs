@@ -5,12 +5,15 @@
 //! found to differ. Node maps borrow keys (suffixes of node IDs) and records from the snapshots, so
 //! only the final rows and change tree own copies.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::NodeIndex;
+use unicode_normalization::UnicodeNormalization;
+
 use crate::cancel::Cancelled;
 use crate::collation::localized_standard_compare;
 use crate::math::saturating_add;
@@ -371,7 +374,12 @@ impl ScanComparisonService {
         self.finish_profile(ScanComparisonProfilePhase::SortRows, row_sorting_started_at);
 
         let change_tree_started_at = self.profile_start();
-        let (change_tree, totals) = change_tree(&sorted_rows, &before_nodes, &after_nodes, check)?;
+        let (change_tree, totals) = change_tree(
+            &sorted_rows,
+            (&before_nodes, &before.tree_store),
+            (&after_nodes, &after.tree_store),
+            check,
+        )?;
         self.finish_profile(
             ScanComparisonProfilePhase::BuildChangeTree,
             change_tree_started_at,
@@ -732,7 +740,7 @@ impl AggregateAccumulator {
 
 struct InternedPath<'r> {
     path: String,
-    children: HashMap<&'r str, usize>,
+    children: HashMap<Cow<'r, str>, usize>,
 }
 
 /// Interns path components into a trie; index 0 is the (empty) root.
@@ -759,7 +767,7 @@ impl<'r> RelativePathInterner<'r> {
     }
 
     fn intern(&mut self, component: &'r str, parent_index: usize) -> usize {
-        if let Some(&index) = self.nodes[parent_index].children.get(component) {
+        if let Some(&index) = self.nodes[parent_index].children.get(&canonical(component)) {
             return index;
         }
         let parent_path = &self.nodes[parent_index].path;
@@ -773,7 +781,9 @@ impl<'r> RelativePathInterner<'r> {
             path,
             children: HashMap::new(),
         });
-        self.nodes[parent_index].children.insert(component, index);
+        self.nodes[parent_index]
+            .children
+            .insert(canonical(component), index);
         index
     }
 }
@@ -784,8 +794,8 @@ impl<'r> RelativePathInterner<'r> {
 /// normalization.
 fn change_tree(
     rows: &[ScanComparisonRow],
-    before_nodes: &NodeMap<'_>,
-    after_nodes: &NodeMap<'_>,
+    (before_nodes, before_store): (&NodeMap<'_>, &FileTreeStore),
+    (after_nodes, after_store): (&NodeMap<'_>, &FileTreeStore),
     check: Check<'_>,
 ) -> Result<(ScanComparisonChangeTree, ScanComparisonRowTotals), Cancelled> {
     if rows.is_empty() {
@@ -843,8 +853,21 @@ fn change_tree(
     for (node_index, accumulator) in accumulators.iter().enumerate().skip(1) {
         check()?;
         let path = interner.path(node_index);
-        let before_node = before_nodes.get(path).map(|node| (*node).clone());
-        let after_node = after_nodes.get(path).map(|node| (*node).clone());
+        // Rows can spell a folder's name differently, and the path has the
+        // spelling of the first one.
+        let node = |nodes: &NodeMap<'_>, store: &FileTreeStore| {
+            nodes
+                .get(path)
+                .copied()
+                .or_else(|| {
+                    (!path.is_ascii())
+                        .then(|| file_node(&node_id(path, store.root_id()), store))
+                        .flatten()
+                })
+                .cloned()
+        };
+        let before_node = node(before_nodes, before_store);
+        let after_node = node(after_nodes, after_store);
         let name = after_node
             .as_ref()
             .or(before_node.as_ref())
@@ -907,10 +930,20 @@ fn relative_warning_path<'a>(warning_path: &'a str, root_id: &str) -> Option<&'a
     relative_path(warning_path, root_id)
 }
 
+/// The same for all spellings of a path component, whose accents the scans
+/// can have found in different ones.
+fn canonical(component: &str) -> Cow<'_, str> {
+    if component.is_ascii() {
+        Cow::Borrowed(component)
+    } else {
+        Cow::Owned(component.nfc().collect())
+    }
+}
+
 #[derive(Default)]
 struct PrefixNode<'a> {
     is_terminal: bool,
-    children: HashMap<&'a str, usize>,
+    children: HashMap<Cow<'a, str>, usize>,
 }
 
 struct RelativePathPrefixTree<'a> {
@@ -934,7 +967,7 @@ impl<'a> RelativePathPrefixTree<'a> {
         }
         let mut node_index = 0;
         for component in components(path) {
-            let Some(&child_index) = self.nodes[node_index].children.get(component) else {
+            let Some(&child_index) = self.nodes[node_index].children.get(&canonical(component)) else {
                 return false;
             };
             node_index = child_index;
@@ -952,13 +985,15 @@ impl<'a> RelativePathPrefixTree<'a> {
         let mut has_components = false;
         for component in components(path) {
             has_components = true;
-            if let Some(&child_index) = self.nodes[node_index].children.get(component) {
+            if let Some(&child_index) = self.nodes[node_index].children.get(&canonical(component)) {
                 node_index = child_index;
                 continue;
             }
             let child_index = self.nodes.len();
             self.nodes.push(PrefixNode::default());
-            self.nodes[node_index].children.insert(component, child_index);
+            self.nodes[node_index]
+                .children
+                .insert(canonical(component), child_index);
             node_index = child_index;
         }
         if !has_components {

@@ -27,7 +27,6 @@ nonisolated struct DarwinFileSystemChangeWatcher: FileSystemChangeWatching {
         since checkpoint: ScanIncrementalCheckpoint?
     ) -> AsyncThrowingStream<[FileSystemEventRecord], Error> {
         do {
-            let targetURL = targetURL.standardizedFileURL
             let engine = try RustScanEngine.loaded()
             let current = try engine.checkpoint(for: targetURL)
             if let checkpoint {
@@ -69,7 +68,9 @@ nonisolated final class FSEventChangeBuffer: @unchecked Sendable {
     private var continuation: CheckedContinuation<[FileSystemEventRecord]?, Never>?
 
     init(targetURL: URL, eventLimit: Int = defaultEventLimit) {
-        self.targetPath = targetURL.standardizedFileURL.path
+        // Events have to use the paths of the scan, and those of a folder in it can start with
+        // `/private`, which standardizing removes.
+        self.targetPath = targetURL.path
         self.eventLimit = max(eventLimit, 1)
     }
 

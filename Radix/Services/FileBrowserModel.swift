@@ -7,12 +7,18 @@ enum FileBrowserFindTarget: Equatable, Sendable {
 }
 
 struct BrowserPresentation {
-    let nodes: [FileNodeRecord]
+    let nodes: FileNodeList
     let context: FileBrowserDisplayContext
+    private let rowsByNodeID: FileNodeList.RowLookup
 
     fileprivate init(state: FileBrowserDisplayState) {
         nodes = state.nodes
         context = state.context
+        rowsByNodeID = state.rowsByNodeID
+    }
+
+    func row(for nodeID: FileNodeRecord.ID) -> Int? {
+        rowsByNodeID[nodeID]
     }
 }
 
@@ -23,15 +29,20 @@ final class FileBrowserModel: ObservableObject {
     @Published private(set) var searchScope: FileBrowserFindTarget = .currentContents
     @Published private(set) var sortOrder = [FileNodeTableComparator(field: .allocatedSize, order: .reverse)]
     @Published private(set) var isSearchingEntireScan = false
+    /// Whether to replace the previous rows while a search of the entire scan runs.
+    /// Most searches finish so soon that this would only make the table flicker.
+    @Published private(set) var hidesRowsWhileSearching = false
     @Published private(set) var isRefreshingCurrentContents = false
     @Published private var displayState = FileBrowserDisplayState()
 
     private let searchService: any FileSearching
     private let displayService = FileBrowserDisplayService()
     private let searchDebounceDuration: Duration
+    private let slowSearchDelay: Duration
     private let currentContentsAsyncThreshold: Int
     private let releases: BackgroundReleaseQueue
     private var searchTask: Task<Void, Never>?
+    private var slowSearchTask: Task<Void, Never>?
     private var searchIndexPruneTask: Task<Void, Never>?
     private var searchGeneration = 0
     private var content = BrowserContent.empty
@@ -45,18 +56,21 @@ final class FileBrowserModel: ObservableObject {
 
     init(
         searchService: any FileSearching = FileSearchService(),
-        searchDebounceDuration: Duration = .milliseconds(180),
+        searchDebounceDuration: Duration = .milliseconds(50),
+        slowSearchDelay: Duration = .milliseconds(150),
         currentContentsAsyncThreshold: Int = 512,
         releases: BackgroundReleaseQueue = .shared
     ) {
         self.searchService = searchService
         self.searchDebounceDuration = searchDebounceDuration
+        self.slowSearchDelay = slowSearchDelay
         self.currentContentsAsyncThreshold = currentContentsAsyncThreshold
         self.releases = releases
     }
 
     deinit {
         searchTask?.cancel()
+        slowSearchTask?.cancel()
         searchIndexPruneTask?.cancel()
     }
 
@@ -73,9 +87,11 @@ final class FileBrowserModel: ObservableObject {
         BrowserPresentation(state: displayState)
     }
 
-    var displayedNodes: [FileNodeRecord] {
+    var displayedNodes: FileNodeList {
         displayState.nodes
     }
+
+    var tableGeneration: Int { displayState.tableGeneration }
 
     var isDisplayingCurrentResults: Bool {
         displayState.context == currentDisplayContext
@@ -112,6 +128,11 @@ final class FileBrowserModel: ObservableObject {
         searchScope == .currentContents && currentContentsQuery.isActive
     }
 
+    /// Whether the rows come from this content, not from the folder before it.
+    func isShowing(_ refreshID: BrowserContent.RefreshID) -> Bool {
+        content.refreshID == refreshID
+    }
+
     func updateContent(_ content: BrowserContent) {
         let nextSnapshotID = content.snapshotID
         let previousSnapshotID = snapshotID
@@ -141,9 +162,14 @@ final class FileBrowserModel: ObservableObject {
         refreshDisplayedNodes()
     }
 
+    /// Each scope keeps its own query. Without one, the entire scan starts with that of
+    /// the current contents. The other way, the current contents show again.
     func setSearchScope(_ scope: FileBrowserFindTarget) {
         guard searchScope != scope else { return }
         searchScope = scope
+        if scope == .entireScan, !entireScanQuery.isActive {
+            entireScanQuery = currentContentsQuery
+        }
         refreshDisplayedNodes()
     }
 
@@ -182,9 +208,9 @@ final class FileBrowserModel: ObservableObject {
               previousSnapshotID != nextSnapshotID else { return }
 
         searchIndexPruneTask?.cancel()
-        searchIndexPruneTask = Task { [searchService] in
+        searchIndexPruneTask = Task { [searchService, fileTreeStore] in
             guard !Task.isCancelled else { return }
-            await searchService.pruneIndexes(keeping: nextSnapshotID)
+            await searchService.pruneIndexes(keeping: fileTreeStore)
         }
     }
 
@@ -228,21 +254,16 @@ final class FileBrowserModel: ObservableObject {
         let displayContext = currentDisplayContext
 
         guard shouldRefreshCurrentContentsAsynchronously(nodes) else {
-            let visibleNodes = FileBrowserResults.visibleNodes(
+            setIsRefreshingCurrentContents(false)
+            // This throws only when it is cancelled, and nothing cancels it here.
+            let displayedNodes = try? FileBrowserResults.contents(
                 nodes,
+                query: query,
+                sortOrder: sortOrder,
                 hiddenNodeIDs: hiddenNodeIDs,
                 fileTreeStore: fileTreeStore
             )
-            setIsRefreshingCurrentContents(false)
-            applyDisplayedNodes(
-                FileBrowserResults.filteredAndSortedCurrentContents(
-                    visibleNodes,
-                    query: query,
-                    sortOrder: sortOrder,
-                    fileTreeStore: fileTreeStore
-                ),
-                context: displayContext
-            )
+            applyDisplayedNodes(displayedNodes ?? FileNodeList([]), context: displayContext)
             return
         }
 
@@ -313,7 +334,7 @@ final class FileBrowserModel: ObservableObject {
     private func scheduleEntireScanSearch() {
         guard let snapshotID, let fileTreeStore else {
             setIsSearchingEntireScan(false)
-            applyDisplayedNodes([], context: currentDisplayContext)
+            applyDisplayedNodes(FileNodeList([]), context: currentDisplayContext)
             return
         }
 
@@ -327,6 +348,7 @@ final class FileBrowserModel: ObservableObject {
         )
 
         setIsSearchingEntireScan(true)
+        hideRowsIfSearchIsSlow()
         searchTask = Task.detached(priority: .userInitiated) { [weak self, searchService, releases] in
             do {
                 try await Task.sleep(for: debounceDuration)
@@ -364,7 +386,7 @@ final class FileBrowserModel: ObservableObject {
                     }
 
                     setIsSearchingEntireScan(false)
-                    applyDisplayedNodes([], context: request.displayContext)
+                    applyDisplayedNodes(FileNodeList([]), context: request.displayContext)
                 }
             }
         }
@@ -376,11 +398,11 @@ final class FileBrowserModel: ObservableObject {
     }
 
     private func applyDisplayedNodes(
-        _ nodes: [FileNodeRecord],
+        _ nodes: FileNodeList,
         context: FileBrowserDisplayContext
     ) {
         applyDisplayedProjection(
-            FileBrowserDisplayProjection(nodes: nodes),
+            FileBrowserDisplayProjection(nodes: nodes, cancellationCheck: {}),
             context: context
         )
     }
@@ -389,15 +411,41 @@ final class FileBrowserModel: ObservableObject {
         _ projection: FileBrowserDisplayProjection,
         context: FileBrowserDisplayContext
     ) {
-        if displayState.nodes.count > 512 {
-            releases.discard((displayState.nodes, displayState.indexesByNodeID, displayState.displayValueCache))
+        if displayState.nodes.isLargeToRelease {
+            releases.discard((displayState.nodes, displayState.rowsByNodeID, displayState.displayValueCache))
         }
-        displayState = FileBrowserDisplayState(projection: projection, context: context)
+        displayState = FileBrowserDisplayState(
+            projection: projection,
+            context: context,
+            replacing: displayState
+        )
     }
 
     private func setIsSearchingEntireScan(_ isSearching: Bool) {
         guard isSearchingEntireScan != isSearching else { return }
         isSearchingEntireScan = isSearching
+        if !isSearching {
+            slowSearchTask?.cancel()
+            slowSearchTask = nil
+            hidesRowsWhileSearching = false
+        }
+    }
+
+    /// Typing restarts the search but not the delay, so old rows never stay for long.
+    private func hideRowsIfSearchIsSlow() {
+        // "No Matching Items" would be wrong about the new query.
+        guard !displayState.nodes.isEmpty,
+              displayState.context.differsOnlyInQueryOrSortOrder(from: currentDisplayContext) else {
+            slowSearchTask?.cancel()
+            slowSearchTask = nil
+            if !hidesRowsWhileSearching { hidesRowsWhileSearching = true }
+            return
+        }
+        guard slowSearchTask == nil, !hidesRowsWhileSearching else { return }
+        slowSearchTask = Task { [weak self, slowSearchDelay] in
+            guard (try? await Task.sleep(for: slowSearchDelay)) != nil else { return }
+            self?.hidesRowsWhileSearching = true
+        }
     }
 
     private func setIsRefreshingCurrentContents(_ isRefreshing: Bool) {

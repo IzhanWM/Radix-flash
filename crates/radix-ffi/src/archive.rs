@@ -129,7 +129,7 @@ fn export(
     let options = ScanArchiveExportOptions {
         path_mode: ScanArchivePathMode::Absolute,
         app_version: request.app_version,
-        format_version: request.format_version,
+        format_version: radix_archive::CURRENT_FORMAT_VERSION,
         keep_both: request.keep_both,
     };
     let mut progress = |progress: &ScanArchiveProgress| report(progress, send);

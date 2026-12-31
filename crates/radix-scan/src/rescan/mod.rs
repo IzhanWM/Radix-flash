@@ -65,16 +65,48 @@ pub struct FullScanRequired {
     pub diagnostic: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Progress {
-    Reading {
-        path: String,
-        completed: usize,
-        total: usize,
-    },
-    UpdatingTree {
-        read_folder_count: usize,
-    },
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    /// The folder that was read last.
+    pub path: String,
+    pub files_read: usize,
+    pub folders_read: usize,
+    /// Updating the tree of a whole disk takes about as long as reading its
+    /// changed folders.
+    pub fraction: f64,
+    pub is_updating_tree: bool,
+}
+
+impl Progress {
+    fn include(&mut self, state: &FolderState, path: String) {
+        self.path = path;
+        match state {
+            FolderState::Current {
+                update: FolderUpdate::Subtree(contents),
+                ..
+            } => self.include_tree(contents),
+            FolderState::Current {
+                update: FolderUpdate::Listing { children, .. },
+                ..
+            } => {
+                self.folders_read += 1;
+                for child in children {
+                    match child {
+                        FolderChild::Existing(_) => {}
+                        FolderChild::Node(node) => self.files_read += usize::from(!node.is_directory),
+                        FolderChild::Subtree(contents) => self.include_tree(contents),
+                    }
+                }
+            }
+            FolderState::Missing | FolderState::OtherVolume => {}
+        }
+    }
+
+    fn include_tree(&mut self, contents: &FileTreeStore) {
+        let stats = contents.aggregate_stats();
+        self.files_read += usize::try_from(stats.file_count).unwrap_or(0);
+        self.folders_read += usize::try_from(stats.directory_count).unwrap_or(0);
+    }
 }
 
 /// Why a step of the rescan stopped.
@@ -295,6 +327,7 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
     ) -> Result<Option<Outcome>, Interruption> {
         let mut round_count = 0;
         let mut item_count = 0;
+        let mut progress = Progress::default();
         loop {
             let folders: Vec<(NodeIndex, bool)> = pending
                 .iter()
@@ -312,7 +345,7 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
                 return Err(Reason::IncrementalWorkTooBroad.into());
             }
             pending.clear();
-            for (index, state) in self.refresh(&folders, states.len(), report)? {
+            for (index, state) in self.refresh(&folders, states.len(), &mut progress, report)? {
                 match &state {
                     // A disk that was mounted since covers what the tree shows here.
                     FolderState::OtherVolume if self.is_known_boundary(index) => {}
@@ -347,9 +380,7 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
         if keeps_missing_folder {
             return Ok(None);
         }
-        report(Progress::UpdatingTree {
-            read_folder_count: states.len(),
-        });
+        progress.is_updating_tree = true;
         let warnings = self.warnings_after(&states);
         let updates = states
             .into_iter()
@@ -360,7 +391,14 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
             .collect();
         let tree = self
             .tree
-            .applying(&updates, || (self.check)())
+            .applying_with_progress(
+                &updates,
+                &mut |fraction| {
+                    progress.fraction = 0.5 + fraction * 0.5;
+                    report(progress.clone());
+                },
+                || (self.check)(),
+            )
             .map_err(|error| match error {
                 StoreError::Cancelled => Interruption::Cancelled,
                 error => Interruption::with_diagnostic(Reason::TreeUpdateFailed, error),
@@ -647,6 +685,7 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
         &self,
         folders: &[(NodeIndex, bool)],
         completed_count: usize,
+        progress: &mut Progress,
         report: &mut dyn FnMut(Progress),
     ) -> Result<Vec<(NodeIndex, FolderState)>, Interruption> {
         let stopped = Arc::new(AtomicBool::new(false));
@@ -686,7 +725,11 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
             drop(sender);
             for (index, state) in receiver {
                 match state {
-                    Ok(state) => states.push((index, state)),
+                    Ok(state) => {
+                        let path = self.tree.node(index).map(|node| node.id.clone());
+                        progress.include(&state, path.unwrap_or_default());
+                        states.push((index, state));
+                    }
                     Err(error) => {
                         stopped.store(true, Ordering::Relaxed);
                         // Those that follow only say that they were stopped.
@@ -694,14 +737,13 @@ impl<'a, F: FileSystem + 'static> IncrementalRescan<'a, F> {
                     }
                 }
                 if failure.is_none() {
-                    report(Progress::Reading {
-                        path: self
-                            .tree
-                            .node(index)
-                            .map_or_else(String::new, |node| node.id.clone()),
-                        completed: completed_count + states.len(),
-                        total: completed_count + folders.len(),
-                    });
+                    // Folders found along the way add to the total, but the
+                    // progress never moves back.
+                    #[allow(clippy::cast_precision_loss)]
+                    let fraction =
+                        (completed_count + states.len()) as f64 / (completed_count + folders.len()) as f64;
+                    progress.fraction = progress.fraction.max(fraction * 0.5);
+                    report(progress.clone());
                 }
             }
             for worker in workers {

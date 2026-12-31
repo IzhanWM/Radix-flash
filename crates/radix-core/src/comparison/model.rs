@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::labels::item_kind;
+use crate::labels::ItemKind;
 use crate::math::saturating_add;
 use crate::record::{FileNodeRecord, Timestamp};
 use crate::snapshot::{ScanSnapshot, ScanSnapshotSource, SnapshotId};
@@ -267,7 +267,9 @@ impl ScanComparisonRow {
         let id = format!("{}:{relative_path}", kind.raw_value());
         let name = display_node.map_or_else(|| last_path_component(&relative_path), |node| node.name.clone());
         let is_directory = display_node.is_some_and(|node| node.is_directory);
-        let item_kind = display_node.map_or("Item", item_kind).to_owned();
+        let item_kind = display_node
+            .map_or("Item", |node| ItemKind::of(node).english_title())
+            .to_owned();
         Self {
             id,
             name,

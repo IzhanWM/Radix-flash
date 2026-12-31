@@ -195,22 +195,6 @@ nonisolated enum RustMessage {
         let expandedDirectories: ExpandedDirectories
     }
 
-    nonisolated struct RescanProgress: Decodable {
-        let kind: String
-        let path: String?
-        let completed: Int?
-        let total: Int?
-        let readFolderCount: Int?
-
-        var progress: IncrementalRescan.Progress {
-            if kind == "reading" {
-                .reading(path: path ?? "", completed: completed ?? 0, total: total ?? 0)
-            } else {
-                .updatingTree(readFolderCount: readFolderCount ?? 0)
-            }
-        }
-    }
-
     nonisolated struct RescanOutcome: Decodable {
         let kind: String
         let warnings: [Warning]?
@@ -277,14 +261,20 @@ nonisolated enum RustMessage {
         let hasActiveExclusions: Bool
     }
 
-    nonisolated struct FreeSpace: Encodable {
-        let bytes: Int64
-        let name: String
+    /// The rest of a volume, to show beside its contents.
+    nonisolated struct VolumeSpace: Encodable {
+        nonisolated struct Node: Encodable {
+            let bytes: Int64
+            let name: String
 
-        init(_ node: FileNodeRecord) {
-            bytes = node.allocatedSize
-            name = node.name
+            init(_ node: FileNodeRecord) {
+                bytes = node.allocatedSize
+                name = node.name
+            }
         }
+
+        let free: Node
+        let unlisted: Node?
     }
 
     nonisolated struct Marks: Encodable {
@@ -292,7 +282,7 @@ nonisolated enum RustMessage {
         let aggregateContainerNodeIds: Set<String>
         let queuedRootNodeIds: Set<String>
         let movingRootNodeIds: Set<String>
-        let freeSpace: FreeSpace?
+        let volumeSpace: VolumeSpace?
     }
 
     nonisolated struct MarkedNodes: Decodable {

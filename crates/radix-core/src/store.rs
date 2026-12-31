@@ -13,20 +13,17 @@
 //! siblings are kept in display order (larger first, then Finder name order),
 //! and shared allocation (hard links, clones) is rebalanced once per change.
 
+mod unchanged;
+
 use std::collections::{HashMap, HashSet};
 
-/// Node id → index. Hashed with `foldhash`: ids are paths, and the
-/// standard library's SipHash costs more than building the rest of a
-/// scan's tree index.
-pub type NodeIdIndex = HashMap<String, NodeIndex, foldhash::fast::RandomState>;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use unicode_normalization::UnicodeNormalization;
-
 use crate::cancel::Cancelled;
 use crate::collation::display_order;
+pub use crate::node_ids::NodeIdIndex;
 use crate::record::{ChildTotals, FileNodeRecord, RecordSpec};
 use crate::shared_allocation::{AllocationSummaries, Rebalancer};
 use crate::sort;
@@ -159,12 +156,10 @@ struct Topology {
 
 impl Topology {
     fn index_by_id(nodes: &[FileNodeRecord]) -> NodeIdIndex {
-        let mut index_by_id =
-            NodeIdIndex::with_capacity_and_hasher(nodes.len(), foldhash::fast::RandomState::default());
-        for (offset, node) in nodes.iter().enumerate() {
-            let previous = index_by_id.insert(node.id.clone(), index_from(offset));
+        let mut index_by_id = NodeIdIndex::with_capacity(nodes.len());
+        for offset in 0..nodes.len() {
             assert!(
-                previous.is_none(),
+                index_by_id.insert(index_from(offset), nodes),
                 "Verified FileTreeStore contains duplicate node IDs."
             );
         }
@@ -593,10 +588,10 @@ impl FileTreeStore {
             || dropped_child
             || sanitized_parent_count != input_parent_count;
 
-        let index_by_id: NodeIdIndex = ordered_ids
+        let index_by_id: HashMap<&str, NodeIndex> = ordered_ids
             .iter()
             .enumerate()
-            .map(|(offset, id)| (id.clone(), index_from(offset)))
+            .map(|(offset, id)| (id.as_str(), index_from(offset)))
             .collect();
         let mut nodes: Vec<FileNodeRecord> = ordered_ids
             .iter()
@@ -625,7 +620,7 @@ impl FileTreeStore {
 
         let order = (0..nodes.len()).map(index_from).collect();
         let root = index_from(0);
-        let topology = Topology::from_lists(root, &nodes, Some(index_by_id), &child_lists, &parents, order);
+        let topology = Topology::from_lists(root, &nodes, None, &child_lists, &parents, order);
         let aggregate_stats = match aggregate_stats {
             Some(stats) if !did_drop => stats,
             _ => computed_aggregate_stats(&nodes, &topology),
@@ -778,7 +773,7 @@ impl FileTreeStore {
         let check: Check<'_> = &mut check;
         let mut nodes = vec![root.clone()];
         let mut index_by_id = NodeIdIndex::default();
-        index_by_id.insert(root.id.clone(), index_from(0));
+        index_by_id.insert(index_from(0), &nodes);
         let mut parents = vec![NO_PARENT];
         let mut order = vec![index_from(0)];
         let mut accumulator = AggregateStatsAccumulator::default();
@@ -810,10 +805,10 @@ impl FileTreeStore {
                 _ => (&source.root, &[]),
             };
             let index = index_from(nodes.len());
-            if index_by_id.insert(node.id.clone(), index).is_some() {
+            nodes.push(node.clone());
+            if !index_by_id.insert(index, &nodes) {
                 return Err(StoreError::ReplacementIdCollision(node.id.clone()));
             }
-            nodes.push(node.clone());
             parents.push(parent);
             order.push(index);
             accumulator.include(node, !children.is_empty());
@@ -1327,14 +1322,7 @@ impl FileTreeStore {
     #[must_use]
     pub fn node_index(&self, id: &str) -> Option<NodeIndex> {
         let index_by_id = &self.topology.index_by_id;
-        let index = *index_by_id.get(id).or_else(|| {
-            if id.is_ascii() {
-                return None;
-            }
-            index_by_id
-                .get(&id.nfc().collect::<String>())
-                .or_else(|| index_by_id.get(&id.nfd().collect::<String>()))
-        })?;
+        let index = index_by_id.find(id, &self.nodes)?;
         match &self.scope {
             Some(scope) if !scope.membership.contains(index) => None,
             _ => Some(index),
@@ -2065,8 +2053,7 @@ impl FileTreeStore {
         let retained = count - removed_count;
         let mut old_to_new = vec![NO_PARENT; count];
         let mut nodes = Vec::with_capacity(retained);
-        let mut index_by_id =
-            NodeIdIndex::with_capacity_and_hasher(retained, foldhash::fast::RandomState::default());
+        let mut index_by_id = NodeIdIndex::with_capacity(retained);
         for old in (0..count).filter(|&old| !removed[old]) {
             every_256(old, check)?;
             let new_index = index_from(nodes.len());
@@ -2074,12 +2061,11 @@ impl FileTreeStore {
                 .remove(&old)
                 .unwrap_or_else(|| self.nodes[old].clone());
             old_to_new[old] = new_index.raw();
-            let previous = index_by_id.insert(record.id.clone(), new_index);
+            nodes.push(record);
             assert!(
-                previous.is_none(),
+                index_by_id.insert(new_index, &nodes),
                 "Subtree compaction produced duplicate node IDs."
             );
-            nodes.push(record);
         }
         let new_root_raw = old_to_new[topology.root.as_usize()];
         assert_ne!(
@@ -2242,6 +2228,22 @@ impl FileTreeStore {
     pub fn applying(
         &self,
         updates: &HashMap<NodeIndex, FolderUpdate>,
+        check: impl FnMut() -> Result<(), Cancelled>,
+    ) -> Result<Self, StoreError> {
+        self.applying_with_progress(updates, &mut |_| {}, check)
+    }
+
+    /// As [`Self::applying`], and reports now and then which fraction is done.
+    ///
+    /// # Errors
+    /// As [`Self::applying`].
+    ///
+    /// # Panics
+    /// As [`Self::applying`].
+    pub fn applying_with_progress(
+        &self,
+        updates: &HashMap<NodeIndex, FolderUpdate>,
+        report: &mut dyn FnMut(f64),
         mut check: impl FnMut() -> Result<(), Cancelled>,
     ) -> Result<Self, StoreError> {
         assert!(
@@ -2270,8 +2272,7 @@ impl FileTreeStore {
 
         let mut nodes: Vec<FileNodeRecord> = Vec::with_capacity(self.nodes.len());
         let mut parents = Vec::with_capacity(self.nodes.len());
-        let mut index_by_id =
-            NodeIdIndex::with_capacity_and_hasher(self.nodes.len(), foldhash::fast::RandomState::default());
+        let mut index_by_id = NodeIdIndex::with_capacity(self.nodes.len());
         let mut changed = Vec::new();
         let mut accumulator = AggregateStatsAccumulator::default();
         let mut allocations = Rebalancer::new();
@@ -2280,6 +2281,12 @@ impl FileTreeStore {
         let mut stack = vec![(Source::Tree(self, self.topology.root), NO_PARENT, false)];
         while let Some((mut source, parent, mut is_changed)) = stack.pop() {
             every_256(nodes.len(), check)?;
+            if nodes.len().is_multiple_of(65_536) {
+                // The shares of the three steps are those of a whole disk.
+                #[allow(clippy::cast_precision_loss)]
+                let fraction = nodes.len() as f64 / self.nodes.len() as f64;
+                report(fraction.min(1.0) * 0.6);
+            }
             let index = index_from(nodes.len());
             let mut listing = None;
             if let Source::Tree(store, existing) = source
@@ -2319,10 +2326,10 @@ impl FileTreeStore {
                     (node, children.len(), &store.summarized_allocations)
                 }
             };
-            if index_by_id.insert(node.id.clone(), index).is_some() {
+            nodes.push(node.clone());
+            if !index_by_id.insert(index, &nodes) {
                 return Err(StoreError::ReplacementIdCollision(node.id.clone()));
             }
-            nodes.push(node.clone());
             parents.push(parent);
             accumulator.include(node, child_count > 0);
             allocations.include(node, index, summaries);
@@ -2331,12 +2338,14 @@ impl FileTreeStore {
             }
         }
 
+        report(0.6);
         let allocated_sizes =
             allocations.allocated_size_replacements(|index| &nodes[index.as_usize()], &mut *check)?;
         for (index, allocated_size) in allocated_sizes {
             nodes[index.as_usize()].allocated_size = allocated_size;
             changed.push(index);
         }
+        report(0.75);
 
         // Every folder above a change needs its totals and child order again,
         // and so does an updated folder itself, whose children were listed in

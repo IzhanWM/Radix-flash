@@ -43,7 +43,11 @@ fn final_lookup_preserves_offsets_after_discovery_state_is_released() {
             .unwrap();
         assert_eq!(lookup.len(), nodes.len());
         for (offset, node) in nodes.iter().enumerate() {
-            assert_eq!(lookup[&node.id].as_usize(), offset, "{prefix}");
+            assert_eq!(
+                lookup.find(&node.id, &nodes).unwrap().as_usize(),
+                offset,
+                "{prefix}"
+            );
         }
         assert_eq!(progress, [256, 512, 768, 1_024, 1_025], "{prefix}");
     }
@@ -173,6 +177,6 @@ fn late_unicode_directory_migrates_earlier_unexpected_discoveries() {
     let nodes: Vec<FileNodeRecord> = entries.iter().rev().map(|(path, _, _)| node(path)).collect();
     let lookup = index.node_index(&nodes, 512, &mut never, &mut |_| {}).unwrap();
     for (offset, node) in nodes.iter().enumerate() {
-        assert_eq!(lookup[&node.id].as_usize(), offset);
+        assert_eq!(lookup.find(&node.id, &nodes).unwrap().as_usize(), offset);
     }
 }

@@ -4,54 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use radix_core::record::FileNodeRecord;
-use radix_core::snapshot::ScanSnapshot;
-
-use crate::source::{DiskMapTreeReading, DiskMapTreeStore, DiskMapVisualizationInput, visualization_input};
-use crate::sunburst::SunburstSegment;
-use crate::treemap::TreemapSegment;
+use crate::source::DiskMapTreeReading;
 
 type Ids = HashSet<String>;
-
-/// Swift `DiscardPileVisualizationPresentation`: the chart input for a
-/// focus node and the queue state, with a layout ID that ignores the queue
-/// (so marks change without a new layout).
-#[derive(Clone, Debug)]
-pub struct DiscardPileVisualizationPresentation {
-    pub visualization_input: DiskMapVisualizationInput,
-    pub layout_id: String,
-    pub discard_pile_root_node_ids: Ids,
-    pub moving_to_trash_root_node_ids: Ids,
-}
-
-impl DiscardPileVisualizationPresentation {
-    #[must_use]
-    pub fn new(
-        snapshot: &ScanSnapshot,
-        focus_node: &FileNodeRecord,
-        show_free_space: bool,
-        max_rendered_depth: usize,
-        discard_pile_root_node_ids: Ids,
-        moving_to_trash_root_node_ids: Ids,
-    ) -> Self {
-        let visualization_input = visualization_input(snapshot, focus_node, show_free_space);
-        let layout_id = [
-            format!("{:032X}", snapshot.id),
-            focus_node.id.clone(),
-            visualization_input.root_node.id.clone(),
-            format!("{:016X}", visualization_input.tree_content_id),
-            max_rendered_depth.to_string(),
-            visualization_input.layout_id_component.clone(),
-        ]
-        .join("|");
-        Self {
-            visualization_input,
-            layout_id,
-            discard_pile_root_node_ids,
-            moving_to_trash_root_node_ids,
-        }
-    }
-}
 
 /// Swift `DiscardPileVisualizationOverlayRole`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,19 +17,6 @@ pub enum DiscardPileVisualizationOverlayRole {
     MovingToTrashRoot,
     MovingToTrashDescendant,
     ContainsMovingToTrashItem,
-}
-
-impl DiscardPileVisualizationOverlayRole {
-    /// The hover status line (English until app localization).
-    #[must_use]
-    pub const fn status_text(self) -> &'static str {
-        match self {
-            Self::QueuedRoot | Self::QueuedDescendant => "In Discard Pile",
-            Self::ContainsQueuedItem => "Contains Items in Discard Pile",
-            Self::MovingToTrashRoot | Self::MovingToTrashDescendant => "Moving to Trash",
-            Self::ContainsMovingToTrashItem => "Contains Items Moving to Trash",
-        }
-    }
 }
 
 /// Swift `DiscardPileVisualizationOverlay`.
@@ -181,54 +123,6 @@ impl DiscardPileVisualizationOverlay {
             containing_moving_to_trash_node_ids: containing_moving,
             aggregate_role_by_container_node_id: aggregate_roles,
         }
-    }
-
-    /// The mark for a rendered node; moving to the Trash wins over queued.
-    #[must_use]
-    pub fn role(&self, node_id: Option<&str>) -> Option<DiscardPileVisualizationOverlayRole> {
-        let node_id = node_id?;
-        if self.moving_to_trash_root_node_ids.contains(node_id) {
-            return Some(DiscardPileVisualizationOverlayRole::MovingToTrashRoot);
-        }
-        if self.moving_to_trash_node_ids.contains(node_id) {
-            return Some(DiscardPileVisualizationOverlayRole::MovingToTrashDescendant);
-        }
-        if self.queued_root_node_ids.contains(node_id) {
-            return Some(DiscardPileVisualizationOverlayRole::QueuedRoot);
-        }
-        if self.queued_node_ids.contains(node_id) {
-            return Some(DiscardPileVisualizationOverlayRole::QueuedDescendant);
-        }
-        contained_item_role(
-            node_id,
-            &self.containing_moving_to_trash_node_ids,
-            &self.containing_queued_node_ids,
-        )
-    }
-
-    /// The mark for a node, or for an aggregate segment's container.
-    #[must_use]
-    pub fn role_with_aggregate(
-        &self,
-        node_id: Option<&str>,
-        aggregate_container_node_id: Option<&str>,
-    ) -> Option<DiscardPileVisualizationOverlayRole> {
-        self.role(node_id).or_else(|| {
-            self.aggregate_role_by_container_node_id
-                .get(aggregate_container_node_id?)
-                .copied()
-        })
-    }
-
-    #[must_use]
-    pub fn is_moving_to_trash(&self, node_id: Option<&str>) -> bool {
-        node_id.is_some_and(|id| self.moving_to_trash_node_ids.contains(id))
-    }
-
-    /// Chart actions (open, reveal, queue) are off for items in flight.
-    #[must_use]
-    pub fn allows_chart_node_action(&self, node_id: Option<&str>) -> bool {
-        !self.is_moving_to_trash(node_id)
     }
 }
 
@@ -353,99 +247,4 @@ fn containing_node_ids(
         }
     }
     containing
-}
-
-/// Swift `DiskMapChartSegment`: what marks need from a rendered segment.
-pub trait DiskMapChartSegment {
-    fn node_id(&self) -> Option<&str>;
-    fn container_node_id(&self) -> &str;
-    fn is_aggregate(&self) -> bool;
-}
-
-impl DiskMapChartSegment for SunburstSegment {
-    fn node_id(&self) -> Option<&str> {
-        self.node_id.as_deref()
-    }
-
-    fn container_node_id(&self) -> &str {
-        &self.container_node_id
-    }
-
-    fn is_aggregate(&self) -> bool {
-        self.is_aggregate
-    }
-}
-
-impl DiskMapChartSegment for TreemapSegment {
-    fn node_id(&self) -> Option<&str> {
-        self.node_id.as_deref()
-    }
-
-    fn container_node_id(&self) -> &str {
-        &self.container_node_id
-    }
-
-    fn is_aggregate(&self) -> bool {
-        self.is_aggregate
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CacheKey {
-    tree_content_id: u64,
-    rendered_layout_version: u64,
-    queued_root_node_ids: Ids,
-    moving_to_trash_root_node_ids: Ids,
-}
-
-/// Swift `DiscardPileVisualizationOverlayCache`: recomputes marks only when
-/// the tree, the rendered layout or the queue changes.
-#[derive(Clone, Debug, Default)]
-pub struct DiscardPileVisualizationOverlayCache {
-    cached: Option<(CacheKey, DiscardPileVisualizationOverlay)>,
-}
-
-impl DiscardPileVisualizationOverlayCache {
-    pub fn overlay<S: DiskMapChartSegment>(
-        &mut self,
-        rendered_segments: &[S],
-        rendered_layout_version: u64,
-        queued_root_node_ids: &Ids,
-        moving_to_trash_root_node_ids: &Ids,
-        tree: &DiskMapTreeStore,
-    ) -> DiscardPileVisualizationOverlay {
-        if queued_root_node_ids.is_empty() && moving_to_trash_root_node_ids.is_empty() {
-            self.cached = None;
-            return DiscardPileVisualizationOverlay::empty();
-        }
-        let key = CacheKey {
-            tree_content_id: tree.content_id(),
-            rendered_layout_version,
-            queued_root_node_ids: queued_root_node_ids.clone(),
-            moving_to_trash_root_node_ids: moving_to_trash_root_node_ids.clone(),
-        };
-        if let Some((cached_key, overlay)) = &self.cached
-            && *cached_key == key
-        {
-            return overlay.clone();
-        }
-        let rendered_node_ids: Ids = rendered_segments
-            .iter()
-            .filter_map(|segment| segment.node_id().map(str::to_owned))
-            .collect();
-        let rendered_aggregate_container_node_ids: Ids = rendered_segments
-            .iter()
-            .filter(|segment| segment.is_aggregate())
-            .map(|segment| segment.container_node_id().to_owned())
-            .collect();
-        let overlay = DiscardPileVisualizationOverlay::new(
-            &rendered_node_ids,
-            &rendered_aggregate_container_node_ids,
-            queued_root_node_ids,
-            moving_to_trash_root_node_ids,
-            tree,
-        );
-        self.cached = Some((key, overlay.clone()));
-        overlay
-    }
 }

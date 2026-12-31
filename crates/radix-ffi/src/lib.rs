@@ -52,7 +52,7 @@ use crate::message::{
 };
 
 /// Bumped whenever a function, a message or the tree layout changes.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// What an event callback carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

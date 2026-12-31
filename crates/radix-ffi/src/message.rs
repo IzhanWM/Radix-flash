@@ -389,31 +389,23 @@ impl From<&ScanSnapshot> for Finished {
 
 /// Swift `IncrementalRescan.Progress`.
 #[derive(Clone, Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum RescanProgress {
-    Reading {
-        path: String,
-        completed: usize,
-        total: usize,
-    },
-    UpdatingTree {
-        read_folder_count: usize,
-    },
+#[serde(rename_all = "camelCase")]
+pub struct RescanProgress {
+    pub path: String,
+    pub files_read: usize,
+    pub folders_read: usize,
+    pub fraction: f64,
+    pub is_updating_tree: bool,
 }
 
 impl From<rescan::Progress> for RescanProgress {
     fn from(progress: rescan::Progress) -> Self {
-        match progress {
-            rescan::Progress::Reading {
-                path,
-                completed,
-                total,
-            } => Self::Reading {
-                path,
-                completed,
-                total,
-            },
-            rescan::Progress::UpdatingTree { read_folder_count } => Self::UpdatingTree { read_folder_count },
+        Self {
+            path: progress.path,
+            files_read: progress.files_read,
+            folders_read: progress.folders_read,
+            fraction: progress.fraction,
+            is_updating_tree: progress.is_updating_tree,
         }
     }
 }
@@ -486,7 +478,6 @@ pub struct Reconciliation {
 pub struct ArchiveExport {
     pub path: String,
     pub app_version: Option<String>,
-    pub format_version: i64,
     pub keep_both: bool,
     /// A UUID.
     pub id: String,

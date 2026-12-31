@@ -80,7 +80,7 @@ impl<'a> TreeBuilder<'a> {
             topology,
             root_id,
             nodes: Vec::with_capacity(capacity),
-            index_by_node_id: NodeIdIndex::with_capacity_and_hasher(capacity, Default::default()),
+            index_by_node_id: NodeIdIndex::with_capacity(capacity),
         }
     }
 
@@ -106,14 +106,16 @@ impl<'a> TreeBuilder<'a> {
                 "non-directory node ordinal {ordinal} has children"
             )));
         }
-        if self
-            .index_by_node_id
-            .insert(node.id.clone(), NodeIndex::from_raw(raw(ordinal)))
-            .is_some()
-        {
-            return Err(ScanArchiveError::Nodes(format!("duplicate node ID {}", node.id)));
-        }
         self.nodes.push(node);
+        if !self
+            .index_by_node_id
+            .insert(NodeIndex::from_raw(raw(ordinal)), &self.nodes)
+        {
+            return Err(ScanArchiveError::Nodes(format!(
+                "duplicate node ID {}",
+                self.nodes[ordinal].id
+            )));
+        }
         Ok(())
     }
 

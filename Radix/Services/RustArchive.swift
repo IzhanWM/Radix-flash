@@ -1,12 +1,10 @@
 import Foundation
 
-/// Saves and opens scans in Rust (`crates/radix-archive`), which writes and
-/// reads the same format as `ScanArchiveService`.
+/// Saves and opens scans in Rust (`crates/radix-archive`).
 nonisolated extension RustScanEngine {
     private nonisolated struct ExportRequest: Encodable {
         let path: String
         let appVersion: String
-        let formatVersion: Int
         let keepBoth: Bool
         let id: String
         let target: RustMessage.Target
@@ -24,7 +22,6 @@ nonisolated extension RustScanEngine {
 
     func export(
         _ snapshot: ScanSnapshot,
-        tree: RustTree,
         to destinationURL: URL,
         options: ScanArchiveExportOptions,
         appVersion: String
@@ -32,7 +29,6 @@ nonisolated extension RustScanEngine {
         let request = ExportRequest(
             path: destinationURL.path,
             appVersion: appVersion,
-            formatVersion: options.formatVersion,
             keepBoth: options.keepBoth,
             id: snapshot.id.uuidString,
             target: .init(snapshot.target),
@@ -43,6 +39,7 @@ nonisolated extension RustScanEngine {
             options: snapshot.scanOptions,
             volumeCapacity: snapshot.volumeCapacity
         )
+        let tree = snapshot.treeStore.rustTree
         let path = try await perform(
             JSONEncoder().encode(request), receiver: archiveReceiver(snapshot.target, options.progressReporter)
         ) { [self] bytes, count, cancellation, context, event in
@@ -189,8 +186,6 @@ private nonisolated final class RustArchiveReceiver: RustEventReceiver {
             String(localized: "Preparing archive", comment: "Progress message while preparing a scan archive.")
         case .writingNodes:
             String(localized: "Writing node records", comment: "Progress message during scan archive processing.")
-        case .writingTopology:
-            String(localized: "Writing topology", comment: "Progress message while writing scan tree topology.")
         case .writingMetadata:
             String(localized: "Writing metadata", comment: "Progress message while writing scan metadata.")
         case .readingManifest:

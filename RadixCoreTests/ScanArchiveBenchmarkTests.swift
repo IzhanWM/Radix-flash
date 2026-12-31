@@ -17,162 +17,49 @@ struct ScanArchiveBenchmarkTests {
         let iterations = Self.integer(from: environment["RADIX_BENCH_ARCHIVE_ITERATIONS"], defaultValue: 3)
         let cases = Self.benchmarkCases(environment: environment)
         let service = ScanArchiveService()
-        let formatVersions =
-            environment["RADIX_BENCH_ARCHIVE_COMPARE_FORMATS"] == "1"
-            ? [4, 5, ScanArchiveService.currentFormatVersion]
-            : [ScanArchiveService.currentFormatVersion]
 
         for benchmarkCase in cases {
             let snapshot = benchmarkCase.makeSnapshot()
 
-            for formatVersion in formatVersions {
-                for iteration in 1...iterations {
-                    let archiveURL = try makeTemporaryArchiveURL(
-                        caseName: "\(benchmarkCase.name)-v\(formatVersion)",
-                        iteration: iteration
+            for iteration in 1...iterations {
+                let archiveURL = try makeTemporaryArchiveURL(
+                    caseName: benchmarkCase.name,
+                    iteration: iteration
+                )
+                let exportMeasurement = try await Self.measureMemoryAndTime {
+                    try await service.export(
+                        snapshot: snapshot,
+                        to: archiveURL,
+                        options: ScanArchiveExportOptions(appVersion: "ArchiveBenchmark")
                     )
-                    let exportMeasurement = try await Self.measureMemoryAndTime {
-                        try await service.export(
-                            snapshot: snapshot,
-                            to: archiveURL,
-                            options: ScanArchiveExportOptions(
-                                appVersion: "ArchiveBenchmark",
-                                formatVersion: formatVersion
-                            )
-                        )
-                    }
-                    let archiveSize = try Self.directoryLogicalSize(archiveURL)
-                    let sectionSizes = try Self.sectionSizes(archiveURL)
-
-                    let importMeasurement = try await Self.measureMemoryAndTime {
-                        try await service.importSnapshot(from: archiveURL)
-                    }
-
-                    let importedSnapshot = importMeasurement.value.snapshot
-                    #expect(importedSnapshot.treeStore.nodeCount == snapshot.treeStore.nodeCount)
-                    #expect(importedSnapshot.treeStore.childIDsByID == snapshot.treeStore.childIDsByID)
-                    #expect(
-                        importedSnapshot.aggregateStats.totalAllocatedSize == snapshot.aggregateStats.totalAllocatedSize
-                    )
-                    #expect(importedSnapshot.aggregateStats.fileCount == snapshot.aggregateStats.fileCount)
-
-                    print(
-                        Self.resultLine(
-                            benchmarkCase: benchmarkCase,
-                            formatVersion: formatVersion,
-                            iteration: iteration,
-                            snapshot: snapshot,
-                            export: exportMeasurement,
-                            imported: importMeasurement,
-                            archiveSize: archiveSize,
-                            sectionSizes: sectionSizes
-                        ))
                 }
+                let archiveSize = try Self.directoryLogicalSize(archiveURL)
+                let sectionSizes = try Self.sectionSizes(archiveURL)
+
+                let importMeasurement = try await Self.measureMemoryAndTime {
+                    try await service.importSnapshot(from: archiveURL)
+                }
+
+                let importedSnapshot = importMeasurement.value.snapshot
+                #expect(importedSnapshot.treeStore.nodeCount == snapshot.treeStore.nodeCount)
+                #expect(importedSnapshot.treeStore.childIDsByID == snapshot.treeStore.childIDsByID)
+                #expect(
+                    importedSnapshot.aggregateStats.totalAllocatedSize == snapshot.aggregateStats.totalAllocatedSize
+                )
+                #expect(importedSnapshot.aggregateStats.fileCount == snapshot.aggregateStats.fileCount)
+
+                print(
+                    Self.resultLine(
+                        benchmarkCase: benchmarkCase,
+                        iteration: iteration,
+                        snapshot: snapshot,
+                        export: exportMeasurement,
+                        imported: importMeasurement,
+                        archiveSize: archiveSize,
+                        sectionSizes: sectionSizes
+                    ))
             }
         }
-    }
-
-    @Test(
-        .tags(.benchmark),
-        .enabled(
-            if: ProcessInfo.processInfo.environment["RADIX_BENCH_IMPORT_PATH"] != nil,
-            "Set RADIX_BENCH_IMPORT_PATH to profile a real snapshot import."))
-    func testRealSnapshotImportCostProfileBenchmark() async throws {
-        let environment = ProcessInfo.processInfo.environment
-        guard let archivePath = environment["RADIX_BENCH_IMPORT_PATH"] else {
-            throw TestFixtureError("Set RADIX_BENCH_IMPORT_PATH to profile a real snapshot import.")
-        }
-
-        let archiveURL = URL(filePath: archivePath, directoryHint: .isDirectory)
-        let importPhases = ImportPhaseRecorder()
-        let service = ScanArchiveService { phase, duration in
-            importPhases.record(phase, duration: duration)
-        }
-        let imported = try await Self.measureMemoryAndTime {
-            try await service.importSnapshot(from: archiveURL)
-        }
-        guard imported.value.manifest.formatVersion >= 4 else {
-            throw TestFixtureError("Real snapshot import profiling requires a compact v4 or newer archive.")
-        }
-
-        #expect(imported.value.snapshot.treeStore.nodeCount == imported.value.manifest.snapshot.nodeCount)
-        let phaseSummary = importPhases.measurements().map { phase, duration in
-            "\(phase.rawValue)=\(Self.secondsString(BenchmarkSupport.durationSeconds(duration)))"
-        }.joined(separator: " ")
-        print(
-            """
-            RADIX_IMPORT_PROFILE_RESULT nodes=\(imported.value.manifest.snapshot.nodeCount) \
-            import_seconds=\(Self.secondsString(imported.elapsedSeconds)) \
-            import_peak_rss_delta=\(imported.peakDeltaRSS) \(phaseSummary)
-            """
-        )
-    }
-
-    @Test(
-        .tags(.benchmark),
-        .enabled(
-            if: ProcessInfo.processInfo.environment["RADIX_BENCH_COMPARISON_BEFORE"] != nil,
-            "Set RADIX_BENCH_COMPARISON_BEFORE and RADIX_BENCH_COMPARISON_AFTER to benchmark real snapshot comparison.")
-    )
-    func testRealSnapshotComparisonBenchmark() async throws {
-        let environment = ProcessInfo.processInfo.environment
-        guard let beforePath = environment["RADIX_BENCH_COMPARISON_BEFORE"],
-            let afterPath = environment["RADIX_BENCH_COMPARISON_AFTER"]
-        else {
-            throw TestFixtureError(
-                "Set RADIX_BENCH_COMPARISON_BEFORE and RADIX_BENCH_COMPARISON_AFTER to benchmark real snapshot comparison."
-            )
-        }
-
-        let service = ScanArchiveService()
-        let beforeURL = URL(filePath: beforePath, directoryHint: .isDirectory)
-        let afterURL = URL(filePath: afterPath, directoryHint: .isDirectory)
-        let concurrentImports = environment["RADIX_BENCH_COMPARISON_CONCURRENT_IMPORTS"] == "1"
-        let imports = try await Self.measureMemoryAndTime {
-            if concurrentImports {
-                async let before = service.importSnapshot(from: beforeURL)
-                async let after = service.importSnapshot(from: afterURL)
-                return try await (before, after)
-            }
-            let before = try await service.importSnapshot(from: beforeURL)
-            let after = try await service.importSnapshot(from: afterURL)
-            return (before, after)
-        }
-        let comparisonPhases = ComparisonPhaseRecorder()
-        let comparisonService = ScanComparisonService { phase, duration in
-            comparisonPhases.record(phase, duration: duration)
-        }
-        let comparison = try await Self.measureMemoryAndTime {
-            try await comparisonService.compare(
-                before: imports.value.0.snapshot,
-                after: imports.value.1.snapshot
-            )
-        }
-
-        #expect(comparison.value.summary.beforeFileCount == imports.value.0.snapshot.aggregateStats.fileCount)
-        #expect(comparison.value.summary.afterFileCount == imports.value.1.snapshot.aggregateStats.fileCount)
-        #expect(
-            comparison.value.rows.count == comparison.value.summary.addedCount
-                + comparison.value.summary.removedCount
-                + comparison.value.summary.grewCount
-                + comparison.value.summary.shrankCount
-                + comparison.value.summary.movedCount)
-
-        print(
-            """
-            RADIX_COMPARISON_BENCH_RESULT before_nodes=\(imports.value.0.snapshot.treeStore.nodeCount) \
-            after_nodes=\(imports.value.1.snapshot.treeStore.nodeCount) rows=\(comparison.value.rows.count) \
-            concurrent_imports=\(concurrentImports ? 1 : 0) \
-            import_seconds=\(Self.secondsString(imports.elapsedSeconds)) \
-            import_peak_rss_delta=\(imports.peakDeltaRSS) \
-            comparison_seconds=\(Self.secondsString(comparison.elapsedSeconds)) \
-            comparison_peak_rss_delta=\(comparison.peakDeltaRSS)
-            """
-        )
-        let phaseSummary = comparisonPhases.measurements().map { phase, duration in
-            "\(phase.rawValue)=\(Self.secondsString(BenchmarkSupport.durationSeconds(duration)))"
-        }.joined(separator: " ")
-        print("RADIX_COMPARISON_PROFILE_RESULT \(phaseSummary)")
     }
 
     private struct BenchmarkCase {
@@ -190,44 +77,6 @@ struct ScanArchiveBenchmarkTests {
 
         var peakDeltaRSS: UInt64 {
             peakRSS > startRSS ? peakRSS - startRSS : 0
-        }
-    }
-
-    private final class ComparisonPhaseRecorder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var durationsByPhase: [ScanComparisonProfilePhase: Duration] = [:]
-
-        func record(_ phase: ScanComparisonProfilePhase, duration: Duration) {
-            lock.lock()
-            durationsByPhase[phase, default: .zero] += duration
-            lock.unlock()
-        }
-
-        func measurements() -> [(ScanComparisonProfilePhase, Duration)] {
-            lock.lock()
-            defer { lock.unlock() }
-            return ScanComparisonProfilePhase.allCases.compactMap { phase in
-                durationsByPhase[phase].map { (phase, $0) }
-            }
-        }
-    }
-
-    private final class ImportPhaseRecorder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var durationsByPhase: [ScanArchiveImportProfilePhase: Duration] = [:]
-
-        func record(_ phase: ScanArchiveImportProfilePhase, duration: Duration) {
-            lock.lock()
-            durationsByPhase[phase, default: .zero] += duration
-            lock.unlock()
-        }
-
-        func measurements() -> [(ScanArchiveImportProfilePhase, Duration)] {
-            lock.lock()
-            defer { lock.unlock() }
-            return ScanArchiveImportProfilePhase.allCases.compactMap { phase in
-                durationsByPhase[phase].map { (phase, $0) }
-            }
         }
     }
 
@@ -574,7 +423,6 @@ struct ScanArchiveBenchmarkTests {
 
     private static func resultLine(
         benchmarkCase: BenchmarkCase,
-        formatVersion: Int,
         iteration: Int,
         snapshot: ScanSnapshot,
         export: Measurement<ScanArchiveExportResult>,
@@ -588,7 +436,7 @@ struct ScanArchiveBenchmarkTests {
             .map { "section_\($0.key.replacingOccurrences(of: ".", with: "_"))=\($0.value)" }
             .joined(separator: " ")
         return """
-            RADIX_ARCHIVE_BENCH_RESULT case=\(benchmarkCase.name) format_version=\(formatVersion) \
+            RADIX_ARCHIVE_BENCH_RESULT case=\(benchmarkCase.name) \
             detail=\(benchmarkCase.detail) iteration=\(iteration) \
             nodes=\(snapshot.treeStore.nodeCount) files=\(snapshot.aggregateStats.fileCount) directories=\(snapshot.aggregateStats.directoryCount) \
             warnings=\(snapshot.scanWarnings.count) export=\(secondsString(export.elapsedSeconds)) import=\(secondsString(imported.elapsedSeconds)) \

@@ -2,18 +2,12 @@
 
 mod common;
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::collections::HashSet;
+use std::f64::consts::PI;
 
-use common::{
-    ChartReadProbe, distinct_count, make_store, make_test_directory_node, make_test_file_node, never,
-};
-use radix_charts::color::{ColorComponents, ColorRole, ColorToken, sunburst_components};
-use radix_charts::geometry::{Point, Size};
-use radix_charts::source::DiskMapTreeReading;
-use radix_charts::sunburst::{
-    CENTER_RADIUS, DEFAULT_MINIMUM_ANGLE, SunburstHitTestIndex, SunburstSegment, SunburstSegmentIndex,
-    center_contains, segments,
-};
+use common::{ChartReadProbe, make_store, make_test_directory_node, make_test_file_node, never};
+use radix_charts::source::{DiskMapTreeReading, DiskMapTreeStore, Space};
+use radix_charts::sunburst::{DEFAULT_MINIMUM_ANGLE, Rings, SunburstSegment, segments};
 use radix_core::cancel::Cancelled;
 use radix_core::{FileNodeRecord, RecordSpec};
 
@@ -23,52 +17,6 @@ fn layout(tree: &impl DiskMapTreeReading, root_id: &str, depth_limit: usize) -> 
 
 fn total_radians(segments: &[SunburstSegment]) -> f64 {
     segments.iter().map(|s| s.end_angle - s.start_angle).sum()
-}
-
-fn hit_index(segments: Vec<SunburstSegment>) -> SunburstHitTestIndex {
-    SunburstHitTestIndex::new(&SunburstSegmentIndex::new(segments))
-}
-
-fn point_inside(segment: &SunburstSegment, size: Size) -> Point {
-    let center = Point::new(size.width / 2.0, size.height / 2.0);
-    let max_radius = size.width.min(size.height) / 2.0;
-    let radius = max_radius * f64::midpoint(segment.inner_radius, segment.outer_radius);
-    let angle = f64::midpoint(segment.start_angle, segment.end_angle) - FRAC_PI_2;
-    Point::new(center.x + angle.cos() * radius, center.y + angle.sin() * radius)
-}
-
-fn point_in_ring(normalized_radius: f64, size: Size) -> Point {
-    let center = Point::new(size.width / 2.0, size.height / 2.0);
-    let max_radius = size.width.min(size.height) / 2.0;
-    Point::new(center.x, center.y - normalized_radius * max_radius)
-}
-
-fn make_segment(
-    id: &str,
-    start_angle: f64,
-    end_angle: f64,
-    inner_radius: f64,
-    outer_radius: f64,
-    depth: usize,
-) -> SunburstSegment {
-    SunburstSegment {
-        id: id.to_owned(),
-        node_id: Some(id.to_owned()),
-        container_node_id: "/root".to_owned(),
-        label: id.to_owned(),
-        start_angle,
-        end_angle,
-        inner_radius,
-        outer_radius,
-        depth,
-        color_token: ColorToken::single(id, depth, ColorRole::Normal),
-        total_size: 1,
-        is_aggregate: false,
-    }
-}
-
-fn components(tokens: &[ColorToken]) -> Vec<ColorComponents> {
-    tokens.iter().map(sunburst_components).collect()
 }
 
 #[test]
@@ -153,11 +101,7 @@ fn small_items_collapse_into_aggregate_segment() {
         assert_eq!(aggregate.node_id, None, "small size {small_size}");
         assert_eq!(aggregate.label, "Smaller Items", "small size {small_size}");
         assert_eq!(aggregate.total_size, 3 * small_size, "small size {small_size}");
-        assert_eq!(
-            aggregate.color_token.role,
-            ColorRole::Aggregate,
-            "small size {small_size}"
-        );
+        assert_eq!(aggregate.grouped_item_count, Some(3), "small size {small_size}");
         assert_eq!(segments.len(), 2, "small size {small_size}");
         assert!(
             (aggregate.end_angle - aggregate.start_angle - (PI * 2.0 * 3.0 / 103.0)).abs() < 0.0001,
@@ -185,80 +129,6 @@ fn single_small_item_remains_an_individual_segment() {
 }
 
 #[test]
-fn hit_tester_returns_expected_segment() {
-    let children = [
-        make_test_file_node("/root/a", "a", 1),
-        make_test_file_node("/root/b", "b", 1),
-    ];
-    let root = make_test_directory_node("/root", "root", &children.iter().collect::<Vec<_>>());
-    let store = make_store(&root, &[(&root, &children)]);
-
-    let segments = layout(&store, &root.id, 1);
-    let first_segment = segments.first().unwrap().clone();
-    let size = Size::new(300.0, 300.0);
-    let hit_point = point_inside(&first_segment, size);
-
-    let index = hit_index(segments);
-    assert_eq!(
-        index.segment_at(hit_point, size).map(|s| s.id.as_str()),
-        Some(first_segment.id.as_str())
-    );
-}
-
-#[test]
-fn center_hit_tester_matches_layout_hole() {
-    let children = [make_test_file_node("/root/a", "a", 1)];
-    let root = make_test_directory_node("/root", "root", &children.iter().collect::<Vec<_>>());
-    let store = make_store(&root, &[(&root, &children)]);
-    let segments = layout(&store, &root.id, 1);
-    let first_segment = segments.first().unwrap();
-    let size = Size::new(300.0, 300.0);
-
-    assert_eq!(first_segment.inner_radius, CENTER_RADIUS);
-    assert!(center_contains(Point::new(150.0, 150.0), size, CENTER_RADIUS));
-    assert!(center_contains(point_in_ring(0.21, size), size, CENTER_RADIUS));
-    assert!(!center_contains(point_in_ring(0.23, size), size, CENTER_RADIUS));
-    let index = hit_index(segments.clone());
-    assert!(index.segment_at(Point::new(150.0, 150.0), size).is_none());
-}
-
-#[test]
-fn hit_test_index_finds_segment_in_matching_ring() {
-    let size = Size::new(300.0, 300.0);
-    let inner_ring = make_segment("inner", 0.0, TAU, 0.1, 0.3, 0);
-    let outer_ring = make_segment("outer", 0.0, TAU, 0.45, 0.8, 1);
-    let index = hit_index(vec![inner_ring, outer_ring]);
-
-    assert_eq!(
-        index
-            .segment_at(point_in_ring(0.2, size), size)
-            .map(|s| s.id.as_str()),
-        Some("inner")
-    );
-    assert_eq!(
-        index
-            .segment_at(point_in_ring(0.6, size), size)
-            .map(|s| s.id.as_str()),
-        Some("outer")
-    );
-    assert!(index.segment_at(point_in_ring(0.38, size), size).is_none());
-}
-
-#[test]
-fn hit_test_index_finds_angle_in_unsorted_ring() {
-    let size = Size::new(300.0, 300.0);
-    let first = make_segment("first", 0.0, PI, 0.1, 0.8, 0);
-    let second = make_segment("second", PI, PI * 2.0, 0.1, 0.8, 0);
-    let point = point_inside(&second, size);
-    let index = hit_index(vec![second, first]);
-
-    assert_eq!(
-        index.segment_at(point, size).map(|s| s.id.as_str()),
-        Some("second")
-    );
-}
-
-#[test]
 fn top_level_sibling_color_tokens_use_distinct_branches() {
     let children = [
         make_test_file_node("/root/a", "a", 3),
@@ -269,45 +139,14 @@ fn top_level_sibling_color_tokens_use_distinct_branches() {
     let store = make_store(&root, &[(&root, &children)]);
 
     let segments = layout(&store, &root.id, 1);
-    let tokens: Vec<ColorToken> = segments.iter().map(|s| s.color_token.clone()).collect();
+    let tokens: Vec<_> = segments.iter().map(|s| &s.color_token).collect();
 
     assert_eq!(
         tokens.iter().map(|t| t.branch_id.as_str()).collect::<Vec<_>>(),
         ["/root/a", "/root/b", "/root/c"]
     );
-    assert_eq!(distinct_count(&components(&tokens)), 3);
-}
-
-#[test]
-fn branch_color_stays_stable_when_sibling_sort_order_changes() {
-    let first_store_children = [
-        make_test_file_node("/root/a", "a", 3),
-        make_test_file_node("/root/b", "b", 2),
-    ];
-    let first_root =
-        make_test_directory_node("/root", "root", &first_store_children.iter().collect::<Vec<_>>());
-    let first_store = make_store(&first_root, &[(&first_root, &first_store_children)]);
-    let second_store_children = [
-        make_test_file_node("/root/a", "a", 1),
-        make_test_file_node("/root/b", "b", 4),
-    ];
-    let second_root =
-        make_test_directory_node("/root", "root", &second_store_children.iter().collect::<Vec<_>>());
-    let second_store = make_store(&second_root, &[(&second_root, &second_store_children)]);
-
-    let first_segment = layout(&first_store, &first_root.id, 1)
-        .into_iter()
-        .find(|s| s.node_id.as_deref() == Some("/root/a"))
-        .unwrap();
-    let second_segment = layout(&second_store, &second_root.id, 1)
-        .into_iter()
-        .find(|s| s.node_id.as_deref() == Some("/root/a"))
-        .unwrap();
-
-    assert_eq!(
-        sunburst_components(&first_segment.color_token),
-        sunburst_components(&second_segment.color_token)
-    );
+    let indexes: HashSet<usize> = tokens.iter().map(|t| t.branch_index).collect();
+    assert_eq!(indexes.len(), 3);
 }
 
 #[test]
@@ -325,10 +164,10 @@ fn child_color_tokens_keep_branch_family_but_vary_by_sibling() {
     );
 
     let segments = layout(&store, &root.id, 2);
-    let child_tokens: Vec<ColorToken> = segments
+    let child_tokens: Vec<_> = segments
         .iter()
         .filter(|s| s.depth == 1)
-        .map(|s| s.color_token.clone())
+        .map(|s| &s.color_token)
         .collect();
 
     assert_eq!(
@@ -338,35 +177,8 @@ fn child_color_tokens_keep_branch_family_but_vary_by_sibling() {
             .collect::<Vec<_>>(),
         vec![branch.id.clone(); 3]
     );
-    assert_eq!(distinct_count(&components(&child_tokens)), 3);
-}
-
-#[test]
-fn focused_subtree_keeps_scan_root_branch_family() {
-    let nested_children = [
-        make_test_file_node("/root/a/child-1", "child-1", 2),
-        make_test_file_node("/root/a/child-2", "child-2", 1),
-    ];
-    let branch_a = make_test_directory_node("/root/a", "a", &nested_children.iter().collect::<Vec<_>>());
-    let branch_b = make_test_file_node("/root/b", "b", 1);
-    let root = make_test_directory_node("/root", "root", &[&branch_a, &branch_b]);
-    let store = make_store(
-        &root,
-        &[
-            (&root, &[branch_a.clone(), branch_b.clone()]),
-            (&branch_a, &nested_children),
-        ],
-    );
-
-    let focused_segments = layout(&store, &branch_a.id, 1);
-
-    assert_eq!(
-        focused_segments
-            .iter()
-            .map(|s| s.color_token.branch_id.clone())
-            .collect::<Vec<_>>(),
-        vec![branch_a.id.clone(), branch_a.id.clone()]
-    );
+    let local_ids: HashSet<&str> = child_tokens.iter().map(|t| t.local_id.as_str()).collect();
+    assert_eq!(local_ids.len(), 3);
 }
 
 #[test]
@@ -406,4 +218,73 @@ fn grouped_root_reuses_children_for_layout() {
     assert!(segments.iter().any(|s| s.is_aggregate));
     assert_eq!(tree.child_read_count(&root.id), 1);
     assert_eq!(tree.projected_node_count(), children.len());
+}
+
+#[test]
+fn rings_fill_the_disc_and_shallow_maps_keep_a_larger_middle() {
+    for level_count in 1..=10 {
+        let rings = Rings::new(level_count);
+        assert!((rings.outer_radius(level_count - 1) - Rings::OUTER_RADIUS).abs() < 1e-12);
+        assert_eq!(rings.inner_radius(0), rings.center_radius());
+        let widths: Vec<f64> = (0..level_count)
+            .map(|level| rings.outer_radius(level) - rings.inner_radius(level))
+            .collect();
+        assert!(
+            widths.windows(2).all(|pair| pair[0] > pair[1]),
+            "{level_count} levels"
+        );
+        for level in 1..level_count {
+            assert_eq!(rings.inner_radius(level), rings.outer_radius(level - 1));
+        }
+    }
+    assert!(Rings::new(1).center_radius() > Rings::new(2).center_radius());
+    assert_eq!(Rings::new(4).center_radius(), Rings::new(9).center_radius());
+}
+
+#[test]
+fn rings_depend_on_the_levels_found_not_on_the_limit() {
+    let file = make_test_file_node("/root/file", "file", 3);
+    let root = make_test_directory_node("/root", "root", &[&file]);
+    let store = make_store(&root, &[(&root, std::slice::from_ref(&file))]);
+
+    let segment = &layout(&store, &root.id, 6)[0];
+
+    let rings = Rings::new(1);
+    assert_eq!(segment.inner_radius, rings.center_radius());
+    assert_eq!(segment.outer_radius, rings.outer_radius(0));
+}
+
+#[test]
+fn volume_space_is_beside_the_contents_and_free_space_comes_last() {
+    let children = [
+        make_test_file_node("/volume/large", "large", 5_000),
+        make_test_file_node("/volume/tiny-1", "tiny-1", 1),
+        make_test_file_node("/volume/tiny-2", "tiny-2", 1),
+    ];
+    let root = make_test_directory_node("/volume", "Volume", &children.iter().collect::<Vec<_>>());
+    let space = |bytes, name: &str| Space {
+        bytes,
+        name: name.to_owned(),
+    };
+    let tree = DiskMapTreeStore::with_volume_space(
+        make_store(&root, &[(&root, &children)]),
+        space(4_997, "Free Space"),
+        Some(space(1, "System & Unattributed")),
+    );
+
+    let segments = layout(&tree, tree.root_id(), 1);
+
+    // Too little space for a segment is still never one of the Smaller Items.
+    let labels: Vec<&str> = segments.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["large", "System & Unattributed", "Smaller Items", "Free Space"]
+    );
+    assert_eq!(segments[2].total_size, 2);
+    assert!((total_radians(&segments[3..]) / (PI * 2.0) - 0.4997).abs() < 1e-9);
+    assert_eq!(tree.node(tree.root_id()).unwrap().allocated_size, 10_000);
+    for id in [&segments[1].id, &segments[3].id] {
+        assert_eq!(tree.parent_id(id).as_deref(), Some(tree.root_id()));
+        assert_eq!(tree.node(id).unwrap().id, *id);
+    }
 }

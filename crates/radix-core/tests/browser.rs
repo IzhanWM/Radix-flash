@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use radix_core::browser::*;
 use radix_core::cancel::never;
 use radix_core::collation::localized_standard_compare;
-use radix_core::labels::display_name;
+use radix_core::labels::{ItemKind, KindTitles, display_name};
 use radix_core::record::{DirectorySpec, Timestamp};
 use radix_core::store::FileTreeStore;
 use radix_core::*;
@@ -161,26 +161,56 @@ fn size_reverse() -> Vec<FileNodeTableComparator> {
 
 fn search(
     service: &mut FileSearchService,
-    snapshot_id: SnapshotId,
     store: &FileTreeStore,
     query: &FileBrowserQuery,
     sort_order: &[FileNodeTableComparator],
 ) -> Vec<FileNodeRecord> {
-    search_hiding(service, snapshot_id, store, query, sort_order, &[])
+    search_hiding(service, store, query, sort_order, &[])
 }
 
 fn search_hiding(
     service: &mut FileSearchService,
-    snapshot_id: SnapshotId,
     store: &FileTreeStore,
     query: &FileBrowserQuery,
     sort_order: &[FileNodeTableComparator],
     hidden: &[&str],
 ) -> Vec<FileNodeRecord> {
     let hidden: HashSet<String> = hidden.iter().map(|&id| id.to_owned()).collect();
-    service
-        .search(snapshot_id, store, query, sort_order, &hidden, never)
-        .expect("search is not cancelled")
+    let titles = KindTitles::default();
+    let matches = service
+        .search(store, query, table(sort_order, &titles), &hidden, never)
+        .expect("search is not cancelled");
+    records(store, &matches)
+}
+
+const fn table<'a>(
+    comparators: &'a [FileNodeTableComparator],
+    kind_titles: &'a KindTitles,
+) -> TableOrder<'a> {
+    TableOrder {
+        comparators,
+        kind_titles,
+    }
+}
+
+fn records(store: &FileTreeStore, nodes: &[NodeIndex]) -> Vec<FileNodeRecord> {
+    nodes
+        .iter()
+        .map(|&index| store.node(index).unwrap().clone())
+        .collect()
+}
+
+fn indices(store: &FileTreeStore, nodes: &[FileNodeRecord]) -> Vec<NodeIndex> {
+    nodes
+        .iter()
+        .map(|node| store.node_index(&node.id).unwrap())
+        .collect()
+}
+
+/// A folder with only these nodes and nothing inside them.
+fn flat_store(nodes: &[FileNodeRecord]) -> FileTreeStore {
+    let root = dir("/flat", "flat", nodes);
+    store(&root, &[(&root, nodes)])
 }
 
 fn current_contents(
@@ -189,17 +219,27 @@ fn current_contents(
     sort_order: &[FileNodeTableComparator],
     store: Option<&FileTreeStore>,
 ) -> Vec<FileNodeRecord> {
-    filtered_and_sorted_current_contents(nodes.to_vec(), query, sort_order, store, never)
-        .expect("filtering is not cancelled")
+    let flat = store.is_none().then(|| flat_store(nodes));
+    let store = store.or(flat.as_ref()).unwrap();
+    let titles = KindTitles::default();
+    let rows = folder_contents(
+        store,
+        &indices(store, nodes),
+        query,
+        table(sort_order, &titles),
+        &HashSet::new(),
+        never,
+    )
+    .expect("filtering is not cancelled");
+    records(store, &rows)
 }
 
 fn sorted_nodes(nodes: &[FileNodeRecord], sort_order: &[FileNodeTableComparator]) -> Vec<FileNodeRecord> {
-    sorted(nodes.to_vec(), sort_order, None, never).expect("sorting is not cancelled")
-}
-
-/// Distinct snapshot IDs per test (Swift `UUID()`).
-fn snapshot_id(seed: u128) -> SnapshotId {
-    0x5EED_0000_0000_0000_0000_0000_0000_0000 | seed
+    let store = flat_store(nodes);
+    let titles = KindTitles::default();
+    let rows = sorted(&store, indices(&store, nodes), table(sort_order, &titles), never)
+        .expect("sorting is not cancelled");
+    records(&store, &rows)
 }
 
 /// Swift `CancellationProbe`: cancels from the `throw_on_check`-th check on.
@@ -293,7 +333,7 @@ fn current_contents_and_entire_scan_search_use_same_normalized_rules() {
         ("Library".into(), vec![]),
         (korean.nfd().collect(), vec!["/root/korean"]),
     ];
-    for (offset, (query, expected_ids)) in cases.iter().enumerate() {
+    for (query, expected_ids) in &cases {
         let resume = file("/root/docs/resume.pdf", "Résumé.pdf", 10);
         let report = file("/root/reports/quarterly.pdf", "REPORT.PDF", 20);
         let cache = file("/root/Library/Caches/cache.db", "cache.db", 30);
@@ -306,13 +346,7 @@ fn current_contents_and_entire_scan_search_use_same_normalized_rules() {
         let sort_order = size_reverse();
 
         let current = current_contents(&nodes, &text(query), &sort_order, Some(&store));
-        let entire = search(
-            &mut service,
-            snapshot_id(offset as u128),
-            &store,
-            &text(query),
-            &sort_order,
-        );
+        let entire = search(&mut service, &store, &text(query), &sort_order);
 
         assert_eq!(&ids(&current), expected_ids, "Current contents query: {query}");
         assert_eq!(&ids(&entire), expected_ids, "Entire scan query: {query}");
@@ -347,20 +381,14 @@ fn path_search_matches_names_beginning_with_combining_marks() {
             vec!["imported-child"],
         ),
     ];
-    for (offset, (id, path, name, expected_ids)) in cases.iter().enumerate() {
+    for (id, path, name, expected_ids) in &cases {
         let file = search_file(id, path, name, false);
         let root = dir("/root", "root", std::slice::from_ref(&file));
         let store = store(&root, &[(&root, std::slice::from_ref(&file))]);
         let query = text("/x");
 
         let current = current_contents(std::slice::from_ref(&file), &query, &[], Some(&store));
-        let entire = search(
-            &mut FileSearchService::new(),
-            snapshot_id(offset as u128),
-            &store,
-            &query,
-            &[],
-        );
+        let entire = search(&mut FileSearchService::new(), &store, &query, &[]);
 
         assert_eq!(&ids(&current), expected_ids, "Current contents: {path:?}");
         assert_eq!(&ids(&entire), expected_ids, "Entire scan: {path:?}");
@@ -385,7 +413,7 @@ fn path_search_preserves_grapheme_boundaries_across_directories() {
             vec!["/root/x\u{0600}/a/target".to_owned()],
         ),
     ];
-    for (offset, (outer_name, inner_name, query_text, expected_ids)) in cases.iter().enumerate() {
+    for (outer_name, inner_name, query_text, expected_ids) in &cases {
         let file = file1(&format!("/root/{outer_name}/{inner_name}/target"), "target");
         let inner = dir(
             &format!("/root/{outer_name}/{inner_name}"),
@@ -409,13 +437,7 @@ fn path_search_preserves_grapheme_boundaries_across_directories() {
         let query = text(query_text);
 
         let current = current_contents(std::slice::from_ref(&file), &query, &[], Some(&store));
-        let entire = search(
-            &mut FileSearchService::new(),
-            snapshot_id(offset as u128),
-            &store,
-            &query,
-            &[],
-        );
+        let entire = search(&mut FileSearchService::new(), &store, &query, &[]);
 
         assert_eq!(
             ids(&current),
@@ -449,11 +471,9 @@ fn entire_scan_search_cannot_observe_logical_scope_siblings() {
         .expect("not cancelled")
         .expect("home has a logical scope");
     let mut service = FileSearchService::new();
-    let snapshot = snapshot_id(1);
 
     let metadata_results = search(
         &mut service,
-        snapshot,
         &scope,
         &FileBrowserQuery {
             allocated_size: Some(size_filter(SizeRelation::AtLeast, 0)),
@@ -461,14 +481,8 @@ fn entire_scan_search_cannot_observe_logical_scope_siblings() {
         },
         &[],
     );
-    let visible_results = search(
-        &mut service,
-        snapshot,
-        &scope,
-        &text("\\HOME\\REPORT-VIS"),
-        &size_reverse(),
-    );
-    let sibling_results = search(&mut service, snapshot, &scope, &text("/root/report-outside"), &[]);
+    let visible_results = search(&mut service, &scope, &text("\\HOME\\REPORT-VIS"), &size_reverse());
+    let sibling_results = search(&mut service, &scope, &text("/root/report-outside"), &[]);
 
     assert_eq!(ids(&metadata_results), [&visible.id]);
     assert_eq!(ids(&visible_results), [&visible.id]);
@@ -496,35 +510,25 @@ fn search_excludes_hidden_nodes_and_descendants_with_and_without_text_index() {
         ],
     );
     let mut service = FileSearchService::new();
-    let snapshot = snapshot_id(1);
     let sort_order = size_reverse();
     let metadata_query = kind(ItemKindFilter::File);
 
     let metadata_before_index = search_hiding(
         &mut service,
-        snapshot,
         &store,
         &metadata_query,
         &sort_order,
         &[&inner.id, &hidden_file.id],
     );
-    let text_results = search_hiding(
-        &mut service,
-        snapshot,
-        &store,
-        &text("report"),
-        &sort_order,
-        &[&folder.id],
-    );
+    let text_results = search_hiding(&mut service, &store, &text("report"), &sort_order, &[&folder.id]);
     let metadata_from_index = search_hiding(
         &mut service,
-        snapshot,
         &store,
         &metadata_query,
         &sort_order,
         &[&inner.id, &hidden_file.id],
     );
-    let unhidden = search(&mut service, snapshot, &store, &metadata_query, &sort_order);
+    let unhidden = search(&mut service, &store, &metadata_query, &sort_order);
 
     assert_eq!(ids(&metadata_before_index), [&sibling.id, &visible.id]);
     assert_eq!(ids(&text_results), [&hidden_file.id, &visible.id]);
@@ -568,13 +572,7 @@ fn structured_query_combines_text_kind_and_allocated_size_across_scopes() {
     let sort_order = size_reverse();
 
     let current = current_contents(&nodes, &query, &sort_order, Some(&store));
-    let entire = search(
-        &mut FileSearchService::new(),
-        snapshot_id(1),
-        &store,
-        &query,
-        &sort_order,
-    );
+    let entire = search(&mut FileSearchService::new(), &store, &query, &sort_order);
 
     assert_eq!(ids(&current), [&large_target.id]);
     assert_eq!(ids(&entire), [&large_target.id]);
@@ -622,7 +620,6 @@ fn metadata_search_preserves_kinds_sizes_and_order_before_and_after_text_search(
         ],
     );
     let mut service = FileSearchService::new();
-    let snapshot = snapshot_id(1);
     let cases: Vec<(FileBrowserQuery, Vec<&str>)> = vec![
         (
             FileBrowserQuery {
@@ -660,11 +657,11 @@ fn metadata_search_preserves_kinds_sizes_and_order_before_and_after_text_search(
 
     for has_text_index in [false, true] {
         if has_text_index {
-            let text_matches = search(&mut service, snapshot, &store, &text("/folder/b"), &[]);
+            let text_matches = search(&mut service, &store, &text("/folder/b"), &[]);
             assert_eq!(ids(&text_matches), [&nested.id]);
         }
         for (query, expected) in &cases {
-            let results = search(&mut service, snapshot, &store, query, &[]);
+            let results = search(&mut service, &store, query, &[]);
             assert_eq!(
                 &ids(&results),
                 expected,
@@ -734,60 +731,116 @@ fn entire_scan_supports_structured_filter_without_search_text() {
     };
 
     assert!(query.is_active());
-    let results = search(
-        &mut FileSearchService::new(),
-        snapshot_id(1),
-        &store,
-        &query,
-        &size_reverse(),
-    );
+    let results = search(&mut FileSearchService::new(), &store, &query, &size_reverse());
     assert_eq!(ids(&results), [&large.id]);
 }
 
-/// Model test; ports the result assertions with the services the model's
-/// current-contents refresh uses (`visibleNodes`, then
-/// `filteredAndSortedCurrentContents` with the default sort order).
+/// The Discard Pile hides its items, and what is inside them, from the current folder.
 #[test]
 fn current_contents_hide_discard_pile_queued_nodes() {
-    let hidden_file = file("/root/hidden.txt", "hidden.txt", 40);
-    let visible_file = file("/root/visible.txt", "visible.txt", 10);
-    let children = [hidden_file.clone(), visible_file.clone()];
+    let inside = file("/root/hidden/inside.txt", "inside.txt", 40);
+    let hidden = dir("/root/hidden", "hidden", std::slice::from_ref(&inside));
+    let visible = file("/root/visible.txt", "visible.txt", 10);
+    let children = [hidden.clone(), visible.clone()];
     let root = dir("/root", "root", &children);
-    let store = store(&root, &[(&root, &children)]);
-    let displayed = |hidden: &HashSet<String>| {
-        let visible = visible_nodes(children.to_vec(), hidden, Some(&store), never).expect("not cancelled");
-        current_contents(
-            &visible,
-            &FileBrowserQuery::default(),
-            &size_reverse(),
-            Some(&store),
-        )
+    let store = store(
+        &root,
+        &[(&root, &children), (&hidden, std::slice::from_ref(&inside))],
+    );
+    let (order, titles) = (size_reverse(), KindTitles::default());
+    let displayed = |nodes: &[FileNodeRecord], excluded: &[&str]| {
+        let excluded = excluded.iter().map(|&id| id.to_owned()).collect();
+        let query = FileBrowserQuery::default();
+        let rows = folder_contents(
+            &store,
+            &indices(&store, nodes),
+            &query,
+            table(&order, &titles),
+            &excluded,
+            never,
+        );
+        records(&store, &rows.unwrap())
     };
 
-    let excluded = HashSet::from([hidden_file.id.clone()]);
-    assert_eq!(ids(&displayed(&excluded)), [&visible_file.id]);
-    assert_eq!(
-        ids(&displayed(&HashSet::new())),
-        [&hidden_file.id, &visible_file.id]
-    );
+    assert_eq!(ids(&displayed(&children, &[&hidden.id])), [&visible.id]);
+    assert_eq!(ids(&displayed(&children, &[])), [&hidden.id, &visible.id]);
+    assert!(displayed(std::slice::from_ref(&inside), &[&hidden.id]).is_empty());
 }
 
+/// Searches and sorting by kind follow the names that the app shows.
 #[test]
-fn hidden_node_filtering_checks_cancellation() {
-    let nodes: Vec<FileNodeRecord> = (0..600)
-        .map(|index| file1(&format!("/root/file-{index}.txt"), &format!("file-{index}.txt")))
-        .collect();
-    let root = dir("/root", "root", &nodes);
-    let store = store(&root, &[(&root, &nodes)]);
-    let probe = CancellationProbe::new(3);
-
-    let result = visible_nodes(
-        nodes.clone(),
-        &HashSet::from([nodes[0].id.clone()]),
-        Some(&store),
-        || probe.check(),
+fn kinds_use_the_titles_of_the_app() {
+    let photo = file("/root/photo.jpg", "photo.jpg", 1);
+    let folder = dir("/root/album", "album", &[]);
+    let nodes = [photo.clone(), folder.clone()];
+    let store = flat_store(&nodes);
+    let titles = KindTitles(
+        [
+            "Systemdaten",
+            "Zusammengefasst",
+            "Alias",
+            "Paket",
+            "Ordner",
+            "Übrige",
+        ]
+        .map(str::to_owned),
     );
-    assert_eq!(result, Err(Cancelled));
+    let mut service = FileSearchService::new();
+    let mut find = |query: &str| {
+        let found = service.search(&store, &text(query), table(&[], &titles), &HashSet::new(), never);
+        records(&store, &found.unwrap())
+    };
+    assert_eq!(ids(&find("ordner")), [&folder.id]);
+    assert_eq!(ids(&find("ubrige")), [&photo.id]);
+    assert!(find("folder").is_empty());
+
+    let by_kind = [FileNodeTableComparator::new(SortField::ItemKind)];
+    let rows = sorted(&store, indices(&store, &nodes), table(&by_kind, &titles), never).unwrap();
+    assert_eq!(ids(&records(&store, &rows)), [&folder.id, &photo.id]);
+}
+
+/// Names are searched in several parts, whose borders fall between any two names.
+#[test]
+fn search_of_many_names_finds_what_a_look_at_each_finds() {
+    let nodes: Vec<FileNodeRecord> = (0..50_000)
+        .map(|index| {
+            let name = match index % 7 {
+                0 => format!("Größe {index}"),
+                1 => format!("e\u{301}{index}"),
+                2 => format!("line\nbreak {index}"),
+                _ => format!("File {index}.TXT"),
+            };
+            file(&format!("/flat/{index}/{name}"), &name, 1)
+        })
+        .collect();
+    let store = flat_store(&nodes);
+    let mut service = FileSearchService::new();
+    let titles = KindTitles::default();
+    for query in [
+        "99",
+        "grosse 4",
+        "e1",
+        "TXT",
+        "break 2",
+        "file",
+        "9.t",
+        "k 16\nfile",
+        "folder",
+        "\u{301}",
+    ] {
+        let query = text(query);
+        let prepared = query.prepared();
+        let expected: Vec<FileNodeRecord> = records(&store, store.indexed_node_indices())
+            .into_iter()
+            .skip(1)
+            .filter(|node| prepared.matches(node, &titles))
+            .collect();
+        assert_eq!(
+            ids(&search(&mut service, &store, &query, &[])),
+            ids(&expected),
+            "{query:?}"
+        );
+    }
 }
 
 /// Model test; ports the result assertion with `FileSearchService.search`
@@ -809,7 +862,6 @@ fn entire_scan_search_hides_descendants_of_excluded_folders() {
 
     let results = search_hiding(
         &mut FileSearchService::new(),
-        snapshot_id(1),
         &store,
         &text("target"),
         &size_reverse(),
@@ -831,13 +883,7 @@ fn equal_sort_values_fall_back_to_name_and_id() {
 
     let root = dir("/root", "root", &nodes);
     let store = store(&root, &[(&root, &nodes)]);
-    let results = search(
-        &mut FileSearchService::new(),
-        snapshot_id(1),
-        &store,
-        &text("txt"),
-        &sort_order,
-    );
+    let results = search(&mut FileSearchService::new(), &store, &text("txt"), &sort_order);
 
     assert_eq!(ids(&results), [&alpha_a.id, &alpha_b.id, &beta.id]);
 }
@@ -946,14 +992,39 @@ fn node_sorting_honors_cancellation_at_early_middle_and_final_polls() {
             })
             .collect();
         let sort_order = size_reverse();
+        let store = flat_store(&nodes);
+        let rows = indices(&store, &nodes);
+        let titles = KindTitles::default();
+        let sort = |probe: &CancellationProbe| {
+            sorted(&store, rows.clone(), table(&sort_order, &titles), || {
+                probe.check()
+            })
+        };
         let completed = CancellationProbe::new(usize::MAX);
-        sorted(nodes.clone(), &sort_order, None, || completed.check()).expect("completes");
+        sort(&completed).expect("completes");
         for poll in [1, completed.check_count() / 2, completed.check_count()] {
             let cancelled = CancellationProbe::new(poll);
-            let result = sorted(nodes.clone(), &sort_order, None, || cancelled.check());
+            let result = sort(&cancelled);
             assert_eq!(result, Err(Cancelled), "count {count}, poll {poll}");
         }
     }
+}
+
+/// Swift `FileNodeTableComparator.compare`.
+fn compare_column(
+    comparator: FileNodeTableComparator,
+    lhs: &FileNodeRecord,
+    rhs: &FileNodeRecord,
+) -> Ordering {
+    let kind = |node| ItemKind::of(node).english_title();
+    let result = match comparator.field {
+        SortField::Name => localized_standard_compare(display_name(lhs), display_name(rhs)),
+        SortField::AllocatedSize => lhs.allocated_size.cmp(&rhs.allocated_size),
+        SortField::ItemKind => localized_standard_compare(kind(lhs), kind(rhs)),
+        SortField::DescendantFileCount => lhs.descendant_file_count.cmp(&rhs.descendant_file_count),
+        SortField::LastModified => unreachable!("not used here"),
+    };
+    comparator.order.apply(result)
 }
 
 fn compare_by(
@@ -963,7 +1034,7 @@ fn compare_by(
 ) -> Ordering {
     sort_order
         .iter()
-        .map(|comparator| comparator.compare(lhs, rhs))
+        .map(|&comparator| compare_column(comparator, lhs, rhs))
         .find(|result| *result != Ordering::Equal)
         .unwrap_or(Ordering::Equal)
 }
@@ -1163,8 +1234,7 @@ fn name_order_matches_localized_standard_compare() {
     ] {
         let mut expected = nodes.clone();
         expected.sort_by(|lhs, rhs| {
-            comparator
-                .compare(lhs, rhs)
+            compare_column(comparator, lhs, rhs)
                 .then_with(|| localized_standard_compare(display_name(lhs), display_name(rhs)))
                 .then_with(|| localized_standard_compare(&lhs.id, &rhs.id))
         });
@@ -1190,7 +1260,6 @@ fn search_service_matches_ancestor_and_boundary_path_queries() {
         ],
     );
     let mut service = FileSearchService::new();
-    let snapshot = snapshot_id(1);
     let cases: [(&str, Vec<&str>); 5] = [
         (
             "/archive",
@@ -1203,106 +1272,13 @@ fn search_service_matches_ancestor_and_boundary_path_queries() {
     ];
 
     for (query, expected_ids) in cases {
-        let results = search(&mut service, snapshot, &store, &text(query), &[]);
+        let results = search(&mut service, &store, &text(query), &[]);
         let result_ids: HashSet<&str> = ids(&results).into_iter().collect();
         let expected: HashSet<&str> = expected_ids.iter().copied().collect();
 
         assert_eq!(result_ids, expected, "Query: {query}");
         assert_eq!(results.len(), expected.len(), "Query: {query}");
     }
-}
-
-fn names(records: &[FileNodeRecord]) -> Vec<&str> {
-    records.iter().map(|r| r.name.as_str()).collect()
-}
-
-#[test]
-fn search_service_replaces_index_for_different_tree_with_same_snapshot_id() {
-    let snapshot = snapshot_id(1);
-    let original_file = search_file("stable-file", "/root/old/alpha.txt", "alpha.txt", false);
-    let original_folder = dir("/root/old", "old", std::slice::from_ref(&original_file));
-    let original_root = dir("/root", "root", std::slice::from_ref(&original_folder));
-    let original_store = store(
-        &original_root,
-        &[
-            (&original_root, std::slice::from_ref(&original_folder)),
-            (&original_folder, std::slice::from_ref(&original_file)),
-        ],
-    );
-    let replacement_file = search_file(&original_file.id, "/root/new/beta.txt", "beta.txt", false);
-    let replacement_root = dir(
-        &original_root.id,
-        &original_root.name,
-        std::slice::from_ref(&replacement_file),
-    );
-    let replacement_store = store(
-        &replacement_root,
-        &[(&replacement_root, std::slice::from_ref(&replacement_file))],
-    );
-    let mut service = FileSearchService::new();
-
-    let original_matches = search(&mut service, snapshot, &original_store, &text("/old/alpha"), &[]);
-    let replacement_metadata_matches = search(
-        &mut service,
-        snapshot,
-        &replacement_store,
-        &kind(ItemKindFilter::File),
-        &[],
-    );
-    let replacement_matches = search(
-        &mut service,
-        snapshot,
-        &replacement_store,
-        &text("/new/beta"),
-        &[],
-    );
-    let stale_path_matches = search(
-        &mut service,
-        snapshot,
-        &replacement_store,
-        &text("/old/alpha"),
-        &[],
-    );
-    let restored_original_matches = search(&mut service, snapshot, &original_store, &text("/old/alpha"), &[]);
-
-    assert_eq!(names(&original_matches), ["alpha.txt"]);
-    assert_eq!(names(&replacement_metadata_matches), ["beta.txt"]);
-    assert_eq!(names(&replacement_matches), ["beta.txt"]);
-    assert!(stale_path_matches.is_empty());
-    assert_eq!(names(&restored_original_matches), ["alpha.txt"]);
-}
-
-#[test]
-fn search_service_pruning_and_repeated_searches_preserve_results() {
-    let target = file1("/root/target.txt", "target.txt");
-    let root = dir("/root", "root", std::slice::from_ref(&target));
-    let store = store(&root, &[(&root, std::slice::from_ref(&target))]);
-    let mut service = FileSearchService::new();
-    let snapshot = snapshot_id(1);
-
-    let result_ids = |service: &mut FileSearchService| -> Vec<String> {
-        search(service, snapshot, &store, &text("/root/target"), &[])
-            .into_iter()
-            .map(|node| node.id)
-            .collect()
-    };
-
-    let baseline = result_ids(&mut service);
-    assert_eq!(baseline, std::slice::from_ref(&target.id));
-    let repeated = result_ids(&mut service);
-    assert_eq!(repeated, baseline);
-
-    service.prune_indexes(Some(snapshot));
-    let retained = result_ids(&mut service);
-    assert_eq!(retained, baseline);
-
-    service.prune_indexes(Some(snapshot_id(2)));
-    let rebuilt_after_snapshot_prune = result_ids(&mut service);
-    assert_eq!(rebuilt_after_snapshot_prune, baseline);
-
-    service.prune_indexes(None);
-    let rebuilt_after_full_prune = result_ids(&mut service);
-    assert_eq!(rebuilt_after_full_prune, baseline);
 }
 
 /// Swift cancels the task before the search starts; here the check fails
@@ -1313,22 +1289,22 @@ fn search_service_honors_pre_cancellation_and_remains_reusable() {
     let root = dir("/root", "root", std::slice::from_ref(&target));
     let store = store(&root, &[(&root, std::slice::from_ref(&target))]);
     let no_hidden = HashSet::new();
-    for (offset, query) in [text("target"), kind(ItemKindFilter::File)].iter().enumerate() {
+    let titles = KindTitles::default();
+    for query in &[text("target"), kind(ItemKindFilter::File)] {
         let mut service = FileSearchService::new();
-        let snapshot = snapshot_id(offset as u128);
 
         let cancelled_cold_search =
-            service.search(snapshot, &store, query, &[], &no_hidden, || Err(Cancelled));
+            service.search(&store, query, table(&[], &titles), &no_hidden, || Err(Cancelled));
         assert_eq!(cancelled_cold_search, Err(Cancelled));
 
-        let warmed_results = search(&mut service, snapshot, &store, query, &[]);
+        let warmed_results = search(&mut service, &store, query, &[]);
         assert_eq!(ids(&warmed_results), [&target.id]);
 
         let cancelled_warm_search =
-            service.search(snapshot, &store, query, &[], &no_hidden, || Err(Cancelled));
+            service.search(&store, query, table(&[], &titles), &no_hidden, || Err(Cancelled));
         assert_eq!(cancelled_warm_search, Err(Cancelled));
 
-        let repeated_results = search(&mut service, snapshot, &store, query, &[]);
+        let repeated_results = search(&mut service, &store, query, &[]);
         assert_eq!(repeated_results, warmed_results);
     }
 }
@@ -1386,7 +1362,6 @@ fn search_handles_exceptional_paths_and_display_names() {
         ],
     );
     let mut service = FileSearchService::new();
-    let snapshot = snapshot_id(1);
     let all_nodes = [
         &scan,
         &synthetic,
@@ -1429,7 +1404,7 @@ fn search_handles_exceptional_paths_and_display_names() {
     cases.push(("\\SCAN\\ON-DISK", vec![&renamed.id]));
 
     for (query_text, mut expected_ids) in cases {
-        let results = search(&mut service, snapshot, &store, &text(query_text), &[]);
+        let results = search(&mut service, &store, &text(query_text), &[]);
         let mut result_ids = ids(&results);
         result_ids.sort_unstable();
         expected_ids.sort_unstable();
@@ -1451,7 +1426,6 @@ fn entire_scan_publishes_sorted_matches_after_search_completes() {
 
     let results = search(
         &mut FileSearchService::new(),
-        snapshot_id(1),
         &store,
         &text("target"),
         &size_reverse(),

@@ -124,19 +124,8 @@ nonisolated struct AppUsageStats: Codable, Equatable, Sendable {
 
     private func deletedFolderCount(for node: FileNodeRecord, in fileTreeStore: FileTreeStore?) -> Int {
         guard node.isDirectory else { return 0 }
-        guard let fileTreeStore, let rootIndex = fileTreeStore.nodeIndex(id: node.id) else { return 1 }
-
-        var count = 0
-        var stack = [rootIndex]
-        while let index = stack.popLast() {
-            guard let currentNode = fileTreeStore.node(at: index) else { continue }
-            if currentNode.isDirectory {
-                count = ScanIntegerMath.addingClamped(count, 1)
-            }
-            stack.append(contentsOf: fileTreeStore.childIndices(of: index))
-        }
-
-        return max(count, 1)
+        let folder = try? fileTreeStore?.logicalScope(rootedAt: node.id, cancellationCheck: {})
+        return max(folder?.aggregateStats.directoryCount ?? 1, 1)
     }
 }
 

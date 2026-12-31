@@ -1,80 +1,77 @@
-//! Port of `RadixCoreTests/TreemapColorResolverTests.swift`.
+//! Port of `RadixCoreTests/DiskMapColorBranchContextTests.swift`.
 
 mod common;
 
-use common::distinct_count;
-use radix_charts::color::{Appearance, ColorComponents, ColorRole, ColorToken, treemap_components};
+use std::collections::HashSet;
 
-#[test]
-fn top_level_branches_use_distinct_curated_hues() {
-    let tokens: Vec<ColorToken> = (0..8)
-        .map(|index| {
-            let id = format!("branch-{index}");
-            ColorToken::new(id.clone(), id, index, index, 8, 0, ColorRole::Normal)
-        })
-        .collect();
+use common::never;
+use radix_charts::color::{COLOR_COUNT, ColorBranchContext, preferred_index};
+use radix_core::cancel::Cancelled;
 
-    let colors: Vec<ColorComponents> = tokens
-        .iter()
-        .map(|token| treemap_components(token, Appearance::Dark))
-        .collect();
+fn ids(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("/root/item-{index}")).collect()
+}
 
-    let mut hues: Vec<u64> = colors.iter().map(|c| c.hue.to_bits()).collect();
-    hues.sort_unstable();
-    hues.dedup();
-    assert_eq!(hues.len(), 8);
-    assert!(colors.iter().all(|c| (0.44..=0.66).contains(&c.saturation)));
-    assert!(colors.iter().all(|c| (0.46..=0.68).contains(&c.brightness)));
+fn context(ids: &[String]) -> ColorBranchContext {
+    ColorBranchContext::new(ids.iter().map(String::as_str), &mut never).unwrap()
+}
+
+fn index(context: &ColorBranchContext, id: &str) -> usize {
+    context.branch(Some(id)).unwrap().index
 }
 
 #[test]
-fn sibling_tiles_vary_within_the_same_branch() {
-    let tokens: Vec<ColorToken> = (0..5)
-        .map(|index| {
-            ColorToken::new(
-                "branch",
-                format!("branch/child-{index}"),
-                0,
-                index,
-                5,
-                1,
-                ColorRole::Normal,
-            )
-        })
-        .collect();
-
-    let colors: Vec<ColorComponents> = tokens
-        .iter()
-        .map(|token| treemap_components(token, Appearance::Dark))
-        .collect();
-
-    assert_eq!(distinct_count(&colors), tokens.len());
-    let max_hue = colors.iter().map(|c| c.hue).fold(f64::NEG_INFINITY, f64::max);
-    let min_hue = colors.iter().map(|c| c.hue).fold(f64::INFINITY, f64::min);
-    assert!(max_hue - min_hue > 0.04);
+fn the_largest_items_all_have_their_own_colour() {
+    let ids = ids(COLOR_COUNT);
+    let context = context(&ids);
+    let used: HashSet<usize> = ids.iter().map(|id| index(&context, id)).collect();
+    assert_eq!(used.len(), COLOR_COUNT);
 }
 
 #[test]
-fn appearance_uses_dark_and_light_brightness_bands() {
-    let token = ColorToken::single("branch", 2, ColorRole::Normal);
-
-    let dark = treemap_components(&token, Appearance::Dark);
-    let light = treemap_components(&token, Appearance::Light);
-
-    assert!(dark.brightness < light.brightness);
-    assert!(dark.brightness >= 0.46);
-    assert!(dark.brightness <= 0.68);
-    assert!(light.brightness >= 0.73);
-    assert!(light.brightness <= 0.93);
-}
-
-#[test]
-fn aggregate_and_free_space_tiles_remain_neutral() {
-    let aggregate = ColorToken::single("aggregate", 0, ColorRole::Aggregate);
-    let free_space = ColorToken::single("free", 0, ColorRole::FreeSpace);
-
-    for appearance in [Appearance::Light, Appearance::Dark] {
-        assert_eq!(treemap_components(&aggregate, appearance).saturation, 0.0);
-        assert_eq!(treemap_components(&free_space, appearance).saturation, 0.0);
+fn the_largest_items_keep_their_colours_in_any_order() {
+    let ids = ids(COLOR_COUNT);
+    let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+    let (first, second) = (context(&ids), context(&reversed));
+    for id in &ids {
+        assert_eq!(index(&first, id), index(&second, id));
     }
+}
+
+#[test]
+fn repeated_colours_are_never_side_by_side() {
+    let ids = ids(50);
+    let context = context(&ids);
+    for pair in ids.windows(2) {
+        assert_ne!(index(&context, &pair[0]), index(&context, &pair[1]));
+    }
+}
+
+#[test]
+fn a_lone_item_gets_the_colour_it_asks_for() {
+    let ids = ids(1);
+    assert_eq!(index(&context(&ids), &ids[0]), preferred_index(&ids[0]));
+}
+
+#[test]
+fn volume_space_takes_no_colour() {
+    let ids = vec![
+        "/\0radix-free-space".to_owned(),
+        "/\0radix-unlisted-space".to_owned(),
+    ];
+    let context = context(&ids);
+    assert!(ids.iter().all(|id| context.branch(Some(id)).is_none()));
+    assert!(context.branch(None).is_none());
+}
+
+#[test]
+fn assignment_can_be_cancelled() {
+    let mut checks = 0;
+    let ids = ids(20);
+    let result = ColorBranchContext::new(ids.iter().map(String::as_str), &mut || {
+        checks += 1;
+        if checks == 24 { Err(Cancelled) } else { Ok(()) }
+    });
+    assert!(matches!(result, Err(Cancelled)));
+    assert_eq!(checks, 24);
 }

@@ -84,18 +84,11 @@ actor ScanSnapshotTransformService {
         with replacement: FileTreeStore,
         warnings: [ScanWarning]
     ) async throws -> ScanSnapshot? {
-        // Trees that a scan did not make, as in tests, are not in Rust.
-        guard let tree = snapshot.treeStore.rustTree, let contents = replacement.rustTree else {
-            return try await replacingNode(
-                in: snapshot, id: targetID, with: replacement, additionalWarnings: warnings
-            )
-        }
         guard let outcome = try await IncrementalRescan.outcome(
             baseline: snapshot,
-            tree: tree,
             options: snapshot.scanOptions ?? ScanOptions(),
             replacingFolderAt: targetID,
-            with: contents,
+            with: replacement.rustTree,
             warnings: warnings
         ) else { return nil }
         switch outcome {

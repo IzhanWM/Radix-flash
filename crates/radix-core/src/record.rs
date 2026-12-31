@@ -38,6 +38,12 @@ impl Timestamp {
         }
     }
 
+    /// The timestamp with these bits, from [`Self::bit_pattern`].
+    #[must_use]
+    pub const fn from_bit_pattern(bits: u64) -> Self {
+        Self::from_reference_seconds(f64::from_bits(bits))
+    }
+
     /// The raw IEEE-754 bits, as Swift's `bitPattern`.
     #[must_use]
     pub const fn bit_pattern(self) -> u64 {

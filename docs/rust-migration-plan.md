@@ -18,13 +18,13 @@ Not verified: `RustScanEngineTests` (compares the two engines item by item) has 
 
 ### Moving the rest (started 2026-12-23, branch `claude/rust-core`)
 
-The user asked for everything below the interface to move to Rust. Rust keeps the finished tree and the Swift `FileTreeStore` is a handle to it. Whatever has not moved calls `materialized`, which makes a Swift copy; the app then uses Swift for that scan until the next full one.
+The user asked for everything below the interface to move to Rust. Rust keeps the finished tree, and the Swift `FileTreeStore` is a handle to it. Since 2026-12-31 (branch `claude/rust-only`) no Swift engine code is left.
 
 | Part | State |
 | --- | --- |
 | Reading the tree, removing items, opening a folder as its own scan | Rust |
 | Chart layout (treemap and sunburst) | Rust |
-| Search (sorting by Kind stays in Swift: the names are localized) | Rust |
+| Search and the order of the file table (Swift passes the localized names of the kinds) | Rust |
 | Rescans of changed folders, rescanning one folder | Rust (`radix_scan::rescan`, a port of `IncrementalRescan.swift`). It also reads the change log and lists the open files (`radix-platform`) |
 | Expanding a grouped folder, and keeping it expanded | Rust |
 | The entry for space that no file accounts for | Rust |
@@ -35,15 +35,20 @@ The user asked for everything below the interface to move to Rust. Rust keeps th
 | Live folder refresh | Rust watches and interprets the events; what to refresh is app state in Swift |
 | Trash, access checks, preferences, recent items | Swift: thin layers over macOS frameworks and app state |
 | The Swift scan engine | Removed on 2026-12-23 at the user's request: scanner, rescans, change log, folder watching and permanent deletion. `claude/rust-migration-plan` at `b80c984` is the last commit with it. Upstream's changes to it have to be ported by hand from now on |
-| What Swift still does with trees it holds itself | Saving and opening scans, comparing, search and chart layout, for the trees that tests and the settings preview build. The app's own scans never get there. Next to go; needs a way to hand such a tree to Rust |
+| Trees that tests and the settings preview make | Rust: `radix_tree_new` takes the records (`FileTreeStore(madeOf:childrenByID:)`) |
+| The Swift tree, search, layout, comparison and archive code | Removed on 2026-12-31 at the user's request, together with the merge of upstream `0266b0c` |
 
 The app builds on a Mac, and all Rust tests and the engine comparison tests pass there (2026-12-23). The scanner's fault tests (`engine_faults.rs`, `rescan_faults.rs`: folders that fail, vanish or are swapped during a scan, cancellation, links between folders) are ported from Swift, whose own versions use fakes that Rust can't see.
 
-Two of Swift's saved-scan tests fail on the Rust engine on purpose:
-- `testRejectsDuplicateNodes`: Rust opens a scan that holds one name in both spellings of an accent. Some network volumes really have such files, and Rust can scan and save them, so refusing to open the result would lose it.
-- `testRoundTripPreservesDirectoryURLOfFiles`: Rust keeps paths, not URLs, and so not whether the URL of a link was marked as a folder's.
+Rust differs from the Swift engine on purpose here:
+- It opens a saved scan that holds one name in both spellings of an accent. Some network volumes really have such files, and Rust can scan and save them, so refusing to open the result would lose it.
+- It keeps paths, not URLs, and so not whether the URL of a link was marked as a folder's.
+- Its order of names is a total order. `localizedStandardCompare` contradicts itself for a few characters, such as the ligature "ﬁ", and for numbers longer than 19 digits.
+- In Turkish and Azerbaijani, search treats "I" as the capital of "i", as in other languages.
 
-Not tried yet: a scan of a whole disk, an Intel Mac, permanent deletion by hand in the app, and the speed since the tree moved to Rust.
+Upstream's 82 commits up to `0266b0c` were merged on 2026-12-31, with their engine changes ported. The core and its tests were compiled on Linux with stand-ins for Apple's frameworks. What failed there needs APFS, FSEvents, LaunchServices or Foundation parts that Linux lacks. The merged app has not been built or tested on a Mac yet.
+
+Not tried yet: a scan of a whole disk, an Intel Mac, permanent deletion by hand in the app, and the speed since the tree moved to Rust and against the newer upstream.
 
 ## Decisions taken
 
@@ -56,7 +61,7 @@ Not tried yet: a scan of a whole disk, an Intel Mac, permanent deletion by hand 
 | GUI | **egui / eframe on the wgpu (Metal) backend** |
 | `.radixscan` | **Read v3–v6, write v6** (v5 until 2026-12-23), byte-compatible with the Swift app. LZFSE goes through Apple's system `libcompression` |
 | Identity | **Own identity**: app name "Radix Flash", bundle ID `io.github.izhanwm.radixflash`, own Sparkle feed and EdDSA key. Settings, recents and stats are imported once from `com.colinkim.Radix` |
-| Swift reference | **Pinned at commit `4325316`** (upstream `main`, 2026-12-22; earlier pins `6c287da`, `ab8568d`). Upstream changes are not merged during the rewrite unless picked deliberately |
+| Swift reference | **Upstream `0266b0c`** (`main`, 2026-12-27; earlier `4325316`, `ab8568d`, `6c287da`). Upstream is merged from time to time, and its engine changes are ported to Rust |
 | macOS testing | **GitHub-hosted runners for correctness**: Apple silicon on every PR, `macos-15-intel` nightly. **Physical Macs, one Intel and one Apple silicon, for performance gates** |
 
 Why each choice was made is under [Decisions and rationale](#decisions-and-rationale).
@@ -491,7 +496,7 @@ Each milestone has an exit check. Effort is relative (S/M/L/XL) and based on the
 
 M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and M4 depend on M2.
 
-**Swift reference:** the parity oracle is the Swift app at commit `4325316` (moved from `ab8568d` on 2026-12-22, and to that from `6c287da` on 2026-12-14; see below). Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
+**Swift reference:** the parity oracle is the Swift app at commit `0266b0c` (moved from `4325316` on 2026-12-31, to that from `ab8568d` on 2026-12-22, and to that from `6c287da` on 2026-12-14; see below). Upstream (`colinvkim/Radix`) changes are reviewed, not merged automatically. Anything adopted lands in Rust, with its tests, and the pinned reference moves forward deliberately.
 
 ## Risks and mitigations
 
@@ -513,7 +518,7 @@ M1 and M5 geometry can run in parallel with M2. M6 depends on M1 and M5. M3 and 
 
 1. **`.radixscan`: read v3–v5, write v5.** Users keep their autosaved history, and Swift and Rust builds open each other's files during the beta. Swift golden files also become test data for free. A new format would buy little: LZFSE through Apple's `libcompression` is already fast on both CPUs, and the main cost (JSON node lines) is decoded in parallel. A faster v6 can come later if benchmarks show the archive is a bottleneck.
 2. **Own identity ("Radix Flash", `io.github.izhanwm.radixflash`).** Upstream's bundle ID, update feed and signing key aren't ours to use. A distinct name avoids confusion with the upstream app at tryradix.app. The name and ID are easy to change before M7.
-3. **Pinned Swift reference (now `4325316`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
+3. **Pinned Swift reference (now `0266b0c`) instead of a freeze.** This fork doesn't ship the Swift app, so there's nothing to freeze; what matters is a stable oracle for parity tests.
 4. **macOS 14+, universal binary with per-CPU tuning.** macOS 14 is the newest release that still runs on every 2018+ Intel Mac, so it keeps the most Intel machines. Raising the minimum would drop them. Each slice gets its own CPU flags, so Intel users get AVX2 code and Apple silicon users get M1-tuned code, with no generic lowest-common-denominator build.
 5. **GitHub-hosted runners for correctness, physical Macs for performance.** Hosted runners are cheap and need no upkeep, but their timings are noisy. Performance gates need real hardware, and an Intel Mac with integrated graphics is the machine most likely to expose regressions. **Action needed: name the two reference Macs before M0 ends.**
 

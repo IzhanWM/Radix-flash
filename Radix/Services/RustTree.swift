@@ -17,12 +17,17 @@ nonisolated final class RustTree: @unchecked Sendable {
         fileprivate typealias Children = @convention(c) (
             UnsafeRawPointer?, UInt32, UnsafeMutablePointer<UnsafeRawPointer?>?
         ) -> Int
+        fileprivate typealias New = @convention(c) (
+            UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
+            @convention(c) (UnsafeMutableRawPointer?, Bool, UnsafePointer<UInt8>?, Int) -> Void
+        ) -> Int32
         fileprivate typealias Call = @convention(c) (
             UnsafeRawPointer?, UnsafeRawPointer?, UInt32, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?,
             @convention(c) (UnsafeMutableRawPointer?) -> Bool,
             @convention(c) (UnsafeMutableRawPointer?, Bool, UnsafePointer<UInt8>?, Int) -> Void
         ) -> Int32
 
+        fileprivate let new: New
         fileprivate let free: Free
         fileprivate let info: Info
         fileprivate let node: Node
@@ -32,13 +37,15 @@ nonisolated final class RustTree: @unchecked Sendable {
         fileprivate let call: Call
 
         init?(library: UnsafeMutableRawPointer) {
-            guard let free = dlsym(library, "radix_tree_free"),
+            guard let new = dlsym(library, "radix_tree_new"),
+                  let free = dlsym(library, "radix_tree_free"),
                   let info = dlsym(library, "radix_tree_info"),
                   let node = dlsym(library, "radix_tree_node"),
                   let find = dlsym(library, "radix_tree_find"),
                   let parent = dlsym(library, "radix_tree_parent"),
                   let children = dlsym(library, "radix_tree_children"),
                   let call = dlsym(library, "radix_tree_call") else { return nil }
+            self.new = unsafeBitCast(new, to: New.self)
             self.free = unsafeBitCast(free, to: Free.self)
             self.info = unsafeBitCast(info, to: Info.self)
             self.node = unsafeBitCast(node, to: Node.self)
@@ -51,8 +58,8 @@ nonisolated final class RustTree: @unchecked Sendable {
 
     /// `Operation` in `handle.rs`.
     nonisolated enum Operation: UInt32 {
-        case remove = 1, scope, subtree, copy, summaries, treemap, sunburst, search, dropSearchIndex
-        case compare, replace, markNodes, reconcileCapacity
+        case remove = 1, scope, treemap, sunburst, search, dropSearchIndex, folderContents
+        case hasUnchangedFolder, compare, replace, markNodes, reconcileCapacity
     }
 
     private static let infoWords = 10
@@ -67,6 +74,8 @@ nonisolated final class RustTree: @unchecked Sendable {
     private let handle: UnsafeMutableRawPointer
     private let functions: Functions
     private let target: ScanTarget
+    /// The root's URL, unless its ID already determines it.
+    private let explicitRootURL: URL?
     /// `nodeCount` node indices in display order.
     private let order: UnsafeRawPointer?
 
@@ -93,6 +102,29 @@ nonisolated final class RustTree: @unchecked Sendable {
         self.handle = handle
         self.functions = functions
         self.target = target
+        explicitRootURL = FileNodeRecord.explicitURL(target.url, id: target.id, isDirectory: true)
+    }
+
+    /// Makes a tree of nodes that no scan found.
+    static func make(
+        root: FileNodeRecord, childrenByID: [String: [FileNodeRecord]], functions: Functions
+    ) throws -> RustTree {
+        let bytes = RustScanTree.bytes(root: root, childrenByID: childrenByID)
+        let answer = RustAnswer()
+        let status = withExtendedLifetime(answer) {
+            bytes.withUnsafeBytes { bytes in
+                functions.new(
+                    bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                    Unmanaged.passUnretained(answer).toOpaque(), receiveRustAnswer
+                )
+            }
+        }
+        // Rust stores no names for places, only paths.
+        let target = ScanTarget(id: root.id, url: root.url, displayName: root.name, kind: .folder)
+        guard status == 0,
+              let tree = answer.data.withUnsafeBytes({ RustTree(address: $0, target: target, functions: functions) })
+        else { throw RustScanTree.MalformedTree() }
+        return tree
     }
 
     deinit { functions.free(handle) }
@@ -123,6 +155,11 @@ nonisolated final class RustTree: @unchecked Sendable {
         }
     }
 
+    func childCount(of nodeIndex: FileTreeNodeIndex) -> Int {
+        var children: UnsafeRawPointer?
+        return functions.children(handle, nodeIndex.rawValue, &children)
+    }
+
     func node(at nodeIndex: FileTreeNodeIndex) -> FileNodeRecord? {
         withExtendedLifetime(self) {
             withUnsafeTemporaryAllocation(of: UInt64.self, capacity: Self.nodeWords) { words in
@@ -142,13 +179,12 @@ nonisolated final class RustTree: @unchecked Sendable {
         let flags = RustScanTree.Flags(rawValue: UInt32(truncatingIfNeeded: words[0]))
         let isDirectory = flags.contains(.isDirectory)
         let id = String(decoding: bytes(14), as: UTF8.self)
-        let url: URL? = if id == target.id || flags.contains(.isSynthetic) {
-            target.url
-        } else if flags.contains(.hasPath) {
-            URL(
-                filePath: String(decoding: bytes(18), as: UTF8.self),
-                directoryHint: isDirectory ? .isDirectory : .notDirectory
-            )
+        let path = flags.contains(.hasPath) ? String(decoding: bytes(18), as: UTF8.self) : id
+        let url: URL? = if path == target.id {
+            // Also free space and the like, which are not anywhere else.
+            isDirectory && path == id ? explicitRootURL : target.url
+        } else if path != id {
+            URL(filePath: path, directoryHint: isDirectory ? .isDirectory : .notDirectory)
         } else {
             nil
         }
@@ -217,10 +253,6 @@ nonisolated final class RustTree: @unchecked Sendable {
         try newTree(.scope, NodeID(nodeId: nodeID), cancellationCheck)
     }
 
-    func subtree(rootedAt nodeID: String, cancellationCheck: () throws -> Void) throws -> RustTree? {
-        try newTree(.subtree, NodeID(nodeId: nodeID), cancellationCheck)
-    }
-
     /// This tree with `replacement` in place of one node, or `nil` when there is
     /// no such node.
     func replacingNode(
@@ -254,40 +286,14 @@ nonisolated final class RustTree: @unchecked Sendable {
         return tree
     }
 
-    /// The same tree in Swift's own memory, with other node indices.
-    func swiftCopy(cancellationCheck: () throws -> Void) throws -> FileTreeStore {
-        var store: FileTreeStore?
-        try call(.copy, Data(), cancellationCheck) {
-            store = try RustScanTree.store(from: $0, target: target, cancellation: ParallelCancellation())
-        }
-        guard let store else { throw RustScanTree.MalformedTree() }
-        return store
+    /// Whether `contents`, a new scan of one of this tree's folders, found the same there.
+    func hasUnchangedFolder(_ contents: RustTree, cancellationCheck: () throws -> Void) throws -> Bool {
+        var isUnchanged = false
+        try call(.hasUnchangedFolder, Data(), other: contents, cancellationCheck) { _ in isUnchanged = true }
+        return isUnchanged
     }
 
-    func summarizedAllocations() throws -> [String: SharedAllocationDeduplicator.Summary] {
-        var summaries: [String: SharedAllocationDeduplicator.Summary] = [:]
-        try call(.summaries, Data(), {}) {
-            var reader = RustScanTree.Reader($0)
-            summaries = try RustScanTree.summaries(from: &reader)
-        }
-        return summaries
-    }
-
-    // MARK: - Comparing
-
-    /// Both trees on the same side. If only one is in Swift, copying the other
-    /// there once beats reading it node by node.
-    static func storesToCompare(
-        _ before: FileTreeStore, _ after: FileTreeStore
-    ) throws -> (before: FileTreeStore, after: FileTreeStore) {
-        guard (before.rustTree == nil) != (after.rustTree == nil) else { return (before, after) }
-        func swiftStore(_ store: FileTreeStore) throws -> FileTreeStore {
-            try store.rustTree?.swiftCopy { try Task.checkCancellation() } ?? store
-        }
-        return (try swiftStore(before), try swiftStore(after))
-    }
-
-    // MARK: - Search
+    // MARK: - Search and sorting
 
     private nonisolated struct SearchRequest: Encodable {
         nonisolated struct Sort: Encodable {
@@ -300,15 +306,60 @@ nonisolated final class RustTree: @unchecked Sendable {
         let sizeRelation: String?
         let sizeBytes: Int64
         let sort: [Sort]
-        let hiddenNodeIds: [String]
+        let hiddenNodeIds: Set<String>
+        let kindTitles: [String]
     }
 
+    private nonisolated struct FolderRequest: Encodable {
+        var folder: UInt32?
+        var nodes: [UInt32] = []
+        let search: SearchRequest
+    }
+
+    /// Finds nodes in the whole tree.
     func search(
         _ query: FileBrowserQuery,
         sortOrder: [FileNodeTableComparator],
         hiddenNodeIDs: Set<String>,
         cancellationCheck: () throws -> Void
-    ) throws -> [FileNodeRecord] {
+    ) throws -> [FileTreeNodeIndex] {
+        try nodeIndices(.search, Self.searchRequest(query, sortOrder, hiddenNodeIDs), cancellationCheck)
+    }
+
+    /// The nodes that match, sorted. They usually are all children of one folder.
+    func contents(
+        _ nodes: [FileNodeRecord],
+        matching query: FileBrowserQuery,
+        sortOrder: [FileNodeTableComparator],
+        hiddenNodeIDs: Set<String>,
+        cancellationCheck: () throws -> Void
+    ) throws -> [FileTreeNodeIndex] {
+        guard let first = nodes.first else { return [] }
+        var request = FolderRequest(search: Self.searchRequest(query, sortOrder, hiddenNodeIDs))
+        let folder = nodeIndex(id: first.id).flatMap(parentIndex(of:))
+        let children = folder.map(childIndices(of:)) ?? []
+        // Usually these are all children of the folder, in order. That is much less to send.
+        if children.count == nodes.count, zip(children, nodes).allSatisfy({ $0 == nodeIndex(id: $1.id) }) {
+            request.folder = folder?.rawValue
+        } else {
+            request.nodes = nodes.compactMap { nodeIndex(id: $0.id)?.rawValue }
+        }
+        return try nodeIndices(.folderContents, request, cancellationCheck)
+    }
+
+    private func nodeIndices(
+        _ operation: Operation, _ request: some Encodable, _ cancellationCheck: () throws -> Void
+    ) throws -> [FileTreeNodeIndex] {
+        var indices: [FileTreeNodeIndex] = []
+        try call(operation, JSONEncoder().encode(request), cancellationCheck) {
+            indices = Self.indices(at: $0.baseAddress, count: $0.count / MemoryLayout<UInt32>.size)
+        }
+        return indices
+    }
+
+    private static func searchRequest(
+        _ query: FileBrowserQuery, _ sortOrder: [FileNodeTableComparator], _ hiddenNodeIDs: Set<String>
+    ) -> SearchRequest {
         let itemKind: String? = switch query.itemKind {
         case .file: "file"
         case .folder: "folder"
@@ -322,7 +373,7 @@ nonisolated final class RustTree: @unchecked Sendable {
         case .atMost: "atMost"
         case nil: nil
         }
-        let request = SearchRequest(
+        return SearchRequest(
             text: query.text,
             itemKind: itemKind,
             sizeRelation: sizeRelation,
@@ -337,19 +388,9 @@ nonisolated final class RustTree: @unchecked Sendable {
                 }
                 return SearchRequest.Sort(field: field, isReversed: comparator.order == .reverse)
             },
-            hiddenNodeIds: Array(hiddenNodeIDs)
+            hiddenNodeIds: hiddenNodeIDs,
+            kindTitles: FileNodeKindLabel.allCases.map(\.title)
         )
-        var matches: [FileTreeNodeIndex] = []
-        try call(.search, JSONEncoder().encode(request), cancellationCheck) {
-            matches = Self.indices(at: $0.baseAddress, count: $0.count / MemoryLayout<UInt32>.size)
-        }
-        var nodes: [FileNodeRecord] = []
-        nodes.reserveCapacity(matches.count)
-        for (offset, match) in matches.enumerated() {
-            if offset.isMultiple(of: 256) { try cancellationCheck() }
-            if let node = node(at: match) { nodes.append(node) }
-        }
-        return nodes
     }
 
     /// Frees the memory that makes the next search faster.
@@ -364,7 +405,9 @@ nonisolated final class RustTree: @unchecked Sendable {
         let depthLimit: Int
         let width: Double
         let height: Double
-        let freeSpace: RustMessage.FreeSpace?
+        /// The smallest angle or area of an item that is drawn on its own.
+        let minimum: Double
+        let volumeSpace: RustMessage.VolumeSpace?
     }
 
     /// What both charts' segments have in common.
@@ -423,18 +466,18 @@ nonisolated final class RustTree: @unchecked Sendable {
         }
     }
 
-    /// `nil` when Rust does not hold the tree.
     static func treemapSegments(
         in treeStore: DiskMapTreeStore,
         rootID: String,
         depthLimit: Int,
         size: CGSize,
+        minimumTileArea: CGFloat,
         cancellationCheck: () throws -> Void
-    ) throws -> [TreemapSegment]? {
-        guard let tree = treeStore.rustTree else { return nil }
+    ) throws -> [TreemapSegment] {
         guard size.width > 0, size.height > 0 else { return [] }
-        return try tree.segments(
+        return try treeStore.rustTree.segments(
             .treemap, in: treeStore, rootID: rootID, depthLimit: depthLimit, size: size,
+            minimum: Double(minimumTileArea),
             cancellationCheck: cancellationCheck
         ).map { segment in
             TreemapSegment(
@@ -456,16 +499,16 @@ nonisolated final class RustTree: @unchecked Sendable {
         }
     }
 
-    /// `nil` when Rust does not hold the tree.
     static func sunburstSegments(
         in treeStore: DiskMapTreeStore,
         rootID: String,
         depthLimit: Int,
+        minimumAngle: Double,
         cancellationCheck: () throws -> Void
-    ) throws -> [SunburstSegment]? {
-        guard let tree = treeStore.rustTree else { return nil }
-        return try tree.segments(
+    ) throws -> [SunburstSegment] {
+        try treeStore.rustTree.segments(
             .sunburst, in: treeStore, rootID: rootID, depthLimit: depthLimit, size: .zero,
+            minimum: minimumAngle,
             cancellationCheck: cancellationCheck
         ).map { segment in
             SunburstSegment(
@@ -480,7 +523,8 @@ nonisolated final class RustTree: @unchecked Sendable {
                 depth: segment.depth,
                 colorToken: segment.colorToken,
                 totalSize: segment.totalSize,
-                isAggregate: segment.isAggregate
+                isAggregate: segment.isAggregate,
+                groupedItemCount: segment.groupedItemCount
             )
         }
     }
@@ -491,6 +535,7 @@ nonisolated final class RustTree: @unchecked Sendable {
         rootID: String,
         depthLimit: Int,
         size: CGSize,
+        minimum: Double,
         cancellationCheck: () throws -> Void
     ) throws -> [Segment] {
         guard depthLimit > 0 else { return [] }
@@ -499,7 +544,8 @@ nonisolated final class RustTree: @unchecked Sendable {
             depthLimit: depthLimit,
             width: Double(size.width),
             height: Double(size.height),
-            freeSpace: treeStore.freeSpaceNode.map(RustMessage.FreeSpace.init)
+            minimum: minimum,
+            volumeSpace: treeStore.volumeSpace
         )
         var segments: [Segment] = []
         try call(operation, JSONEncoder().encode(request), cancellationCheck) {
@@ -510,8 +556,7 @@ nonisolated final class RustTree: @unchecked Sendable {
         return segments
     }
 
-    /// What `DiscardPileVisualizationOverlay` holds, or `nil` when Rust does not
-    /// hold the tree.
+    /// What `DiscardPileVisualizationOverlay` holds.
     static func markedNodes(
         in treeStore: DiskMapTreeStore,
         renderedNodeIDs: Set<String>,
@@ -519,17 +564,15 @@ nonisolated final class RustTree: @unchecked Sendable {
         queuedRootNodeIDs: Set<String>,
         movingRootNodeIDs: Set<String>
     ) -> RustMessage.MarkedNodes? {
-        guard let tree = treeStore.rustTree else { return nil }
         let request = RustMessage.Marks(
             renderedNodeIds: renderedNodeIDs,
             aggregateContainerNodeIds: aggregateContainerNodeIDs,
             queuedRootNodeIds: queuedRootNodeIDs,
             movingRootNodeIds: movingRootNodeIDs,
-            freeSpace: treeStore.freeSpaceNode.map(RustMessage.FreeSpace.init)
+            volumeSpace: treeStore.volumeSpace
         )
         var nodes: RustMessage.MarkedNodes?
-        // Swift finds them, too, only slower.
-        try? tree.call(.markNodes, JSONEncoder().encode(request), {}) {
+        try? treeStore.rustTree.call(.markNodes, JSONEncoder().encode(request), {}) {
             nodes = try JSONDecoder().decode(RustMessage.MarkedNodes.self, from: Data($0))
         }
         return nodes

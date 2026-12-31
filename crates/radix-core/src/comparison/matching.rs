@@ -362,7 +362,7 @@ impl<'a> Side<'a> {
             relative_path(path, self.store.root_id())?;
             let is_parent = |candidate: NodeIndex| {
                 let node = self.node(candidate);
-                !node.is_synthetic && node.id == path
+                !node.is_synthetic && swift_string_cmp(&node.id, path).is_eq()
             };
             let found = self
                 .store

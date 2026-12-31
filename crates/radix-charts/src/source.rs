@@ -1,24 +1,21 @@
 //! Read-only tree access for layouts (Swift `DiskMapTreeReading`,
 //! `DiskMapTreeStore` and `DiskMapFreeSpaceVisualization`).
 //!
-//! A volume map can show free space next to the scanned root. Instead of
-//! rebuilding the tree, [`DiskMapTreeStore`] overlays a visual root with two
-//! children: the scan root and a synthetic "Free Space" node.
+//! A volume map can show the rest of the volume next to the scan. Instead of
+//! rebuilding the tree, [`DiskMapTreeStore`] overlays a visual root that has
+//! the volume's contents and that space as its children.
 
 use radix_core::cancel::Cancelled;
-use radix_core::collation::display_order;
 use radix_core::record::DirectorySpec;
-use radix_core::snapshot::{ScanSnapshot, ScanTargetKind};
 use radix_core::store::FileTreeStore;
 use radix_core::{FileNodeRecord, RecordSpec};
 
 const VISUAL_ROOT_SUFFIX: &str = "\0radix-volume-capacity";
 const FREE_SPACE_SUFFIX: &str = "\0radix-free-space";
-const DISABLED_LAYOUT_COMPONENT: &str = "free-space:0";
+const UNLISTED_SPACE_SUFFIX: &str = "\0radix-unlisted-space";
 
 /// What layouts read from a tree.
 pub trait DiskMapTreeReading {
-    fn root_id(&self) -> &str;
     fn node(&self, id: &str) -> Option<FileNodeRecord>;
     fn parent_id(&self, id: &str) -> Option<String>;
     /// Children in display order.
@@ -30,15 +27,9 @@ pub trait DiskMapTreeReading {
         id: &str,
         check: &mut dyn FnMut() -> Result<(), Cancelled>,
     ) -> Result<Vec<FileNodeRecord>, Cancelled>;
-    /// Records from the root to `id` (just the root when unknown).
-    fn path_to(&self, id: &str) -> Vec<FileNodeRecord>;
 }
 
 impl DiskMapTreeReading for FileTreeStore {
-    fn root_id(&self) -> &str {
-        Self::root_id(self)
-    }
-
     fn node(&self, id: &str) -> Option<FileNodeRecord> {
         self.node_by_id(id).cloned()
     }
@@ -58,20 +49,24 @@ impl DiskMapTreeReading for FileTreeStore {
             .cloned()
             .collect())
     }
+}
 
-    fn path_to(&self, id: &str) -> Vec<FileNodeRecord> {
-        Self::path_to(self, Some(id)).into_iter().cloned().collect()
-    }
+/// Space of a volume that the map draws beside its contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub bytes: i64,
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]
 struct VolumeCapacityOverlay {
     visual_root_id: String,
-    free_space_node: FileNodeRecord,
-    estimated_reclaimable_capacity: Option<i64>,
+    /// The space in use that no item of the scan accounts for, if any, and
+    /// the free space.
+    nodes: Vec<FileNodeRecord>,
 }
 
-/// A visualization facade over a scan tree, optionally with free space.
+/// A visualization facade over a scan tree, optionally with the rest of the volume.
 #[derive(Clone, Debug)]
 pub struct DiskMapTreeStore {
     base: FileTreeStore,
@@ -85,63 +80,44 @@ impl DiskMapTreeStore {
         Self { base, overlay: None }
     }
 
-    /// The tree next to `free_space` bytes shown as a node called `name`.
+    /// The tree next to the volume's `free` space and the space in use that
+    /// no item accounts for.
     #[must_use]
-    pub fn with_free_space(
-        base: FileTreeStore,
-        free_space: i64,
-        name: String,
-        estimated_reclaimable_capacity: Option<i64>,
-    ) -> Self {
+    pub fn with_volume_space(base: FileTreeStore, free: Space, unlisted: Option<Space>) -> Self {
         let root = base.root();
-        let free_space_node = FileNodeRecord::new(RecordSpec {
-            id: format!("{}{FREE_SPACE_SUFFIX}", root.id),
-            path: root.path.clone(),
-            name,
-            allocated_size: free_space,
-            logical_size: free_space,
-            descendant_file_count: 0,
-            is_synthetic: true,
-            ..RecordSpec::default()
-        });
+        let node = |space: Space, suffix: &str| {
+            FileNodeRecord::new(RecordSpec {
+                id: format!("{}{suffix}", root.id),
+                path: root.path.clone(),
+                name: space.name,
+                allocated_size: space.bytes,
+                logical_size: space.bytes,
+                descendant_file_count: 0,
+                is_synthetic: true,
+                ..RecordSpec::default()
+            })
+        };
+        let nodes = unlisted
+            .map(|space| node(space, UNLISTED_SPACE_SUFFIX))
+            .into_iter()
+            .chain([node(free, FREE_SPACE_SUFFIX)])
+            .collect();
         let visual_root_id = format!("{}{VISUAL_ROOT_SUFFIX}", root.id);
         Self {
             base,
             overlay: Some(VolumeCapacityOverlay {
                 visual_root_id,
-                free_space_node,
-                estimated_reclaimable_capacity,
+                nodes,
             }),
         }
     }
 
-    /// The underlying scan tree.
+    /// The root's ID, which with volume space is that of the visual root.
     #[must_use]
-    pub const fn base(&self) -> &FileTreeStore {
-        &self.base
-    }
-
-    /// The scan tree's content ID.
-    #[must_use]
-    pub const fn content_id(&self) -> u64 {
-        self.base.content_id()
-    }
-
-    /// Bytes macOS estimated it could reclaim, for the free-space node's
-    /// detail line ("Free space at scan time", "About … reclaimable").
-    #[must_use]
-    pub fn free_space_reclaimable_estimate(&self, node_id: &str) -> Option<Option<i64>> {
-        let overlay = self.overlay.as_ref()?;
-        (node_id == overlay.free_space_node.id).then_some(overlay.estimated_reclaimable_capacity)
-    }
-
-    /// The (visual) root record.
-    #[must_use]
-    pub fn root(&self) -> FileNodeRecord {
-        match &self.overlay {
-            None => self.base.root().clone(),
-            Some(overlay) => self.visual_root(overlay),
-        }
+    pub fn root_id(&self) -> &str {
+        self.overlay
+            .as_ref()
+            .map_or_else(|| self.base.root_id(), |overlay| &overlay.visual_root_id)
     }
 
     fn visual_root(&self, overlay: &VolumeCapacityOverlay) -> FileNodeRecord {
@@ -157,25 +133,19 @@ impl DiskMapTreeStore {
                 is_package: base_root.is_package,
                 is_accessible: base_root.is_self_accessible,
             },
-            [base_root, &overlay.free_space_node],
+            [base_root].into_iter().chain(&overlay.nodes),
         )
     }
 }
 
 impl DiskMapTreeReading for DiskMapTreeStore {
-    fn root_id(&self) -> &str {
-        self.overlay
-            .as_ref()
-            .map_or_else(|| self.base.root_id(), |overlay| &overlay.visual_root_id)
-    }
-
     fn node(&self, id: &str) -> Option<FileNodeRecord> {
         if let Some(overlay) = &self.overlay {
             if id == overlay.visual_root_id {
                 return Some(self.visual_root(overlay));
             }
-            if id == overlay.free_space_node.id {
-                return Some(overlay.free_space_node.clone());
+            if let Some(node) = overlay.nodes.iter().find(|node| node.id == id) {
+                return Some(node.clone());
             }
         }
         self.base.node_by_id(id).cloned()
@@ -186,7 +156,7 @@ impl DiskMapTreeReading for DiskMapTreeStore {
             if id == overlay.visual_root_id {
                 return None;
             }
-            if id == self.base.root_id() || id == overlay.free_space_node.id {
+            if id == self.base.root_id() || overlay.nodes.iter().any(|node| node.id == id) {
                 return Some(overlay.visual_root_id.clone());
             }
         }
@@ -199,88 +169,34 @@ impl DiskMapTreeReading for DiskMapTreeStore {
         check: &mut dyn FnMut() -> Result<(), Cancelled>,
     ) -> Result<Vec<FileNodeRecord>, Cancelled> {
         match &self.overlay {
+            // The volume's contents and its free space share one ring. A ring
+            // holding only the volume would repeat what the workspace already
+            // says.
             Some(overlay) if id == overlay.visual_root_id => {
-                check()?;
-                let mut children = vec![self.base.root().clone(), overlay.free_space_node.clone()];
-                children.sort_by(display_order);
+                let mut children = DiskMapTreeReading::children(&self.base, self.base.root_id(), check)?;
+                children.extend_from_slice(&overlay.nodes);
                 Ok(children)
             }
             _ => DiskMapTreeReading::children(&self.base, id, check),
         }
     }
-
-    fn path_to(&self, id: &str) -> Vec<FileNodeRecord> {
-        let Some(overlay) = &self.overlay else {
-            return DiskMapTreeReading::path_to(&self.base, id);
-        };
-        if id == overlay.visual_root_id {
-            return vec![self.visual_root(overlay)];
-        }
-        if id == overlay.free_space_node.id {
-            return vec![self.visual_root(overlay), overlay.free_space_node.clone()];
-        }
-        if self.base.node_by_id(id).is_none() {
-            return vec![self.visual_root(overlay)];
-        }
-        let mut path = vec![self.visual_root(overlay)];
-        path.extend(DiskMapTreeReading::path_to(&self.base, id));
-        path
-    }
 }
 
-/// The tree and root a disk map draws, and the layout-ID part that changes
-/// with the free-space overlay.
-#[derive(Clone, Debug)]
-pub struct DiskMapVisualizationInput {
-    pub root_node: FileNodeRecord,
-    pub tree_store: DiskMapTreeStore,
-    pub tree_content_id: u64,
-    pub layout_id_component: String,
-}
-
-/// Whether `node_id` is a free-space node.
+/// Whether the ID is that of space beside a volume's contents, which has no
+/// item that can be opened or selected.
 #[must_use]
-pub fn is_free_space_node_id(node_id: Option<&str>) -> bool {
-    node_id.is_some_and(|id| id.ends_with(FREE_SPACE_SUFFIX))
+pub fn is_capacity_node_id(id: &str) -> bool {
+    id.ends_with(FREE_SPACE_SUFFIX) || id.ends_with(UNLISTED_SPACE_SUFFIX)
 }
 
-/// The disk-map input for `focus_node`: with free space when requested, the
-/// snapshot is a volume, the root is focused, there is free space, and the
-/// scan did not over-count the used space.
+/// Whether this is a volume's free space.
 #[must_use]
-pub fn visualization_input(
-    snapshot: &ScanSnapshot,
-    focus_node: &FileNodeRecord,
-    show_free_space: bool,
-) -> DiskMapVisualizationInput {
-    let free_space = snapshot
-        .volume_capacity
-        .map(|capacity| capacity.available_capacity);
-    let enabled = show_free_space
-        && snapshot.target.kind == ScanTargetKind::Volume
-        && focus_node.id == snapshot.root().id
-        && free_space.is_some_and(|bytes| bytes > 0)
-        && snapshot.overlapping_allocated_bytes().is_none();
-    let (true, Some(free_space)) = (enabled, free_space) else {
-        return DiskMapVisualizationInput {
-            root_node: focus_node.clone(),
-            tree_store: DiskMapTreeStore::new(snapshot.tree_store.clone()),
-            tree_content_id: snapshot.tree_store.content_id(),
-            layout_id_component: DISABLED_LAYOUT_COMPONENT.to_owned(),
-        };
-    };
-    let tree_store = DiskMapTreeStore::with_free_space(
-        snapshot.tree_store.clone(),
-        free_space,
-        "Free Space".to_owned(),
-        snapshot
-            .volume_capacity
-            .and_then(|capacity| capacity.estimated_reclaimable_capacity()),
-    );
-    DiskMapVisualizationInput {
-        root_node: tree_store.root(),
-        tree_content_id: snapshot.tree_store.content_id(),
-        layout_id_component: format!("free-space:{free_space}"),
-        tree_store,
-    }
+pub fn is_free_space(node: &FileNodeRecord) -> bool {
+    node.is_synthetic && node.id.ends_with(FREE_SPACE_SUFFIX)
+}
+
+/// Whether this is space beside a volume's contents, which never counts as an item.
+#[must_use]
+pub fn is_capacity(node: &FileNodeRecord) -> bool {
+    node.is_synthetic && is_capacity_node_id(&node.id)
 }

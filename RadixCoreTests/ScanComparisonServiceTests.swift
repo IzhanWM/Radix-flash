@@ -20,6 +20,36 @@ struct ScanComparisonServiceTests {
         #expect(comparison.rows.map(\.relativePath) == ["\u{301}a"])
     }
 
+    /// Comparisons run on worker threads, whose stacks are small. So does preparing them for the
+    /// comparison window.
+    @Test
+    func testComparesFileInVeryDeepFolder() async throws {
+        func snapshot(size: Int64) -> ScanSnapshot {
+            let folderIDs = (0...500).map { "/root" + String(repeating: "/d", count: $0) }
+            var node = makeTestFileNode(id: folderIDs[500] + "/file", name: "file", size: size)
+            var childrenByID: [String: [FileNodeRecord]] = [:]
+            for id in folderIDs.reversed() {
+                childrenByID[id] = [node]
+                node = makeTestDirectoryNode(id: id, name: id == "/root" ? "root" : "d", children: [node])
+            }
+            return makeTestSnapshot(root: node, store: FileTreeStore(root: node, childrenByID: childrenByID))
+        }
+
+        let comparison = try await ScanComparisonService().compare(before: snapshot(size: 1), after: snapshot(size: 3))
+
+        #expect(comparison.rows.map(\.allocatedDelta) == [2])
+        #expect(comparison.changeTree.rootPaths == ["d"])
+
+        let output = try await ScanComparisonBrowserModel.process(
+            .init(
+                rows: comparison.rows, changeTree: comparison.changeTree, query: ScanComparisonRowQuery(searchText: "", sortOrder: []),
+                searchIndex: nil, projection: nil, isSortOnly: false
+            ))
+        let filePath = String(repeating: "d/", count: 500) + "file"
+        #expect(output.projection.node(withID: .path(filePath))?.allocatedDelta == 2)
+        #expect(output.projection.node(withID: .path("missing")) == nil)
+    }
+
     /// Listing a folder that was summarized before is not a storage change.
     @Test(arguments: ["folder", "\u{301}folder"], ["file", "\u{301}file"])
     func testExpandedFolderIsNotCountedTwice(folderName: String, fileName: String) async throws {
@@ -1107,16 +1137,11 @@ struct ScanComparisonServiceTests {
         let archivesURL = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: archivesURL) }
         var afterSnapshots = [after]
-        for version in [4, 5] {
-            let archiveURL = archivesURL.appending(path: "v\(version).radixscan")
-            let service = ScanArchiveService()
-            _ = try await service.export(
-                snapshot: after, to: archiveURL, options: ScanArchiveExportOptions(formatVersion: version)
-            )
-            let imported = try await service.importSnapshot(from: archiveURL).snapshot
-            #expect(imported.root.fileIdentity?.darwinIdentity == after.root.fileIdentity?.darwinIdentity)
-            afterSnapshots.append(imported)
-        }
+        let archiveURL = archivesURL.appending(path: "after.radixscan")
+        _ = try await ScanArchiveService().export(snapshot: after, to: archiveURL)
+        let imported = try await ScanArchiveService().importSnapshot(from: archiveURL).snapshot
+        #expect(imported.root.fileIdentity?.darwinIdentity == after.root.fileIdentity?.darwinIdentity)
+        afterSnapshots.append(imported)
         for after in afterSnapshots {
             for (earlier, later) in [(before, after), (after, before)] {
                 let comparison = try await ScanComparisonService().compare(before: earlier, after: later)

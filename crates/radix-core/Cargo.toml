@@ -12,7 +12,9 @@ publish.workspace = true
 caseless = "0.2.2"
 # Fast hashing for the node-id index (pure Rust, builds everywhere).
 foldhash = "0.2"
+hashbrown = { version = "0.16", default-features = false }
 icu_collator = "2.4.1"
+memchr = "2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.14.0"
 uuid = { version = "1.29.3", features = ["v4"] }

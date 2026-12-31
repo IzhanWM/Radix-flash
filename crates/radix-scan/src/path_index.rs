@@ -210,15 +210,14 @@ impl ScanPathIndex {
     ) -> Result<NodeIdIndex, Cancelled> {
         check()?;
         let mut indexed_items = 0usize;
-        let mut index =
-            NodeIdIndex::with_capacity_and_hasher(nodes.len(), foldhash::fast::RandomState::default());
+        let mut index = NodeIdIndex::with_capacity(nodes.len());
         let mut add = |scan_key: usize,
                        index: &mut NodeIdIndex,
                        check: &mut dyn FnMut() -> Result<(), Cancelled>|
          -> Result<(), Cancelled> {
             let offset = nodes.len() - scan_key - 1;
             let raw = u32::try_from(offset).expect("scan tree exceeds u32::MAX nodes");
-            index.insert(nodes[offset].id.clone(), NodeIndex::from_raw(raw));
+            index.insert(NodeIndex::from_raw(raw), nodes);
             indexed_items += 1;
             if indexed_items.is_multiple_of(256) {
                 check()?;

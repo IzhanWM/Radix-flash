@@ -17,12 +17,6 @@ struct RustScanEngineTests {
         return try #require(result)
     }
 
-    /// The same scan with its tree in Swift, as those that tests make.
-    private func inSwift(_ snapshot: ScanSnapshot) throws -> ScanSnapshot {
-        let tree = try snapshot.treeStore.materialized(cancellationCheck: {})
-        return snapshot.replacingTree(with: tree, warnings: snapshot.scanWarnings)
-    }
-
     private func summary(_ tree: FileTreeStore) -> [String] {
         tree.indexedNodeIndices().compactMap(tree.node(at:)).map { node in
             "\(node.id) \(node.allocatedSize) \(node.logicalSize) \(node.descendantFileCount) \(node.linkCount)"
@@ -73,90 +67,8 @@ struct RustScanEngineTests {
                 Issue.record("Unexpected outcome: \(outcome)")
                 return
             }
-            #expect(tree.rustTree != nil)
             let expected = try await self.snapshot(from: ScanEngine().scan(target: baseline.target, options: options))
             #expect(summary(tree) == summary(expected.treeStore))
-        }
-    }
-
-    /// Only Rust can rescan, so a tree it does not hold needs a full scan.
-    @Test
-    func testRescanOfATreeInSwiftReadsEverything() async throws {
-        try await withChangedScan { baseline, history in
-            let outcome = try await IncrementalRescan.outcome(
-                baseline: inSwift(baseline), options: ScanOptions(includeHiddenFiles: true), history: history,
-                relistingDirectoryPaths: [], filesOpenForWriting: nil, reportProgress: { _ in }
-            )
-            guard case .needsFullScan = outcome else {
-                Issue.record("Unexpected outcome: \(outcome)")
-                return
-            }
-        }
-    }
-
-    @Test
-    func testComparisonsMatch() async throws {
-        try await withChangedScan { before, _ in
-            let after = try await snapshot(from: ScanEngine().scan(
-                target: before.target, options: ScanOptions(includeHiddenFiles: true)
-            ))
-            let rust = try await ScanComparisonService().compare(before: before, after: after)
-            let swift = try await ScanComparisonService().compare(before: inSwift(before), after: inSwift(after))
-            #expect(swift.rows.map(\.kind) == [.added, .removed])
-            #expect(rust.rows == swift.rows)
-            #expect(rust.summary == swift.summary)
-            #expect(rust.changeTree == swift.changeTree)
-        }
-    }
-
-    /// Each engine must open what the other saved.
-    @Test
-    func testSavedScansMatch() async throws {
-        try await withChangedScan { baseline, _ in
-            let folder = try makeTemporaryDirectory()
-            defer { try? FileManager.default.removeItem(at: folder) }
-            // Swift reads whatever has its phases measured.
-            let swiftService = ScanArchiveService(importProfileReporter: { _, _ in })
-            let swiftBaseline = try inSwift(baseline)
-            for (name, snapshot) in [("Rust", baseline), ("Swift", swiftBaseline)] {
-                let url = folder.appending(path: "\(name).radixscan", directoryHint: .isDirectory)
-                _ = try await ScanArchiveService().export(
-                    snapshot: snapshot, to: url, options: .init(appVersion: "Tests")
-                )
-                let rust = try await ScanArchiveService().importSnapshot(from: url).snapshot
-                let swift = try await swiftService.importSnapshot(from: url).snapshot
-                #expect(rust.treeStore.rustTree != nil && swift.treeStore.rustTree == nil)
-                for imported in [rust, swift] {
-                    #expect(imported.id == baseline.id && imported.target.id == baseline.target.id)
-                    #expect(imported.scanOptions == baseline.scanOptions)
-                    #expect(summary(imported.treeStore) == summary(baseline.treeStore))
-                }
-                let preview = try await ScanArchiveService().previewSnapshot(from: url)
-                #expect(preview.nodeCount == baseline.treeStore.nodeCount)
-                #expect(preview.appVersion == "Tests")
-            }
-        }
-    }
-
-    @Test
-    func testCapacityEntriesMatch() async throws {
-        try await withChangedScan { baseline, _ in
-            let target = ScanTarget(
-                id: baseline.target.id, url: baseline.target.url, displayName: "Disk", kind: .volume
-            )
-            var stores = (rust: baseline.treeStore, swift: try inSwift(baseline).treeStore)
-            // Adds the entry, changes it and removes it again.
-            for used in [2_000_000_000, 3_000_000_000, 0] as [Int64] {
-                let capacity = VolumeCapacitySnapshot(totalCapacity: used, availableCapacity: 0)
-                func reconciled(_ store: FileTreeStore) -> FileTreeStore {
-                    VolumeCapacityAccounting.reconciledStore(
-                        store, target: target, capacity: capacity, hasActiveExclusions: false
-                    )
-                }
-                stores = (reconciled(stores.rust), reconciled(stores.swift))
-                #expect(stores.rust.rustTree != nil && stores.swift.rustTree == nil)
-                #expect(summary(stores.rust) == summary(stores.swift))
-            }
         }
     }
 
@@ -181,19 +93,17 @@ struct RustScanEngineTests {
                 preservingBehaviorOf: baseline.target,
                 materialization: .expandFully
             ))
-            #expect(expanded.treeStore.rustTree != nil)
             let identity = try #require(expanded.root.fileIdentity)
             #expect(expanded.expandedDirectories[folder.id]?.contains(identity) == true)
 
             let path = baseline.target.id + "/changed"
-            let rust = try #require(try baseline.replacingNode(
+            let updated = try #require(try baseline.replacingNode(
                 id: path, with: expanded.treeStore, cancellation: ParallelCancellation()
             ))
-            let swift = try #require(try inSwift(baseline).replacingNode(
-                id: path, with: inSwift(expanded).treeStore, cancellation: ParallelCancellation()
+            let expected = try await snapshot(from: ScanEngine().scan(
+                target: baseline.target, options: ScanOptions(includeHiddenFiles: true)
             ))
-            #expect(rust.treeStore.rustTree != nil && swift.treeStore.rustTree == nil)
-            #expect(summary(rust.treeStore) == summary(swift.treeStore))
+            #expect(summary(updated.treeStore) == summary(expected.treeStore))
             #expect(try baseline.replacingNode(
                 id: "/missing", with: expanded.treeStore, cancellation: ParallelCancellation()
             ) == nil)

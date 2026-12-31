@@ -168,14 +168,14 @@ pub(crate) fn read_tree(
     op.finish_profile(Phase::NodeMaterializationWork, started_at);
 
     let started_at = op.profile_start();
-    let mut index_by_id = NodeIdIndex::with_capacity_and_hasher(nodes.len(), Default::default());
+    let mut index_by_id = NodeIdIndex::with_capacity(nodes.len());
     let mut order = Vec::with_capacity(nodes.len());
     for (raw_index, node) in (0..).zip(&nodes) {
         if raw_index % 4_096 == 0 {
             op.check()?;
         }
         let index = NodeIndex::from_raw(raw_index);
-        if index_by_id.insert(node.id.clone(), index).is_some() {
+        if !index_by_id.insert(index, &nodes) {
             return Err(ScanArchiveError::Nodes(format!("duplicate node ID {}", node.id)));
         }
         order.push(index);

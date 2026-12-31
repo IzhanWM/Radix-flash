@@ -75,13 +75,6 @@ nonisolated enum FileIdentity: Hashable, Sendable {
         return false
     }
 
-    nonisolated var fileSystemDeviceID: UInt64? {
-        if case .fileSystem(let device, _, _, _) = self {
-            return device
-        }
-        return nil
-    }
-
     /// Supplementary metadata must not change identity equality or hashing.
     static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {

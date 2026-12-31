@@ -20,78 +20,6 @@ nonisolated struct ScanAggregateStats: Sendable {
     let directoryCount: Int
     let accessibleItemCount: Int
     let inaccessibleItemCount: Int
-
-    nonisolated struct Accumulator {
-        private var fileCount = 0
-        private var directoryCount = 0
-        private var accessibleItemCount = 0
-        private var inaccessibleItemCount = 0
-
-        @inline(__always)
-        mutating func include(_ node: FileNodeRecord, hasMaterializedChildren: Bool) {
-            include(
-                isDirectory: node.isDirectory,
-                isOpaqueDirectory: !hasMaterializedChildren && (node.isPackage || node.isAutoSummarized),
-                isRegularFile: !node.isSymbolicLink && !node.isSynthetic,
-                descendantFileCount: node.descendantFileCount,
-                isAccessible: node.isAccessible
-            )
-        }
-
-        /// Counts a node whose record has not been built yet.
-        @inline(__always)
-        mutating func include(
-            isDirectory: Bool,
-            isOpaqueDirectory: Bool,
-            isRegularFile: Bool,
-            descendantFileCount: Int,
-            isAccessible: Bool
-        ) {
-            if isDirectory {
-                directoryCount = ScanIntegerMath.addingClamped(directoryCount, 1)
-                if isOpaqueDirectory {
-                    fileCount = ScanIntegerMath.addingClamped(fileCount, descendantFileCount)
-                }
-            } else if isRegularFile {
-                fileCount = ScanIntegerMath.addingClamped(fileCount, 1)
-            }
-
-            if isAccessible {
-                accessibleItemCount = ScanIntegerMath.addingClamped(accessibleItemCount, 1)
-            } else {
-                inaccessibleItemCount = ScanIntegerMath.addingClamped(inaccessibleItemCount, 1)
-            }
-        }
-
-        mutating func replaceAccessibility(
-            from previousNode: FileNodeRecord,
-            to updatedNode: FileNodeRecord
-        ) {
-            guard previousNode.isAccessible != updatedNode.isAccessible else { return }
-            if updatedNode.isAccessible {
-                accessibleItemCount += 1
-                inaccessibleItemCount -= 1
-            } else {
-                accessibleItemCount -= 1
-                inaccessibleItemCount += 1
-            }
-        }
-
-        func stats(root: FileNodeRecord) -> ScanAggregateStats {
-            stats(totalAllocatedSize: root.allocatedSize, totalLogicalSize: root.logicalSize)
-        }
-
-        func stats(totalAllocatedSize: Int64, totalLogicalSize: Int64) -> ScanAggregateStats {
-            ScanAggregateStats(
-                totalAllocatedSize: totalAllocatedSize,
-                totalLogicalSize: totalLogicalSize,
-                fileCount: fileCount,
-                directoryCount: directoryCount,
-                accessibleItemCount: accessibleItemCount,
-                inaccessibleItemCount: inaccessibleItemCount
-            )
-        }
-    }
 }
 
 nonisolated struct VolumeCapacitySnapshot: Codable, Hashable, Sendable {
@@ -220,6 +148,7 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
     let treeReadStartedAt: Date
     let finishedAt: Date?
     let scanWarnings: [ScanWarning]
+    private let warningIndex: ScanWarningIndex
     let isComplete: Bool
     let scanOptions: ScanOptions?
     let volumeCapacity: VolumeCapacitySnapshot?
@@ -249,36 +178,13 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
         self.treeReadStartedAt = treeReadStartedAt ?? startedAt
         self.finishedAt = finishedAt
         self.scanWarnings = scanWarnings
+        warningIndex = ScanWarningIndex(scanWarnings)
         self.isComplete = isComplete
         self.scanOptions = scanOptions
         self.volumeCapacity = volumeCapacity
         self.source = source
         self.incrementalCheckpoint = source.allowsFileMutation ? incrementalCheckpoint : nil
         self.expandedDirectories = baseline?.expandedDirectories(in: treeStore) ?? [:]
-    }
-
-    /// Each expansion freezes the identities of the directories it opened.
-    /// Keep their ancestors traversable so the expanded contents remain reachable.
-    func expandedDirectoryMatcher() -> (@Sendable (String, FileIdentity?) -> Bool)? {
-        guard !expandedDirectories.isEmpty else { return nil }
-        var memberships: [FileTreeNodeIndex: Set<FileIdentity>] = [:]
-        var ancestorIDs: Set<String> = []
-        for (id, members) in expandedDirectories {
-            guard let index = treeStore.nodeIndex(id: id) else { continue }
-            memberships[index] = members
-            ancestorIDs.formUnion(treeStore.path(to: id).map(\.id))
-        }
-        return { [memberships, ancestorIDs] id, identity in
-            guard let identity, wasMaterializedDirectory(id: id, identity: identity) else { return false }
-            if ancestorIDs.contains(id) { return true }
-            var cursor = treeStore.nodeIndex(id: id)
-            while let index = cursor {
-                if let members = memberships[index], let match = members.firstIndex(of: identity),
-                   !members[match].hasConflictingTrashEvidence(with: identity) { return true }
-                cursor = treeStore.parentIndex(of: index)
-            }
-            return false
-        }
     }
 
     private func expandedDirectories(in tree: FileTreeStore) -> [String: Set<FileIdentity>] {
@@ -310,6 +216,11 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
 
     nonisolated var browserSource: ScanBrowserSource {
         ScanBrowserSource(snapshot: self)
+    }
+
+    /// The warnings about the nodes and about anything below them.
+    nonisolated func warnings(inside nodes: [FileNodeRecord]) -> [ScanWarning] {
+        warningIndex.warnings(inside: nodes)
     }
 
     nonisolated var aggregateStats: ScanAggregateStats {
@@ -379,15 +290,11 @@ nonisolated struct ScanSnapshot: Identifiable, Sendable {
         let updatedStore: FileTreeStore
         if targetID == treeStore.rootID {
             updatedStore = replacement
-        } else if let tree = treeStore.rustTree, let contents = replacement.rustTree {
-            guard let updated = try tree.replacingNode(
-                id: targetID, with: contents, cancellationCheck: cancellation.check
-            ) else { return nil }
-            updatedStore = try FileTreeStore(rustTree: updated)
         } else {
-            let tree = try treeStore.materialized(cancellationCheck: cancellation.check)
-            guard let index = tree.nodeIndex(id: targetID) else { return nil }
-            updatedStore = try tree.applying([index: .subtree(replacement)], cancellation: cancellation)
+            guard let updated = try treeStore.replacingNode(
+                id: targetID, with: replacement, cancellationCheck: cancellation.check
+            ) else { return nil }
+            updatedStore = updated
         }
         return replacingTree(
             with: updatedStore,

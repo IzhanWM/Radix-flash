@@ -1,21 +1,17 @@
 //! Port of `DiscardPileVisualizationOverlayTests.swift`. Where Swift goes
 //! through a chart model (`model.discardPileOverlay`), these tests lay out
-//! the segments directly and use the overlay cache the models use.
+//! the segments directly.
 
 mod common;
 
 use std::collections::HashSet;
 
-use common::{DISTANT_PAST, make_store, make_test_directory_node, make_test_file_node, never};
+use common::{make_store, make_test_directory_node, make_test_file_node, never};
 use radix_charts::geometry::Size;
-use radix_charts::overlay::{
-    DiscardPileVisualizationOverlay, DiscardPileVisualizationOverlayCache,
-    DiscardPileVisualizationOverlayRole as Role, DiscardPileVisualizationPresentation,
-};
+use radix_charts::overlay::{DiscardPileVisualizationOverlay, DiscardPileVisualizationOverlayRole as Role};
 use radix_charts::source::DiskMapTreeStore;
 use radix_charts::{sunburst, treemap};
 use radix_core::record::FileNodeRecord;
-use radix_core::snapshot::{ScanSnapshot, ScanTarget, SnapshotSpec};
 use radix_core::store::FileTreeStore;
 
 fn ids(values: &[&str]) -> HashSet<String> {
@@ -51,6 +47,23 @@ fn fixture() -> Fixture {
     }
 }
 
+/// The mark the app shows for a node (Swift `role(for:)`).
+fn role(overlay: &DiscardPileVisualizationOverlay, id: &str) -> Option<Role> {
+    [
+        (&overlay.moving_to_trash_root_node_ids, Role::MovingToTrashRoot),
+        (&overlay.moving_to_trash_node_ids, Role::MovingToTrashDescendant),
+        (&overlay.queued_root_node_ids, Role::QueuedRoot),
+        (&overlay.queued_node_ids, Role::QueuedDescendant),
+        (
+            &overlay.containing_moving_to_trash_node_ids,
+            Role::ContainsMovingToTrashItem,
+        ),
+        (&overlay.containing_queued_node_ids, Role::ContainsQueuedItem),
+    ]
+    .into_iter()
+    .find_map(|(ids, role)| ids.contains(id).then_some(role))
+}
+
 fn overlay(
     store: &FileTreeStore,
     rendered: &[&str],
@@ -80,12 +93,9 @@ fn queued_root_and_rendered_descendants_remain_actionable() {
     assert_eq!(o.queued_node_ids, ids(&[&f.folder.id, &f.child.id]));
     assert_eq!(o.queued_root_node_ids, ids(&[&f.folder.id]));
     assert!(o.containing_queued_node_ids.is_empty());
-    assert_eq!(o.role(Some(&f.folder.id)), Some(Role::QueuedRoot));
-    assert_eq!(o.role(Some(&f.child.id)), Some(Role::QueuedDescendant));
-    assert_eq!(o.role(Some(&f.sibling.id)), None);
-    for id in [&f.folder.id, &f.child.id, &f.sibling.id] {
-        assert!(o.allows_chart_node_action(Some(id)));
-    }
+    assert_eq!(role(&o, &f.folder.id), Some(Role::QueuedRoot));
+    assert_eq!(role(&o, &f.child.id), Some(Role::QueuedDescendant));
+    assert_eq!(role(&o, &f.sibling.id), None);
 }
 
 #[test]
@@ -100,8 +110,8 @@ fn unrendered_queued_item_marks_only_its_nearest_rendered_ancestor() {
     );
     assert!(o.queued_node_ids.is_empty());
     assert_eq!(o.containing_queued_node_ids, ids(&[&f.folder.id]));
-    assert_eq!(o.role(Some(&f.folder.id)), Some(Role::ContainsQueuedItem));
-    assert_eq!(o.role(Some(&f.root.id)), None);
+    assert_eq!(role(&o, &f.folder.id), Some(Role::ContainsQueuedItem));
+    assert_eq!(role(&o, &f.root.id), None);
 }
 
 #[test]
@@ -115,9 +125,9 @@ fn topmost_rendered_descendants_become_visual_roots_when_queued_root_is_not_rend
         &[],
     );
     assert_eq!(o.queued_root_node_ids, ids(&[&f.folder.id, &f.sibling.id]));
-    assert_eq!(o.role(Some(&f.folder.id)), Some(Role::QueuedRoot));
-    assert_eq!(o.role(Some(&f.child.id)), Some(Role::QueuedDescendant));
-    assert_eq!(o.role(Some(&f.sibling.id)), Some(Role::QueuedRoot));
+    assert_eq!(role(&o, &f.folder.id), Some(Role::QueuedRoot));
+    assert_eq!(role(&o, &f.child.id), Some(Role::QueuedDescendant));
+    assert_eq!(role(&o, &f.sibling.id), Some(Role::QueuedRoot));
 }
 
 struct AggregateFixture {
@@ -156,15 +166,16 @@ fn root_level_sunburst_aggregate_marks_queued_grouped_item() {
         .iter()
         .find(|segment| segment.is_aggregate)
         .expect("an aggregate segment");
-    let o = DiscardPileVisualizationOverlayCache::default().overlay(
-        &segments,
-        1,
+    let rendered: HashSet<String> = segments.iter().filter_map(|s| s.node_id.clone()).collect();
+    let o = DiscardPileVisualizationOverlay::new(
+        &rendered,
+        &ids(&[&aggregate.container_node_id]),
         &ids(&[&f.tiny.id]),
         &ids(&[]),
         &f.tree,
     );
     assert_eq!(
-        o.role_with_aggregate(aggregate.node_id.as_deref(), Some(&aggregate.container_node_id)),
+        o.aggregate_roles().get(&aggregate.container_node_id).copied(),
         Some(Role::ContainsQueuedItem)
     );
 }
@@ -185,15 +196,16 @@ fn root_level_treemap_aggregate_marks_queued_grouped_item() {
         .iter()
         .find(|segment| segment.is_aggregate)
         .expect("an aggregate segment");
-    let o = DiscardPileVisualizationOverlayCache::default().overlay(
-        &segments,
-        1,
+    let rendered: HashSet<String> = segments.iter().filter_map(|s| s.node_id.clone()).collect();
+    let o = DiscardPileVisualizationOverlay::new(
+        &rendered,
+        &ids(&[&aggregate.container_node_id]),
         &ids(&[&f.tiny.id]),
         &ids(&[]),
         &f.tree,
     );
     assert_eq!(
-        o.role_with_aggregate(aggregate.node_id.as_deref(), Some(&aggregate.container_node_id)),
+        o.aggregate_roles().get(&aggregate.container_node_id).copied(),
         Some(Role::ContainsQueuedItem)
     );
 }
@@ -205,11 +217,11 @@ fn aggregate_inside_rendered_member_is_marked_as_descendant() {
     let queued = overlay(&f.store, &rendered, &[&f.folder.id], &[&f.folder.id], &[]);
     let moving = overlay(&f.store, &rendered, &[&f.folder.id], &[], &[&f.folder.id]);
     assert_eq!(
-        queued.role_with_aggregate(None, Some(&f.folder.id)),
+        queued.aggregate_roles().get(&f.folder.id).copied(),
         Some(Role::QueuedDescendant)
     );
     assert_eq!(
-        moving.role_with_aggregate(None, Some(&f.folder.id)),
+        moving.aggregate_roles().get(&f.folder.id).copied(),
         Some(Role::MovingToTrashDescendant)
     );
 }
@@ -224,9 +236,9 @@ fn aggregate_under_queued_layout_root_is_marked_like_its_siblings() {
         &[&f.root.id],
         &[],
     );
-    assert_eq!(o.role(Some(&f.sibling.id)), Some(Role::QueuedRoot));
+    assert_eq!(role(&o, &f.sibling.id), Some(Role::QueuedRoot));
     assert_eq!(
-        o.role_with_aggregate(None, Some(&f.root.id)),
+        o.aggregate_roles().get(&f.root.id).copied(),
         Some(Role::QueuedRoot)
     );
 }
@@ -242,7 +254,7 @@ fn queued_items_outside_rendered_subtree_produce_no_marks() {
 fn queued_ancestor_takes_precedence_over_contained_indicator() {
     let f = fixture();
     let o = overlay(&f.store, &[&f.folder.id], &[], &[&f.folder.id, &f.child.id], &[]);
-    assert_eq!(o.role(Some(&f.folder.id)), Some(Role::QueuedRoot));
+    assert_eq!(role(&o, &f.folder.id), Some(Role::QueuedRoot));
     assert!(o.containing_queued_node_ids.is_empty());
 }
 
@@ -256,19 +268,9 @@ fn moving_to_trash_state_remains_distinct_from_discard_pile_state() {
         &[&f.sibling.id],
         &[&f.folder.id],
     );
-    assert_eq!(o.role(Some(&f.folder.id)), Some(Role::MovingToTrashRoot));
-    assert_eq!(o.role(Some(&f.child.id)), Some(Role::MovingToTrashDescendant));
-    assert_eq!(o.role(Some(&f.sibling.id)), Some(Role::QueuedRoot));
-    assert_eq!(
-        o.role(Some(&f.folder.id)).map(Role::status_text),
-        Some("Moving to Trash")
-    );
-    assert_eq!(
-        o.role(Some(&f.sibling.id)).map(Role::status_text),
-        Some("In Discard Pile")
-    );
-    assert!(o.is_moving_to_trash(Some(&f.child.id)));
-    assert!(!o.allows_chart_node_action(Some(&f.child.id)));
+    assert_eq!(role(&o, &f.folder.id), Some(Role::MovingToTrashRoot));
+    assert_eq!(role(&o, &f.child.id), Some(Role::MovingToTrashDescendant));
+    assert_eq!(role(&o, &f.sibling.id), Some(Role::QueuedRoot));
 }
 
 #[test]
@@ -283,7 +285,7 @@ fn mixed_memberships_resolve_at_different_ancestor_depths() {
     );
     assert_eq!(o.queued_node_ids, ids(&[&f.child.id]));
     assert_eq!(o.moving_to_trash_node_ids, ids(&[&f.folder.id, &f.child.id]));
-    assert_eq!(o.role(Some(&f.child.id)), Some(Role::MovingToTrashDescendant));
+    assert_eq!(role(&o, &f.child.id), Some(Role::MovingToTrashDescendant));
 
     let reversed = overlay(
         &f.store,
@@ -294,7 +296,7 @@ fn mixed_memberships_resolve_at_different_ancestor_depths() {
     );
     assert_eq!(reversed.queued_node_ids, ids(&[&f.folder.id, &f.child.id]));
     assert_eq!(reversed.moving_to_trash_node_ids, ids(&[&f.child.id]));
-    assert_eq!(reversed.role(Some(&f.child.id)), Some(Role::MovingToTrashRoot));
+    assert_eq!(role(&reversed, &f.child.id), Some(Role::MovingToTrashRoot));
 }
 
 #[test]
@@ -309,56 +311,5 @@ fn unrendered_moving_item_marks_nearest_rendered_container() {
     );
     assert!(o.moving_to_trash_node_ids.is_empty());
     assert_eq!(o.containing_moving_to_trash_node_ids, ids(&[&f.folder.id]));
-    assert_eq!(o.role(Some(&f.folder.id)), Some(Role::ContainsMovingToTrashItem));
-}
-
-#[test]
-fn marks_track_queue_and_trash_changes_on_the_same_layout() {
-    let f = fixture();
-    let target = ScanTarget::from_path(&f.root.path, None, None);
-    let snapshot = ScanSnapshot::new(SnapshotSpec::new(
-        target,
-        f.store.clone(),
-        DISTANT_PAST,
-        Some(DISTANT_PAST),
-        Vec::new(),
-        true,
-    ));
-    let presentation = |queued: &[&str], moving: &[&str], depth: usize| {
-        DiscardPileVisualizationPresentation::new(&snapshot, &f.root, false, depth, ids(queued), ids(moving))
-    };
-    let initial = presentation(&[], &[], 2);
-    let tree = &initial.visualization_input.tree_store;
-    let segments = sunburst::segments(
-        tree,
-        &initial.visualization_input.root_node.id,
-        2,
-        sunburst::DEFAULT_MINIMUM_ANGLE,
-        never,
-    )
-    .unwrap();
-    let mut cache = DiscardPileVisualizationOverlayCache::default();
-    let cases = [
-        (
-            presentation(&[&f.folder.id], &[], 2),
-            Some(Role::QueuedDescendant),
-        ),
-        (presentation(&[], &[], 2), None),
-        (
-            presentation(&[], &[&f.folder.id], 2),
-            Some(Role::MovingToTrashDescendant),
-        ),
-    ];
-    for (state, expected) in cases {
-        assert_eq!(state.layout_id, initial.layout_id);
-        let o = cache.overlay(
-            &segments,
-            1,
-            &state.discard_pile_root_node_ids,
-            &state.moving_to_trash_root_node_ids,
-            &state.visualization_input.tree_store,
-        );
-        assert_eq!(o.role(Some(&f.child.id)), expected);
-    }
-    assert_ne!(presentation(&[], &[], 3).layout_id, initial.layout_id);
+    assert_eq!(role(&o, &f.folder.id), Some(Role::ContainsMovingToTrashItem));
 }

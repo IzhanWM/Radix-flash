@@ -12,9 +12,13 @@ nonisolated enum IncrementalRescan {
         case needsFullScan(IncrementalRescanFallbackReason, diagnostic: String? = nil)
     }
 
-    enum Progress: Sendable {
-        case reading(path: String, completed: Int, total: Int)
-        case updatingTree(readFolderCount: Int)
+    struct Progress: Decodable, Sendable {
+        let path: String
+        let filesRead: Int
+        let foldersRead: Int
+        /// Updating the tree of a whole disk takes about as long as reading its changed folders.
+        let fraction: Double
+        let isUpdatingTree: Bool
     }
 
     /// Reads the folders that changed since the scan. `filesOpenForWriting` is only
@@ -27,9 +31,6 @@ nonisolated enum IncrementalRescan {
         filesOpenForWriting: OpenFileProvider?,
         reportProgress: @escaping @Sendable (Progress) -> Void
     ) async throws -> Outcome {
-        guard let tree = baseline.treeStore.rustTree else {
-            return .needsFullScan(.changedSubtreeUnavailable, diagnostic: "Rust does not hold the scan.")
-        }
         let cancellation = ParallelCancellation()
         let openFiles = try await withTaskCancellationHandler {
             try history.isUnread ? [] : filesOpenForWriting?(cancellation) ?? []
@@ -49,7 +50,7 @@ nonisolated enum IncrementalRescan {
             filesOpenForWriting: Array(openFiles)
         )
         let outcome = try await RustScanEngine.loaded().rescan(
-            baseline, tree: tree, options: options, update: .init(changes: changes), reportProgress: reportProgress
+            baseline, options: options, update: .init(changes: changes), reportProgress: reportProgress
         )
         return outcome ?? .needsFullScan(.changedSubtreeUnavailable)
     }
@@ -58,7 +59,6 @@ nonisolated enum IncrementalRescan {
     /// when there is no such folder.
     static func outcome(
         baseline: ScanSnapshot,
-        tree: RustTree,
         options: ScanOptions,
         replacingFolderAt path: String,
         with contents: RustTree,
@@ -66,7 +66,7 @@ nonisolated enum IncrementalRescan {
     ) async throws -> Outcome? {
         let folder = RustMessage.Update.Folder(path: path, warnings: warnings.map(RustMessage.Warning.init))
         return try await RustScanEngine.loaded().rescan(
-            baseline, tree: tree, contents: contents, options: options, update: .init(folder: folder)
+            baseline, contents: contents, options: options, update: .init(folder: folder)
         )
     }
 }

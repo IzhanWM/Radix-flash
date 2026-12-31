@@ -1,4 +1,4 @@
-//! Port of `TreemapLayout`, `TreemapRenderer` and `TreemapHitTestIndex`.
+//! Port of `TreemapLayout`.
 //!
 //! A squarified treemap: children are sorted by size and laid out in rows
 //! that keep tiles close to square. Directories big enough get a header and
@@ -13,10 +13,10 @@ use radix_core::collation::localized_standard_compare;
 use radix_core::labels::display_name;
 use radix_core::{FileNodeRecord, sort};
 
-use crate::color::{ColorBranch, ColorBranchContext, ColorRole, ColorToken};
-use crate::geometry::{Point, Rect, Size};
+use crate::color::{ColorBranch, ColorBranchContext, ColorToken};
+use crate::geometry::{Rect, Size};
 use crate::grouping;
-use crate::source::DiskMapTreeReading;
+use crate::source::{DiskMapTreeReading, is_capacity};
 
 const CONTAINER_INSET: f64 = 2.0;
 const CONTAINER_HEADER_HEIGHT: f64 = 18.0;
@@ -105,18 +105,13 @@ pub fn segments(
     let visible = if root_children.is_empty() {
         vec![root.clone()]
     } else {
-        root_children.clone()
+        root_children
     };
     let bounds = Rect::from_size(size);
     let minimum_tile_area = minimum_tile_area.max(1.0);
     let entries = grouped_children(visible, &root.id, bounds, minimum_tile_area, check)?;
-    let branches = ColorBranchContext::new(
-        tree,
-        &root.id,
-        &root_children,
-        entries.iter().filter_map(|entry| entry.node_id.as_deref()),
-        check,
-    )?;
+    let branches =
+        ColorBranchContext::new(entries.iter().filter_map(|entry| entry.node_id.as_deref()), check)?;
     let mut layout = Layout {
         tree,
         size,
@@ -186,15 +181,14 @@ impl<T: DiskMapTreeReading> Layout<'_, T> {
                 label: entry.label.clone(),
                 rect: normalized(tile.rect, self.size),
                 depth,
-                color_token: ColorToken::new(
-                    branch.id.clone(),
-                    entry.color_id.clone(),
-                    branch.index,
+                color_token: ColorToken {
+                    branch_id: branch.id.clone(),
+                    local_id: entry.color_id.clone(),
+                    branch_index: branch.index,
                     sibling_index,
                     sibling_count,
                     depth,
-                    ColorRole::new(entry.node_id.as_deref(), entry.is_aggregate),
-                ),
+                },
                 total_size: entry.total_size,
                 is_aggregate: entry.is_aggregate,
                 grouped_item_count: entry.grouped_item_count,
@@ -237,6 +231,7 @@ fn grouped_children(
     let available_area = (bounds.width * bounds.height).max(1.0);
     let (visible, grouped) = grouping::group(children, check, |child| {
         available_area * (weight(child.allocated_size) / f64::max(total_weight, 1.0)) < minimum_tile_area
+            && !is_capacity(child)
     })?;
     let mut entries: Vec<Entry> = visible.into_iter().map(Entry::from_node).collect();
     if let Some(grouped) = grouped {
@@ -394,131 +389,4 @@ fn normalized(rect: Rect, size: Size) -> Rect {
         rect.width / size.width,
         rect.height / size.height,
     )
-}
-
-const DISPLAY_INSET: f64 = 0.75;
-
-/// The segment's rectangle in `content_frame` points.
-#[must_use]
-pub fn rect_in(segment: &TreemapSegment, content_frame: Rect) -> Rect {
-    Rect::new(
-        content_frame.min_x() + segment.rect.min_x() * content_frame.width,
-        content_frame.min_y() + segment.rect.min_y() * content_frame.height,
-        segment.rect.width * content_frame.width,
-        segment.rect.height * content_frame.height,
-    )
-}
-
-fn display_inset(rect: Rect) -> Rect {
-    let inset = DISPLAY_INSET.min(rect.width.min(rect.height) * 0.12);
-    rect.inset_by(inset, inset)
-}
-
-/// The drawn rectangle (slightly inset so neighbours separate).
-#[must_use]
-pub fn display_rect(segment: &TreemapSegment, content_frame: Rect) -> Rect {
-    display_inset(rect_in(segment, content_frame))
-}
-
-/// The clickable area: the header strip for containers, the tile otherwise.
-#[must_use]
-pub fn navigation_rect(segment: &TreemapSegment, content_frame: Rect) -> Rect {
-    let rect = rect_in(segment, content_frame);
-    if !segment.shows_container_header {
-        return display_inset(rect);
-    }
-    let header = (CONTAINER_INSET + CONTAINER_HEADER_HEIGHT).min(rect.height);
-    display_inset(Rect::new(rect.x, rect.y, rect.width, header))
-}
-
-/// The stroke rectangle for `line_width`, if the tile is wide enough.
-#[must_use]
-pub fn stroke_rect(segment: &TreemapSegment, content_frame: Rect, line_width: f64) -> Option<Rect> {
-    let display = display_rect(segment, content_frame);
-    let line_width = line_width.max(0.0);
-    (display.width.min(display.height) >= line_width)
-        .then(|| display.inset_by(line_width / 2.0, line_width / 2.0))
-}
-
-const HIT_COLUMNS: usize = 32;
-const HIT_ROWS: usize = 24;
-
-/// A 32×24 bucket grid for hit-testing; deeper (later) segments win.
-#[derive(Clone, Debug)]
-pub struct TreemapHitTestIndex {
-    segments: Vec<TreemapSegment>,
-    buckets: Vec<Vec<usize>>,
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn bucket_range(minimum: f64, maximum: f64, count: usize) -> std::ops::RangeInclusive<usize> {
-    let clamp = |value: f64| ((value * count as f64).floor() as i64).clamp(0, count as i64 - 1) as usize;
-    let lower = clamp(minimum);
-    let upper = clamp((maximum - f64::EPSILON).max(minimum));
-    lower..=lower.max(upper)
-}
-
-impl TreemapHitTestIndex {
-    /// Indexes `segments`.
-    ///
-    /// # Errors
-    /// Returns [`Cancelled`] when `check` does.
-    pub fn new(
-        segments: Vec<TreemapSegment>,
-        mut check: impl FnMut() -> Result<(), Cancelled>,
-    ) -> Result<Self, Cancelled> {
-        check()?;
-        let mut buckets = vec![Vec::new(); HIT_COLUMNS * HIT_ROWS];
-        for (index, segment) in segments.iter().enumerate() {
-            if index.is_multiple_of(256) {
-                check()?;
-            }
-            for row in bucket_range(segment.rect.min_y(), segment.rect.max_y(), HIT_ROWS) {
-                for column in bucket_range(segment.rect.min_x(), segment.rect.max_x(), HIT_COLUMNS) {
-                    buckets[row * HIT_COLUMNS + column].push(index);
-                }
-            }
-        }
-        for bucket in &mut buckets {
-            check()?;
-            bucket.sort_by(|&lhs, &rhs| segments[rhs].depth.cmp(&segments[lhs].depth).then(rhs.cmp(&lhs)));
-        }
-        Ok(Self { segments, buckets })
-    }
-
-    /// The indexed segments.
-    #[must_use]
-    pub fn segments(&self) -> &[TreemapSegment] {
-        &self.segments
-    }
-
-    /// The segment drawn at `point` in a chart of `size` points.
-    #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    pub fn segment_at(&self, point: Point, size: Size) -> Option<&TreemapSegment> {
-        if size.width <= 0.0 || size.height <= 0.0 {
-            return None;
-        }
-        let unit = Point::new(point.x / size.width, point.y / size.height);
-        if !(0.0..=1.0).contains(&unit.x) || !(0.0..=1.0).contains(&unit.y) {
-            return None;
-        }
-        let column = ((unit.x * HIT_COLUMNS as f64) as usize).min(HIT_COLUMNS - 1);
-        let row = ((unit.y * HIT_ROWS as f64) as usize).min(HIT_ROWS - 1);
-        self.buckets[row * HIT_COLUMNS + column]
-            .iter()
-            .map(|&index| &self.segments[index])
-            .find(|segment| {
-                segment.rect.contains_inclusively(unit)
-                    && display_rect(segment, Rect::from_size(size)).contains(point)
-            })
-    }
 }

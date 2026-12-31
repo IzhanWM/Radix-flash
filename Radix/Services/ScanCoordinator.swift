@@ -858,34 +858,9 @@ final class ScanCoordinator: ObservableObject {
         replacement: ScanSnapshot
     ) throws -> Bool {
         guard replacement.root.id == nodeID else { return false }
-        var pending = [nodeID]
-        var visitedCount = 0
-        while let id = pending.popLast() {
-            try Task.checkCancellation()
-            // File identity equality ignores evidence used to verify Trash actions.
-            guard let oldNode = baseline.treeStore.node(id: id),
-                  let newNode = replacement.treeStore.node(id: id) else { return false }
-            let oldChildren = baseline.treeStore.childIDs(of: id)
-            let newChildren = replacement.treeStore.childIDs(of: id)
-            // Space shared with other folders is only assigned in the whole tree, which can
-            // also change the order. The total of a folder depends on it, too.
-            let comparableNode = newChildren.isEmpty
-                ? oldNode.replacingAllocatedSize(newNode.allocatedSize)
-                : oldNode.replacingAllocatedSize(
-                    newNode.allocatedSize,
-                    unduplicated: newNode.unduplicatedAllocatedSize, data: newNode.dataAllocatedSize)
-            guard comparableNode == newNode,
-                  // The size of a package depends on which of its files share space.
-                  baseline.treeStore.summarizedAllocations[id] == replacement.treeStore.summarizedAllocations[id],
-                  oldNode.fileIdentity?.birthTime == newNode.fileIdentity?.birthTime,
-                  oldNode.fileIdentity?.trashResourceIdentifier == newNode.fileIdentity?.trashResourceIdentifier else {
-                return false
-            }
-            guard oldChildren == newChildren || Set(oldChildren) == Set(newChildren) else { return false }
-            pending.append(contentsOf: newChildren)
-            visitedCount += 1
-        }
-        guard visitedCount == replacement.treeStore.nodeCount else { return false }
+        guard try baseline.treeStore.hasUnchangedFolder(
+            replacement.treeStore, cancellationCheck: Task.checkCancellation
+        ) else { return false }
 
         func warningKey(_ warning: ScanWarning) -> String {
             [warning.path, warning.category.rawValue, warning.message].joined(separator: "\u{0}")

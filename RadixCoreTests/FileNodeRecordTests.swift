@@ -182,4 +182,140 @@ struct FileNodeRecordTests {
         #expect(inaccessibleClone.secondaryStatusText != inaccessibleClone.sharedStorageStatusText)
         #expect(inaccessibleClone.sharedStorageDescription != nil)
     }
+
+    @Test
+    func testOnlyURLsThatDifferFromTheDerivedOneAreStored() {
+        let names = ["file.txt", "a b", "50% #1?;x", "%41", ".hidden", "...", "a:b", "caf\u{E9}", "cafe\u{301}", "\u{212B}", "\u{1F389}\n"]
+        for parent in ["/", "/tmp/folder", "/tmp/caf\u{E9}"] {
+            let parentURL = URL(filePath: parent, directoryHint: .isDirectory)
+            for name in names {
+                for isDirectory in [true, false] {
+                    let hint: URL.DirectoryHint = isDirectory ? .isDirectory : .notDirectory
+                    let url = parentURL.appending(path: name, directoryHint: hint)
+                    let explicit = FileNodeRecord.explicitURL(url, id: url.path, isDirectory: isDirectory)
+                    let node = makeNode(id: url.path, url: explicit, isDirectory: isDirectory)
+                    #expect(node.url == url)
+                    #expect(node.url.absoluteString == url.absoluteString)
+                    #expect(node.url.path.utf8.elementsEqual(url.path.utf8))
+                }
+            }
+        }
+
+        let file = URL(filePath: "/tmp/folder/file.txt", directoryHint: .notDirectory)
+        #expect(FileNodeRecord.explicitURL(file, id: file.path, isDirectory: false) == nil)
+        let root = URL(filePath: "/", directoryHint: .isDirectory)
+        #expect(FileNodeRecord.explicitURL(root, id: root.path, isDirectory: true) == nil)
+
+        // A link to a folder can come from Foundation with a trailing slash.
+        let link = URL(filePath: "/tmp/link", directoryHint: .isDirectory)
+        #expect(FileNodeRecord.explicitURL(link, id: link.path, isDirectory: false) == link)
+        let withoutHint = URL(filePath: "/tmp/caf\u{E9}", directoryHint: .notDirectory)
+        #expect(FileNodeRecord.explicitURL(withoutHint, id: withoutHint.path, isDirectory: true) == withoutHint)
+    }
+
+    @Test
+    func testScannedNodesHaveNoStoredURLAndTheURLOfTheirParentPlusName() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "100% caf\u{E9}", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["plain.txt", "a#b?.txt", "e\u{301}.txt"] {
+            try Data([1]).write(to: folder.appending(path: name, directoryHint: .notDirectory))
+        }
+        try FileManager.default.createSymbolicLink(
+            at: root.appending(path: "link", directoryHint: .notDirectory), withDestinationURL: folder
+        )
+
+        var snapshot: ScanSnapshot?
+        for try await event in ScanEngine().scan(target: ScanTarget(url: root), options: ScanOptions()) {
+            if case .finished(let finished) = event { snapshot = finished }
+        }
+        let store = try #require(snapshot).treeStore
+        #expect(store.nodeCount == 6)
+        for index in store.indexedNodeIndices() {
+            let node = try #require(store.node(at: index))
+            #expect(node.url.path == node.id)
+            #expect(node.url.hasDirectoryPath == node.isDirectory || node.isSymbolicLink)
+            #expect(node.explicitURL == nil)
+            if let parent = store.parent(of: node.id) {
+                #expect(node.url.path == parent.url.appending(path: node.name).path)
+            }
+        }
+    }
+
+    @Test
+    func testPackedFieldsKeepTheirValues() {
+        let date = Date(timeIntervalSinceReferenceDate: 12.5)
+        let identities: [FileIdentity?] = [
+            nil,
+            FileIdentity(device: 16_777_234, inode: .max, birthTime: date),
+            FileIdentity(device: 0, inode: 0),
+            FileIdentity(device: UInt64(bitPattern: -5), inode: 7),
+            FileIdentity(device: 1 << 40, inode: 7, birthTime: date),
+            FileIdentity(device: 1, inode: 7, volumeToken: 9, birthTime: date),
+            FileIdentity(resourceIdentifier: Data([1, 2, 3]), birthTime: date),
+        ]
+        for identity in identities {
+            for lastModified in [nil, date, Date(timeIntervalSinceReferenceDate: 0)] {
+                for clone in [nil, CloneIdentity(device: 0, cloneID: 0), CloneIdentity(device: 3, cloneID: 4)] {
+                    for (linkCount, unduplicated, data) in [(1, 10, 10), (3, 10, 10), (1, 12, 5), (0, 10, 0)] {
+                        let node = FileNodeRecord(
+                            id: "/a", url: nil, name: "a", isDirectory: false, isSymbolicLink: false,
+                            allocatedSize: 10, unduplicatedAllocatedSize: Int64(unduplicated), dataAllocatedSize: Int64(data),
+                            logicalSize: 8, descendantFileCount: 1, lastModified: lastModified,
+                            fileIdentity: identity, linkCount: UInt64(linkCount), cloneIdentity: clone,
+                            isPackage: false, isAccessible: true, isSelfAccessible: false,
+                            isSynthetic: false, isAutoSummarized: false
+                        )
+                        #expect(node.lastModified == lastModified)
+                        #expect(node.fileIdentity == identity)
+                        #expect(node.fileIdentity?.birthTime == identity?.birthTime)
+                        #expect(node.fileIdentity?.darwinIdentity == identity?.darwinIdentity)
+                        #expect(node.cloneIdentity == clone)
+                        #expect(node.linkCount == UInt64(linkCount))
+
+                        let resized = node.replacingAllocatedSize(0)
+                        #expect(resized.allocatedSize == 0)
+                        #expect(resized.unduplicatedAllocatedSize == Int64(unduplicated))
+                        #expect(resized.dataAllocatedSize == Int64(data))
+                        #expect(resized.fileIdentity == identity && resized.cloneIdentity == clone)
+                        #expect(resized != node)
+                        #expect(resized.replacingAllocatedSize(10) == node)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    func testIdentityEvidenceDoesNotAffectEquality() {
+        let identities = [
+            FileIdentity(device: 1, inode: 7),
+            FileIdentity(device: 1, inode: 7, birthTime: Date(timeIntervalSinceReferenceDate: 3)),
+            FileIdentity(device: 1, inode: 7, volumeToken: 9),
+        ]
+        let nodes = identities.map { makeNode(id: "/a", url: nil, isDirectory: false, fileIdentity: $0) }
+        #expect(nodes.allSatisfy { $0 == nodes[0] })
+        #expect(nodes[0] != makeNode(
+            id: "/a", url: nil, isDirectory: false, fileIdentity: FileIdentity(device: 1, inode: 8)
+        ))
+    }
+
+    @Test
+    func testOtherIDsAreNotSplit() {
+        for (id, name) in [("/root/file", "other"), ("/root2/file", "file"), ("/root\0free-space", "free-space"), ("/root/", "")] {
+            let node = makeNode(id: id, url: nil, isDirectory: false, name: name)
+            #expect(node.sharingPath(ofParent: "/root").id == id)
+        }
+    }
+
+    private func makeNode(
+        id: String, url: URL?, isDirectory: Bool, name: String = "node", fileIdentity: FileIdentity? = nil
+    ) -> FileNodeRecord {
+        FileNodeRecord(
+            id: id, url: url, name: name, isDirectory: isDirectory, isSymbolicLink: false,
+            allocatedSize: 0, logicalSize: 0, descendantFileCount: 0, lastModified: nil, fileIdentity: fileIdentity,
+            isPackage: false, isAccessible: true, isSelfAccessible: true, isSynthetic: false, isAutoSummarized: false
+        )
+    }
 }

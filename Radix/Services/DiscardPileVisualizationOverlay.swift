@@ -86,95 +86,32 @@ nonisolated struct DiscardPileVisualizationOverlay: Equatable, Sendable {
         renderedAggregateContainerNodeIDs: Set<FileNodeRecord.ID> = [],
         queuedRootNodeIDs: Set<FileNodeRecord.ID> = [],
         movingToTrashRootNodeIDs: Set<FileNodeRecord.ID> = [],
-        treeStore: (any DiskMapTreeReading)? = nil
+        treeStore: DiskMapTreeStore? = nil
     ) {
         guard !renderedNodeIDs.isEmpty || !renderedAggregateContainerNodeIDs.isEmpty,
               !queuedRootNodeIDs.isEmpty || !movingToTrashRootNodeIDs.isEmpty,
               let treeStore else {
-            queuedNodeIDs = []
-            self.queuedRootNodeIDs = []
-            containingQueuedNodeIDs = []
-            movingToTrashNodeIDs = []
-            self.movingToTrashRootNodeIDs = []
-            containingMovingToTrashNodeIDs = []
-            aggregateRoleByContainerNodeID = [:]
+            self.init(nil)
             return
         }
 
-        if let chartStore = treeStore as? DiskMapTreeStore, let nodes = RustTree.markedNodes(
-            in: chartStore,
+        self.init(RustTree.markedNodes(
+            in: treeStore,
             renderedNodeIDs: renderedNodeIDs,
             aggregateContainerNodeIDs: renderedAggregateContainerNodeIDs,
             queuedRootNodeIDs: queuedRootNodeIDs,
             movingRootNodeIDs: movingToTrashRootNodeIDs
-        ) {
-            queuedNodeIDs = nodes.queued
-            self.queuedRootNodeIDs = nodes.queuedRoots
-            containingQueuedNodeIDs = nodes.containingQueued
-            movingToTrashNodeIDs = nodes.moving
-            self.movingToTrashRootNodeIDs = nodes.movingRoots
-            containingMovingToTrashNodeIDs = nodes.containingMoving
-            aggregateRoleByContainerNodeID = nodes.roleByContainerID
-            return
-        }
+        ))
+    }
 
-        let memberships = Self.renderedMemberships(
-            renderedNodeIDs: renderedNodeIDs,
-            queuedRootNodeIDs: queuedRootNodeIDs,
-            movingToTrashRootNodeIDs: movingToTrashRootNodeIDs,
-            treeStore: treeStore
-        )
-
-        self.queuedNodeIDs = memberships.queued
-        self.queuedRootNodeIDs = Self.visualRootNodeIDs(
-            in: memberships.queued,
-            renderedNodeIDs: renderedNodeIDs,
-            treeStore: treeStore
-        )
-        self.containingQueuedNodeIDs = Self.containingNodeIDs(
-            for: queuedRootNodeIDs,
-            renderedMemberNodeIDs: memberships.queued,
-            renderedNodeIDs: renderedNodeIDs,
-            renderedAggregateContainerNodeIDs: renderedAggregateContainerNodeIDs,
-            treeStore: treeStore
-        )
-        self.movingToTrashNodeIDs = memberships.movingToTrash
-        self.movingToTrashRootNodeIDs = Self.visualRootNodeIDs(
-            in: memberships.movingToTrash,
-            renderedNodeIDs: renderedNodeIDs,
-            treeStore: treeStore
-        )
-        self.containingMovingToTrashNodeIDs = Self.containingNodeIDs(
-            for: movingToTrashRootNodeIDs,
-            renderedMemberNodeIDs: memberships.movingToTrash,
-            renderedNodeIDs: renderedNodeIDs,
-            renderedAggregateContainerNodeIDs: renderedAggregateContainerNodeIDs,
-            treeStore: treeStore
-        )
-
-        var aggregateRoles: [FileNodeRecord.ID: DiscardPileVisualizationOverlayRole] = [:]
-        for containerNodeID in renderedAggregateContainerNodeIDs {
-            aggregateRoles[containerNodeID] = Self.aggregateMemberRole(
-                containerNodeID: containerNodeID,
-                sourceRootNodeIDs: movingToTrashRootNodeIDs,
-                renderedMemberNodeIDs: memberships.movingToTrash,
-                renderedNodeIDs: renderedNodeIDs,
-                treeStore: treeStore,
-                roles: (root: .movingToTrashRoot, descendant: .movingToTrashDescendant)
-            ) ?? Self.aggregateMemberRole(
-                containerNodeID: containerNodeID,
-                sourceRootNodeIDs: queuedRootNodeIDs,
-                renderedMemberNodeIDs: memberships.queued,
-                renderedNodeIDs: renderedNodeIDs,
-                treeStore: treeStore,
-                roles: (root: .queuedRoot, descendant: .queuedDescendant)
-            ) ?? Self.containedItemRole(
-                for: containerNodeID,
-                containingMovingToTrashNodeIDs: containingMovingToTrashNodeIDs,
-                containingQueuedNodeIDs: containingQueuedNodeIDs
-            )
-        }
-        aggregateRoleByContainerNodeID = aggregateRoles
+    private init(_ nodes: RustMessage.MarkedNodes?) {
+        queuedNodeIDs = nodes?.queued ?? []
+        queuedRootNodeIDs = nodes?.queuedRoots ?? []
+        containingQueuedNodeIDs = nodes?.containingQueued ?? []
+        movingToTrashNodeIDs = nodes?.moving ?? []
+        movingToTrashRootNodeIDs = nodes?.movingRoots ?? []
+        containingMovingToTrashNodeIDs = nodes?.containingMoving ?? []
+        aggregateRoleByContainerNodeID = nodes?.roleByContainerID ?? [:]
     }
 
     func role(for nodeID: FileNodeRecord.ID?) -> DiscardPileVisualizationOverlayRole? {
@@ -216,27 +153,6 @@ nonisolated struct DiscardPileVisualizationOverlay: Equatable, Sendable {
         !isMovingToTrash(nodeID)
     }
 
-    private static func aggregateMemberRole(
-        containerNodeID: FileNodeRecord.ID,
-        sourceRootNodeIDs: Set<FileNodeRecord.ID>,
-        renderedMemberNodeIDs: Set<FileNodeRecord.ID>,
-        renderedNodeIDs: Set<FileNodeRecord.ID>,
-        treeStore: any DiskMapTreeReading,
-        roles: (root: DiscardPileVisualizationOverlayRole, descendant: DiscardPileVisualizationOverlayRole)
-    ) -> DiscardPileVisualizationOverlayRole? {
-        var isMember = false
-        var candidateID: FileNodeRecord.ID? = containerNodeID
-        while let currentID = candidateID {
-            if renderedNodeIDs.contains(currentID) {
-                if renderedMemberNodeIDs.contains(currentID) { return roles.descendant }
-                break
-            }
-            if sourceRootNodeIDs.contains(currentID) { isMember = true }
-            candidateID = treeStore.parentID(of: currentID)
-        }
-        return isMember ? roles.root : nil
-    }
-
     private static func containedItemRole(
         for nodeID: FileNodeRecord.ID,
         containingMovingToTrashNodeIDs: Set<FileNodeRecord.ID>,
@@ -249,94 +165,6 @@ nonisolated struct DiscardPileVisualizationOverlay: Equatable, Sendable {
             return .containsQueuedItem
         }
         return nil
-    }
-
-    private static func renderedMemberships(
-        renderedNodeIDs: Set<FileNodeRecord.ID>,
-        queuedRootNodeIDs: Set<FileNodeRecord.ID>,
-        movingToTrashRootNodeIDs: Set<FileNodeRecord.ID>,
-        treeStore: any DiskMapTreeReading
-    ) -> (queued: Set<FileNodeRecord.ID>, movingToTrash: Set<FileNodeRecord.ID>) {
-        var queuedNodeIDs = Set<FileNodeRecord.ID>()
-        var movingToTrashNodeIDs = Set<FileNodeRecord.ID>()
-        queuedNodeIDs.reserveCapacity(min(renderedNodeIDs.count, queuedRootNodeIDs.count * 2))
-        movingToTrashNodeIDs.reserveCapacity(
-            min(renderedNodeIDs.count, movingToTrashRootNodeIDs.count * 2)
-        )
-
-        for renderedNodeID in renderedNodeIDs {
-            var candidateID: FileNodeRecord.ID? = renderedNodeID
-            while let currentID = candidateID {
-                if queuedRootNodeIDs.contains(currentID) {
-                    queuedNodeIDs.insert(renderedNodeID)
-                }
-                if movingToTrashRootNodeIDs.contains(currentID) {
-                    movingToTrashNodeIDs.insert(renderedNodeID)
-                }
-                if (queuedRootNodeIDs.isEmpty || queuedNodeIDs.contains(renderedNodeID))
-                    && (movingToTrashRootNodeIDs.isEmpty
-                        || movingToTrashNodeIDs.contains(renderedNodeID)) {
-                    break
-                }
-                candidateID = treeStore.parentID(of: currentID)
-            }
-        }
-
-        return (queuedNodeIDs, movingToTrashNodeIDs)
-    }
-
-    private static func visualRootNodeIDs(
-        in renderedMemberNodeIDs: Set<FileNodeRecord.ID>,
-        renderedNodeIDs: Set<FileNodeRecord.ID>,
-        treeStore: any DiskMapTreeReading
-    ) -> Set<FileNodeRecord.ID> {
-        var visualRootNodeIDs = Set<FileNodeRecord.ID>()
-        visualRootNodeIDs.reserveCapacity(renderedMemberNodeIDs.count)
-        for memberNodeID in renderedMemberNodeIDs {
-            var candidateID = treeStore.parentID(of: memberNodeID)
-            var hasRenderedMemberAncestor = false
-            while let currentID = candidateID {
-                if renderedNodeIDs.contains(currentID) {
-                    hasRenderedMemberAncestor = renderedMemberNodeIDs.contains(currentID)
-                    break
-                }
-                candidateID = treeStore.parentID(of: currentID)
-            }
-            if !hasRenderedMemberAncestor {
-                visualRootNodeIDs.insert(memberNodeID)
-            }
-        }
-        return visualRootNodeIDs
-    }
-
-    private static func containingNodeIDs(
-        for sourceRootNodeIDs: Set<FileNodeRecord.ID>,
-        renderedMemberNodeIDs: Set<FileNodeRecord.ID>,
-        renderedNodeIDs: Set<FileNodeRecord.ID>,
-        renderedAggregateContainerNodeIDs: Set<FileNodeRecord.ID>,
-        treeStore: any DiskMapTreeReading
-    ) -> Set<FileNodeRecord.ID> {
-        var containingNodeIDs = Set<FileNodeRecord.ID>()
-        containingNodeIDs.reserveCapacity(sourceRootNodeIDs.count)
-        for sourceRootNodeID in sourceRootNodeIDs {
-            guard treeStore.node(id: sourceRootNodeID) != nil,
-                  !renderedNodeIDs.contains(sourceRootNodeID) else {
-                continue
-            }
-
-            var candidateID = treeStore.parentID(of: sourceRootNodeID)
-            while let currentID = candidateID {
-                if renderedNodeIDs.contains(currentID)
-                    || renderedAggregateContainerNodeIDs.contains(currentID) {
-                    if !renderedMemberNodeIDs.contains(currentID) {
-                        containingNodeIDs.insert(currentID)
-                    }
-                    break
-                }
-                candidateID = treeStore.parentID(of: currentID)
-            }
-        }
-        return containingNodeIDs
     }
 }
 

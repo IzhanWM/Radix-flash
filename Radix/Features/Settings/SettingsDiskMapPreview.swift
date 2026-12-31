@@ -7,13 +7,18 @@ struct SettingsDiskMapPreview: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        // Without its engine, Radix has already said so and has no disk map to preview.
+        if let snapshot = Self.snapshot { preview(of: snapshot) }
+    }
+
+    private func preview(of snapshot: ScanSnapshot) -> some View {
         let input = DiskMapFreeSpaceVisualization.input(
-            snapshot: Self.snapshot,
-            focusNode: Self.snapshot.root,
+            snapshot: snapshot,
+            focusNode: snapshot.root,
             showFreeSpace: showFreeSpace
         )
 
-        Canvas { context, size in
+        return Canvas { context, size in
             switch mode {
             case .sunburst:
                 let segments = SunburstLayout.segments(
@@ -21,15 +26,19 @@ struct SettingsDiskMapPreview: View {
                     rootID: input.rootNode.id,
                     depthLimit: depthLimit
                 )
+                var gaps = Path()
                 for segment in segments {
                     let path = SunburstRenderer.path(for: segment, in: size)
                     let style = SunburstChartStyler.baseStyle(for: segment)
                     context.fill(path, with: .color(style.fillColor))
-                    context.stroke(path, with: .color(style.strokeColor), lineWidth: style.strokeWidth)
+                    gaps.addPath(path)
                 }
+                var gapContext = context
+                gapContext.blendMode = .destinationOut
+                gapContext.stroke(gaps, with: .color(.black), lineWidth: SunburstChartStyler.gapWidth)
                 let center = CGPoint(x: size.width / 2, y: size.height / 2)
                 context.draw(
-                    Text(RadixFormatters.size(Self.snapshot.root.allocatedSize)).font(.caption.bold()),
+                    Text(RadixFormatters.size(snapshot.root.allocatedSize)).font(.caption.bold()),
                     at: CGPoint(x: center.x, y: center.y - 7)
                 )
                 context.draw(
@@ -62,7 +71,7 @@ struct SettingsDiskMapPreview: View {
         )
     }
 
-    private static let snapshot: ScanSnapshot = {
+    private static let snapshot: ScanSnapshot? = {
         var childrenByID: [String: [FileNodeRecord]] = [:]
 
         func node(id: String, bytes: Int64, depth: Int) -> FileNodeRecord {
@@ -100,9 +109,10 @@ struct SettingsDiskMapPreview: View {
             isSelfAccessible: true, isSynthetic: false, isAutoSummarized: false
         )
         childrenByID[rootID] = children
+        guard let treeStore = try? FileTreeStore(madeOf: root, childrenByID: childrenByID) else { return nil }
         return ScanSnapshot(
             target: ScanTarget(id: rootID, url: root.url, displayName: rootID, kind: .volume),
-            treeStore: FileTreeStore(root: root, childrenByID: childrenByID),
+            treeStore: treeStore,
             startedAt: .distantPast, finishedAt: .distantPast,
             scanWarnings: [], isComplete: true,
             volumeCapacity: VolumeCapacitySnapshot(

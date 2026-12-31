@@ -10,7 +10,7 @@ struct DiscardPileVisualizationOverlayTests {
         let overlay = DiscardPileVisualizationOverlay(
             renderedNodeIDs: [fixture.folder.id, fixture.child.id, fixture.sibling.id],
             queuedRootNodeIDs: [fixture.folder.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.queuedNodeIDs == [fixture.folder.id, fixture.child.id])
@@ -30,7 +30,7 @@ struct DiscardPileVisualizationOverlayTests {
         let overlay = DiscardPileVisualizationOverlay(
             renderedNodeIDs: [fixture.root.id, fixture.folder.id, fixture.sibling.id],
             queuedRootNodeIDs: [fixture.child.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.queuedNodeIDs.isEmpty)
@@ -45,7 +45,7 @@ struct DiscardPileVisualizationOverlayTests {
         let overlay = DiscardPileVisualizationOverlay(
             renderedNodeIDs: [fixture.folder.id, fixture.child.id, fixture.sibling.id],
             queuedRootNodeIDs: [fixture.root.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.queuedRootNodeIDs == [fixture.folder.id, fixture.sibling.id])
@@ -111,13 +111,13 @@ struct DiscardPileVisualizationOverlayTests {
             renderedNodeIDs: renderedNodeIDs,
             renderedAggregateContainerNodeIDs: [fixture.folder.id],
             queuedRootNodeIDs: [fixture.folder.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
         let moving = DiscardPileVisualizationOverlay(
             renderedNodeIDs: renderedNodeIDs,
             renderedAggregateContainerNodeIDs: [fixture.folder.id],
             movingToTrashRootNodeIDs: [fixture.folder.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(queued.role(for: nil, aggregateContainerNodeID: fixture.folder.id) == .queuedDescendant)
@@ -131,7 +131,7 @@ struct DiscardPileVisualizationOverlayTests {
             renderedNodeIDs: [fixture.folder.id, fixture.child.id, fixture.sibling.id],
             renderedAggregateContainerNodeIDs: [fixture.root.id],
             queuedRootNodeIDs: [fixture.root.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.role(for: fixture.sibling.id) == .queuedRoot)
@@ -144,7 +144,7 @@ struct DiscardPileVisualizationOverlayTests {
         let overlay = DiscardPileVisualizationOverlay(
             renderedNodeIDs: [fixture.sibling.id],
             queuedRootNodeIDs: [fixture.child.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay == .empty)
@@ -156,7 +156,7 @@ struct DiscardPileVisualizationOverlayTests {
         let overlay = DiscardPileVisualizationOverlay(
             renderedNodeIDs: [fixture.folder.id],
             queuedRootNodeIDs: [fixture.folder.id, fixture.child.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.role(for: fixture.folder.id) == .queuedRoot)
@@ -170,7 +170,7 @@ struct DiscardPileVisualizationOverlayTests {
             renderedNodeIDs: [fixture.folder.id, fixture.child.id, fixture.sibling.id],
             queuedRootNodeIDs: [fixture.sibling.id],
             movingToTrashRootNodeIDs: [fixture.folder.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.role(for: fixture.folder.id) == .movingToTrashRoot)
@@ -189,7 +189,7 @@ struct DiscardPileVisualizationOverlayTests {
             renderedNodeIDs: [fixture.folder.id, fixture.child.id],
             queuedRootNodeIDs: [fixture.child.id],
             movingToTrashRootNodeIDs: [fixture.folder.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.queuedNodeIDs == [fixture.child.id])
@@ -200,7 +200,7 @@ struct DiscardPileVisualizationOverlayTests {
             renderedNodeIDs: [fixture.folder.id, fixture.child.id],
             queuedRootNodeIDs: [fixture.folder.id],
             movingToTrashRootNodeIDs: [fixture.child.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(reversedMemberships.queuedNodeIDs == [fixture.folder.id, fixture.child.id])
@@ -214,7 +214,7 @@ struct DiscardPileVisualizationOverlayTests {
         let overlay = DiscardPileVisualizationOverlay(
             renderedNodeIDs: [fixture.root.id, fixture.folder.id, fixture.sibling.id],
             movingToTrashRootNodeIDs: [fixture.child.id],
-            treeStore: fixture.store
+            treeStore: DiskMapTreeStore(fixture.store)
         )
 
         #expect(overlay.movingToTrashNodeIDs.isEmpty)

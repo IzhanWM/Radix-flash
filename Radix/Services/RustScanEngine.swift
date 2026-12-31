@@ -5,7 +5,7 @@ import OSLog
 /// The Rust engine (`crates/radix-ffi`), a library in the app's Frameworks folder.
 nonisolated final class RustScanEngine: @unchecked Sendable {
     /// Must match `ABI_VERSION` in `crates/radix-ffi/src/lib.rs`.
-    private static let abiVersion: UInt32 = 5
+    private static let abiVersion: UInt32 = 6
     private static let libraryName = "libradix_engine.dylib"
     private static let logger = Logger(subsystem: "com.colinkim.Radix", category: "RustScanEngine")
 
@@ -117,6 +117,10 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         return paths.compactMap(\.self).first { FileManager.default.fileExists(atPath: $0) }
     }
 
+    func tree(root: FileNodeRecord, childrenByID: [String: [FileNodeRecord]]) throws -> RustTree {
+        try RustTree.make(root: root, childrenByID: childrenByID, functions: treeFunctions)
+    }
+
     func scan(
         target: ScanTarget,
         options: ScanOptions,
@@ -197,11 +201,10 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
         receiver.finish(status: status)
     }
 
-    /// Updates `tree`, which `baseline` holds. `contents` is the new tree of the
+    /// Brings `baseline` up to date. `contents` is the new tree of the
     /// folder to replace, if that is the update. `nil` when there is no such folder.
     func rescan(
         _ baseline: ScanSnapshot,
-        tree: RustTree,
         contents: RustTree? = nil,
         options: ScanOptions,
         update: RustMessage.Update,
@@ -214,7 +217,7 @@ nonisolated final class RustScanEngine: @unchecked Sendable {
             expandedDirectories: RustMessage.expandedDirectories(of: baseline),
             update: update
         ))
-        let target = baseline.target
+        let (target, tree) = (baseline.target, baseline.treeStore.rustTree)
         return try await perform(request) { [self] in
             RustRescanReceiver(target: target, treeFunctions: treeFunctions, reportProgress: reportProgress)
         } call: { [self] bytes, count, cancellation, context, event in
@@ -447,7 +450,7 @@ private nonisolated final class RustRescanReceiver: RustEventReceiver {
     override func receive(_ kind: Kind, message: Data, decoder: JSONDecoder) throws {
         switch kind {
         case .rescanProgress:
-            reportProgress(try decoder.decode(RustMessage.RescanProgress.self, from: message).progress)
+            reportProgress(try decoder.decode(IncrementalRescan.Progress.self, from: message))
         case .rescanOutcome:
             self.message = try decoder.decode(RustMessage.RescanOutcome.self, from: message)
         default:

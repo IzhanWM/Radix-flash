@@ -16,49 +16,17 @@ nonisolated struct FileBrowserQuery: Hashable, Sendable {
     var trimmedText: String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-
-    func prepared() -> PreparedFileBrowserQuery {
-        let normalizedText = SearchNormalizer.normalize(trimmedText)
-        return PreparedFileBrowserQuery(
-            normalizedText: normalizedText,
-            normalizedPathText: normalizedText.replacingOccurrences(of: "\\", with: "/"),
-            includesPath: SearchNormalizer.queryIncludesPath(trimmedText),
-            itemKind: itemKind,
-            allocatedSize: allocatedSize
-        )
-    }
 }
 
 nonisolated enum FileBrowserItemKindFilter: Hashable, Sendable {
     case file
     case folder
     case package
-
-    static func classification(for node: FileNodeRecord) -> Self? {
-        guard !node.isSymbolicLink, !node.isSynthetic else { return nil }
-        if node.isPackage {
-            return .package
-        }
-        return node.isDirectory ? .folder : .file
-    }
 }
 
 nonisolated struct FileBrowserAllocatedSizeFilter: Hashable, Sendable {
     var relation: FileBrowserSizeRelation
     var bytes: Int64
-
-    func matches(_ allocatedSize: Int64) -> Bool {
-        switch relation {
-        case .greaterThan:
-            allocatedSize > bytes
-        case .atLeast:
-            allocatedSize >= bytes
-        case .lessThan:
-            allocatedSize < bytes
-        case .atMost:
-            allocatedSize <= bytes
-        }
-    }
 }
 
 nonisolated enum FileBrowserSizeRelation: Hashable, Sendable {
@@ -111,45 +79,5 @@ nonisolated enum FileBrowserSizeUnit: CaseIterable, Hashable, Identifiable, Send
             return unit
         }
         return .kilobytes
-    }
-}
-
-nonisolated struct PreparedFileBrowserQuery: Sendable {
-    let normalizedText: String
-    let normalizedPathText: String
-    let includesPath: Bool
-    let itemKind: FileBrowserItemKindFilter?
-    let allocatedSize: FileBrowserAllocatedSizeFilter?
-
-    var hasText: Bool {
-        !normalizedText.isEmpty
-    }
-
-    func matchesMetadata(
-        allocatedSize: Int64,
-        itemKind: FileBrowserItemKindFilter?
-    ) -> Bool {
-        if let requiredItemKind = self.itemKind,
-           requiredItemKind != itemKind {
-            return false
-        }
-
-        return self.allocatedSize?.matches(allocatedSize) ?? true
-    }
-
-    func matches(_ node: FileNodeRecord) -> Bool {
-        guard matchesMetadata(
-            allocatedSize: node.allocatedSize,
-            itemKind: FileBrowserItemKindFilter.classification(for: node)
-        ) else {
-            return false
-        }
-
-        return !hasText || SearchNormalizer.nodeMatches(
-            node,
-            normalizedQuery: normalizedText,
-            normalizedPathQuery: normalizedPathText,
-            includesPath: includesPath
-        )
     }
 }

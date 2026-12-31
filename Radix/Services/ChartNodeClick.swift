@@ -8,9 +8,9 @@ nonisolated enum ChartNodeClick: Equatable {
         nodeID: FileNodeRecord.ID?,
         clickCount: Int,
         discardPileOverlay: DiscardPileVisualizationOverlay,
-        treeStore: some DiskMapTreeReading
+        treeStore: DiskMapTreeStore
     ) -> ChartNodeClick? {
-        guard let nodeID, !DiskMapFreeSpaceVisualization.isFreeSpaceNodeID(nodeID) else {
+        guard let nodeID, !DiskMapFreeSpaceVisualization.isCapacityNodeID(nodeID) else {
             return clickCount == 1 ? .clearSelection : nil
         }
         guard !discardPileOverlay.isMovingToTrash(nodeID) else { return nil }

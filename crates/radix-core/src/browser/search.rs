@@ -1,11 +1,12 @@
 //! Whole-scan search (Swift `FileSearchService` and `SearchNormalizer`).
 //!
 //! Text matches the normalized name and kind of a node, and, when the query
-//! contains `/` or `\`, its path. Paths are never materialized per node: each
-//! entry keeps its normalized last component and a slot for its parent's
-//! path, and path matching carries Knuth-Morris-Pratt state down the
-//! directory topology. The index is built on the first text search and
-//! reused while the snapshot and tree content stay the same.
+//! contains `/` or `\`, its path. The normalized names are one block of text
+//! that all cores search at once. Paths are never materialized per node: each
+//! entry refers to its parent's path, and path matching carries
+//! Knuth-Morris-Pratt state down the directory topology. Both parts of the
+//! index are built when a search first needs them. A tree never changes, so
+//! they stay valid.
 //!
 //! Normalization folds case (full Unicode case folding) and removes
 //! combining marks after canonical decomposition, the counterpart of
@@ -13,36 +14,34 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
+use memchr::memmem;
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::browser::query::{FileBrowserQuery, ItemKindFilter, PreparedQuery};
-use crate::browser::results::sorted;
-use crate::browser::sorting::FileNodeTableComparator;
+use crate::browser::results::{TableOrder, sorted};
 use crate::cancel::{Cancelled, check_every_256};
-use crate::labels::{display_name, item_kind};
+use crate::folding::fold;
+use crate::labels::{ItemKind, KindTitles, display_name};
 use crate::path::{has_character_prefix, is_grapheme_boundary};
 use crate::record::FileNodeRecord;
 use crate::store::FileTreeStore;
 use crate::tree::NodeIndex;
 
-/// Identifies the scan snapshot an index belongs to.
-pub type SnapshotId = u128;
-
 const NO_SLOT: u32 = u32::MAX;
 
 type Check<'a> = &'a mut dyn FnMut() -> Result<(), Cancelled>;
 
-/// Case- and diacritic-insensitive form used for matching.
+/// Case- and diacritic-insensitive form used for matching, in one spelling of
+/// the accents that remain, because Swift compares characters and not code points.
 #[must_use]
 pub fn normalize(value: &str) -> String {
     if value.is_ascii() {
         return value.to_ascii_lowercase();
     }
-    let stripped: String = value.nfd().filter(|c| !is_combining_mark(*c)).collect();
-    caseless::default_case_fold_str(&stripped).nfc().collect()
+    fold(value).nfc().collect()
 }
 
 /// [`normalize`], skipping the work for ASCII without capitals.
@@ -58,26 +57,37 @@ pub fn normalize_path_component(value: &str) -> Cow<'_, str> {
     }
 }
 
-/// Whether a query also matches paths.
+/// Whether a query also matches paths: whether it has a separator, which joins
+/// some characters after it, such as a variation selector, and is none then.
 #[must_use]
 pub fn query_includes_path(query: &str) -> bool {
-    query.contains('/') || query.contains('\\')
+    contains_characters(query, "/") || contains_characters(query, "\\")
 }
 
-fn name_kind_haystack(node: &FileNodeRecord) -> String {
-    normalize(&format!("{}\n{}", display_name(node), item_kind(node)))
+/// Whether a kind called `title` matches the query, given whether the name does not.
+/// Swift searches the name and the kind as two lines of one text, which only
+/// matters for a query with a line break.
+fn name_or_kind_contains(normalized_name: &str, normalized_title: &str, query: &str) -> bool {
+    if query.contains('\n') {
+        return contains_characters(&format!("{normalized_name}\n{normalized_title}"), query);
+    }
+    contains_characters(normalized_name, query) || contains_characters(normalized_title, query)
 }
 
 /// Whether `node`'s name or kind (or path, for path queries) contains the query.
 #[must_use]
 pub fn node_matches(
     node: &FileNodeRecord,
+    kind_titles: &KindTitles,
     normalized_query: &str,
     normalized_path_query: &str,
     includes_path: bool,
 ) -> bool {
-    contains_characters(&name_kind_haystack(node), normalized_query)
-        || (includes_path && contains_characters(&normalize(&node.path), normalized_path_query))
+    name_or_kind_contains(
+        &normalize(display_name(node)),
+        &normalize(kind_titles.title(ItemKind::of(node))),
+        normalized_query,
+    ) || (includes_path && contains_characters(&normalize(&node.path), normalized_path_query))
 }
 
 /// `directory_path` without one trailing `/`.
@@ -85,14 +95,151 @@ fn child_path_prefix(directory_path: &str) -> &str {
     directory_path.strip_suffix('/').unwrap_or(directory_path)
 }
 
+/// Threads for work that can be split; small amounts are not worth one.
+fn part_count(items: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (items / 20_000).clamp(1, cores)
+}
+
+/// `count` items as `parts` ranges of about the same length.
+fn ranges(count: usize, parts: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..parts).map(move |part| count * part / parts..count * (part + 1) / parts)
+}
+
+/// The normalized names of a tree's nodes.
+#[derive(Debug, Default)]
+struct NameIndex {
+    /// All nodes but the root of the scope, which is never a result, in display order.
+    nodes: Vec<NodeIndex>,
+    kinds: Vec<ItemKind>,
+    /// Each name ends with a line feed, so no match spans two of them.
+    text: String,
+    /// Where each name's line feed is.
+    ends: Vec<usize>,
+}
+
+impl NameIndex {
+    fn build(store: &FileTreeStore, check: Check<'_>) -> Result<Self, Cancelled> {
+        /// Between checks for cancellation.
+        const NODES_PER_STEP: usize = 400_000;
+        let mut index = Self::default();
+        let all = store.indexed_node_indices();
+        index.nodes.reserve_exact(all.len().saturating_sub(1));
+        index.kinds.reserve_exact(all.len().saturating_sub(1));
+        index.ends.reserve_exact(all.len().saturating_sub(1));
+        for step in all.chunks(NODES_PER_STEP) {
+            check()?;
+            let parts: Vec<Self> = std::thread::scope(|scope| {
+                let workers: Vec<_> = ranges(step.len(), part_count(step.len()))
+                    .map(|range| scope.spawn(|| Self::part(store, &step[range])))
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().expect("folding names does not fail"))
+                    .collect()
+            });
+            for part in parts {
+                let start = index.text.len();
+                index.nodes.extend(part.nodes);
+                index.kinds.extend(part.kinds);
+                index.text.push_str(&part.text);
+                index.ends.extend(part.ends.into_iter().map(|end| start + end));
+            }
+        }
+        check()?;
+        Ok(index)
+    }
+
+    fn part(store: &FileTreeStore, nodes: &[NodeIndex]) -> Self {
+        let mut part = Self::default();
+        for &index in nodes {
+            let Some(node) = store.node(index).filter(|_| store.parent_index(index).is_some()) else {
+                continue;
+            };
+            part.nodes.push(index);
+            part.kinds.push(ItemKind::of(node));
+            part.text.push_str(&normalize_path_component(display_name(node)));
+            part.ends.push(part.text.len());
+            part.text.push('\n');
+        }
+        part
+    }
+
+    fn name(&self, entry: usize) -> &str {
+        let start = if entry == 0 { 0 } else { self.ends[entry - 1] + 1 };
+        &self.text[start..self.ends[entry]]
+    }
+
+    /// Which entries have a name or kind that contains `query`.
+    fn matches(&self, query: &str, kind_titles: &KindTitles) -> Vec<bool> {
+        let titles = kind_titles.0.each_ref().map(|title| normalize(title));
+        let mut matches = vec![false; self.nodes.len()];
+        let parts = part_count(self.nodes.len());
+        std::thread::scope(|scope| {
+            let mut remaining = matches.as_mut_slice();
+            for range in ranges(self.nodes.len(), parts) {
+                let (part, rest) = remaining.split_at_mut(range.len());
+                remaining = rest;
+                let titles = &titles;
+                scope.spawn(move || self.mark(range, query, titles, part));
+            }
+        });
+        matches
+    }
+
+    fn mark(
+        &self,
+        range: Range<usize>,
+        query: &str,
+        titles: &[String; ItemKind::COUNT],
+        matches: &mut [bool],
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        if query.contains('\n') {
+            for (entry, is_match) in range.zip(matches) {
+                *is_match =
+                    name_or_kind_contains(self.name(entry), &titles[self.kinds[entry] as usize], query);
+            }
+            return;
+        }
+        let kind_matches = titles.each_ref().map(|title| contains_characters(title, query));
+        for (entry, is_match) in range.clone().zip(matches.iter_mut()) {
+            *is_match = kind_matches[self.kinds[entry] as usize];
+        }
+        let finder = memmem::Finder::new(query);
+        let end = self.ends[range.end - 1];
+        let mut entry = range.start;
+        let mut from = if entry == 0 { 0 } else { self.ends[entry - 1] + 1 };
+        while let Some(offset) = finder.find(&self.text.as_bytes()[from..end]) {
+            let hit = from + offset;
+            entry += self.ends[entry..range.end].partition_point(|&end| end < hit);
+            // A hit can start or end inside a character.
+            matches[entry - range.start] |= contains_characters(self.name(entry), query);
+            from = self.ends[entry] + 1;
+            if from >= end {
+                break;
+            }
+        }
+    }
+}
+
+/// How an entry's path relates to that of its parent.
 #[derive(Debug)]
-struct Entry {
-    node_index: NodeIndex,
-    parent_path_slot: u32,
-    normalized_path_component: Option<String>,
-    haystack: String,
-    allocated_size: i64,
-    item_kind: Option<ItemKindFilter>,
+enum PathComponent {
+    /// The path is the parent's with the normalized name after it.
+    Name,
+    /// As [`Self::Name`], but the path's last component differs from the name.
+    Other(Box<str>),
+    /// The path has to be read as a whole.
+    WholePath,
+}
+
+#[derive(Debug)]
+struct PathEntry {
+    parent_slot: u32,
+    component: PathComponent,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,9 +252,10 @@ enum ParentGroup {
     ContainingDirectory(NodeIndex),
 }
 
+/// Where the entries of a [`NameIndex`] are.
 #[derive(Debug)]
-struct SearchIndex {
-    entries: Vec<Entry>,
+struct PathIndex {
+    entries: Vec<PathEntry>,
     parent_groups: Vec<ParentGroup>,
 }
 
@@ -249,12 +397,12 @@ impl PathQuery {
     }
 }
 
-impl SearchIndex {
-    fn build(store: &FileTreeStore, check: Check<'_>) -> Result<Self, Cancelled> {
-        let indexed = store.indexed_node_indices();
-        let mut entries = Vec::with_capacity(indexed.len().saturating_sub(1));
+impl PathIndex {
+    fn build(store: &FileTreeStore, names: &NameIndex, check: Check<'_>) -> Result<Self, Cancelled> {
+        let indexed = &names.nodes;
+        let mut entries = Vec::with_capacity(indexed.len());
         let mut parent_groups = Vec::new();
-        let mut has_canonical_path = Vec::with_capacity(indexed.len().saturating_sub(1));
+        let mut has_canonical_path = Vec::with_capacity(indexed.len());
         // Full stores index parents densely; small logical scopes must not
         // allocate per node of their backing arena.
         let uses_dense = store.backing_node_capacity() <= (indexed.len() * 4).max(4_096);
@@ -275,11 +423,9 @@ impl SearchIndex {
 
         for (offset, &node_index) in indexed.iter().enumerate() {
             check_every_256(offset, &mut *check)?;
-            let Some(parent_index) = store.parent_index(node_index) else {
-                continue;
-            };
+            let parent_index = store.parent_index(node_index).expect("entries have a parent");
             let (Some(node), Some(parent)) = (store.node(node_index), store.node(parent_index)) else {
-                continue;
+                unreachable!("entries are nodes of the store");
             };
             let path = node.path.as_str();
             let final_separator = path.rfind('/');
@@ -321,25 +467,26 @@ impl SearchIndex {
             };
 
             has_canonical_path.push(path == child_path_prefix(&node.id));
-            entries.push(Entry {
-                node_index,
-                parent_path_slot: slot,
-                normalized_path_component: component.map(|c| normalize_path_component(c).into_owned()),
-                haystack: name_kind_haystack(node),
-                allocated_size: node.allocated_size,
-                item_kind: ItemKindFilter::classification(node),
+            let component = match component {
+                None => PathComponent::WholePath,
+                Some(component) if component == display_name(node) => PathComponent::Name,
+                Some(component) => PathComponent::Other(normalize_path_component(component).into()),
+            };
+            entries.push(PathEntry {
+                parent_slot: slot,
+                component,
             });
         }
 
         for (offset, entry) in entries.iter().enumerate() {
             check_every_256(offset, &mut *check)?;
-            if entry.parent_path_slot == NO_SLOT
-                || entry.normalized_path_component.is_none()
+            if entry.parent_slot == NO_SLOT
+                || matches!(entry.component, PathComponent::WholePath)
                 || !has_canonical_path[offset]
             {
                 continue;
             }
-            if let Some(slot) = slot_of(&dense, &sparse, entry.node_index) {
+            if let Some(slot) = slot_of(&dense, &sparse, indexed[offset]) {
                 parent_groups[slot as usize] =
                     ParentGroup::Entry(u32::try_from(offset).expect("entries fit in u32"));
             }
@@ -350,8 +497,19 @@ impl SearchIndex {
         })
     }
 
-    fn parent_path_match_state(
+    /// The entry's own part of its path, unless the path has to be read as a whole.
+    fn component<'a>(&'a self, entry: usize, names: &'a NameIndex) -> Option<&'a str> {
+        match &self.entries[entry].component {
+            PathComponent::Name => Some(names.name(entry)),
+            PathComponent::Other(component) => Some(component),
+            PathComponent::WholePath => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parent_match_state(
         &self,
+        names: &NameIndex,
         offset: usize,
         query: &PathQuery,
         states: &mut [MatchState],
@@ -373,7 +531,7 @@ impl SearchIndex {
             match self.parent_groups[current] {
                 ParentGroup::Entry(entry_offset) => {
                     let entry = &self.entries[entry_offset as usize];
-                    if entry.parent_path_slot == NO_SLOT {
+                    if entry.parent_slot == NO_SLOT {
                         state = query.match_state("");
                         states[current] = state;
                         break;
@@ -382,7 +540,7 @@ impl SearchIndex {
                     if unresolved.len().is_multiple_of(256) {
                         check()?;
                     }
-                    current = entry.parent_path_slot as usize;
+                    current = entry.parent_slot as usize;
                 }
                 ParentGroup::Node(index) => {
                     let path = store.node(index).map_or("", |node| child_path_prefix(&node.id));
@@ -405,7 +563,7 @@ impl SearchIndex {
             let ParentGroup::Entry(entry_offset) = self.parent_groups[pending] else {
                 continue;
             };
-            let Some(component) = &self.entries[entry_offset as usize].normalized_path_component else {
+            let Some(component) = self.component(entry_offset as usize, names) else {
                 continue;
             };
             state = query.advancing(state, component);
@@ -415,17 +573,11 @@ impl SearchIndex {
     }
 }
 
-#[derive(Debug)]
-struct CachedIndex {
-    snapshot_id: SnapshotId,
-    content_id: u64,
-    index: SearchIndex,
-}
-
-/// Whole-scan search with one cached text index.
+/// Search in one tree, with the index that makes the next one faster.
 #[derive(Debug, Default)]
 pub struct FileSearchService {
-    cached: Option<CachedIndex>,
+    names: Option<NameIndex>,
+    paths: Option<PathIndex>,
 }
 
 impl FileSearchService {
@@ -434,75 +586,51 @@ impl FileSearchService {
         Self::default()
     }
 
-    /// Matching records (at most one per node), sorted by `sort_order`,
-    /// excluding the subtrees rooted at `hidden_node_ids`. The scope's root
-    /// itself never matches.
+    /// Matching nodes, sorted by `order`, without the subtrees rooted at
+    /// `hidden_node_ids`. The scope's root itself never matches. `store` must be
+    /// the same each time.
     ///
     /// # Errors
     /// Returns [`Cancelled`] when `check` does; the service stays usable.
     pub fn search(
         &mut self,
-        snapshot_id: SnapshotId,
         store: &FileTreeStore,
         query: &FileBrowserQuery,
-        sort_order: &[FileNodeTableComparator],
+        order: TableOrder<'_>,
         hidden_node_ids: &HashSet<String>,
         mut check: impl FnMut() -> Result<(), Cancelled>,
-    ) -> Result<Vec<FileNodeRecord>, Cancelled> {
+    ) -> Result<Vec<NodeIndex>, Cancelled> {
         if !query.is_active() {
             return Ok(Vec::new());
         }
         check()?;
-        let matched = self.matching_node_indices(snapshot_id, store, &query.prepared(), &mut check)?;
-        let hidden_ids: Vec<&str> = hidden_node_ids.iter().map(String::as_str).collect();
-        let hidden = store.subtree_membership(&hidden_ids, &mut check)?;
-        let mut nodes = Vec::with_capacity(matched.len());
-        for (offset, index) in matched.into_iter().enumerate() {
-            check_every_256(offset, &mut check)?;
-            if !hidden.contains(index)
-                && let Some(node) = store.node(index)
-            {
-                nodes.push(node.clone());
-            }
+        let mut matched = self.matching_nodes(store, &query.prepared(), order.kind_titles, &mut check)?;
+        if !hidden_node_ids.is_empty() {
+            let hidden_ids: Vec<&str> = hidden_node_ids.iter().map(String::as_str).collect();
+            let hidden = store.subtree_membership(&hidden_ids, &mut check)?;
+            matched.retain(|&index| !hidden.contains(index));
         }
-        sorted(nodes, sort_order, Some(store), check)
+        sorted(store, matched, order, check)
     }
 
-    /// Drops the cached index unless it belongs to `keeping`.
-    pub fn prune_indexes(&mut self, keeping: Option<SnapshotId>) {
-        if self
-            .cached
-            .as_ref()
-            .is_some_and(|cached| Some(cached.snapshot_id) != keeping)
-        {
-            self.cached = None;
-        }
-    }
-
-    fn matching_node_indices(
+    fn matching_nodes(
         &mut self,
-        snapshot_id: SnapshotId,
         store: &FileTreeStore,
         query: &PreparedQuery,
+        kind_titles: &KindTitles,
         check: Check<'_>,
     ) -> Result<Vec<NodeIndex>, Cancelled> {
-        if self.cached.as_ref().is_some_and(|cached| {
-            cached.snapshot_id != snapshot_id || cached.content_id != store.content_id()
-        }) {
-            self.cached = None;
-        }
-        let mut matched = Vec::with_capacity(store.node_count().min(256));
-
-        // Reuse a valid text index, but do not build one just to filter metadata.
-        if !query.has_text() && self.cached.is_none() {
+        let mut matched = Vec::new();
+        let matches_metadata = |index: NodeIndex| {
+            store.node(index).is_some_and(|node| {
+                query.matches_metadata(node.allocated_size, ItemKindFilter::classification(node))
+            })
+        };
+        // The names are not needed just to filter metadata.
+        if !query.has_text() {
             for (offset, &index) in store.indexed_node_indices().iter().enumerate() {
                 check_every_256(offset, &mut *check)?;
-                // Same membership as the text index: the scope root is excluded.
-                if store.parent_index(index).is_none() {
-                    continue;
-                }
-                let Some(node) = store.node(index) else { continue };
-                if query.matches_metadata(node.allocated_size, ItemKindFilter::classification(node)) {
+                if store.parent_index(index).is_some() && matches_metadata(index) {
                     matched.push(index);
                 }
             }
@@ -510,69 +638,73 @@ impl FileSearchService {
             return Ok(matched);
         }
 
-        if self.cached.is_none() {
-            let index = SearchIndex::build(store, &mut *check)?;
-            self.cached = Some(CachedIndex {
-                snapshot_id,
-                content_id: store.content_id(),
-                index,
-            });
-        }
-        let index = &self.cached.as_ref().expect("index was just cached").index;
+        let names = match &mut self.names {
+            Some(names) => &*names,
+            names => names.insert(NameIndex::build(store, &mut *check)?),
+        };
+        let text_matches = names.matches(&query.normalized_text, kind_titles);
+        check()?;
         let path_query = if query.includes_path {
             PathQuery::new(&query.normalized_path_text)
         } else {
             None
         };
-        let mut states = if path_query.is_some() {
-            vec![MatchState::default(); index.parent_groups.len()]
-        } else {
-            Vec::new()
+        let Some(path_query) = path_query else {
+            for (offset, &index) in names.nodes.iter().enumerate() {
+                check_every_256(offset, &mut *check)?;
+                if text_matches[offset] && matches_metadata(index) {
+                    matched.push(index);
+                }
+            }
+            return Ok(matched);
         };
-        let mut unresolved = Vec::with_capacity(index.parent_groups.len().min(64));
 
-        for (offset, entry) in index.entries.iter().enumerate() {
+        let paths = match &mut self.paths {
+            Some(paths) => &*paths,
+            paths => paths.insert(PathIndex::build(store, names, &mut *check)?),
+        };
+        let mut states = vec![MatchState::default(); paths.parent_groups.len()];
+        let mut unresolved = Vec::with_capacity(paths.parent_groups.len().min(64));
+        for (offset, &index) in names.nodes.iter().enumerate() {
             check_every_256(offset, &mut *check)?;
-            if !query.matches_metadata(entry.allocated_size, entry.item_kind) {
+            if !matches_metadata(index) {
                 continue;
             }
-            if !query.has_text()
-                || (entry.haystack.len() >= query.normalized_text.len()
-                    && contains_characters(&entry.haystack, &query.normalized_text))
-            {
-                matched.push(entry.node_index);
+            if text_matches[offset] {
+                matched.push(index);
                 continue;
             }
-            let Some(path_query) = &path_query else { continue };
-            if entry.parent_path_slot == NO_SLOT {
+            let slot = paths.entries[offset].parent_slot;
+            if slot == NO_SLOT {
                 continue;
             }
-            let Some(component) = &entry.normalized_path_component else {
-                if store.node(entry.node_index).is_some_and(|node| {
+            let Some(component) = paths.component(offset, names) else {
+                if store.node(index).is_some_and(|node| {
                     contains_characters(&normalize(&node.path), &query.normalized_path_text)
                 }) {
-                    matched.push(entry.node_index);
+                    matched.push(index);
                 }
                 continue;
             };
-            let slot = entry.parent_path_slot as usize;
+            let slot = slot as usize;
             let parent_state = if states[slot].resolved {
                 states[slot]
             } else {
-                index.parent_path_match_state(
+                paths.parent_match_state(
+                    names,
                     slot,
-                    path_query,
+                    &path_query,
                     &mut states,
                     &mut unresolved,
                     store,
                     &mut *check,
                 )?
             };
-            let matches_path = path_query.contains_whole_path(parent_state)
+            if path_query.contains_whole_path(parent_state)
                 || (path_query.parent_suffix.is_full_match(parent_state.parent_suffix)
-                    && has_character_prefix(component, &path_query.component_prefix));
-            if matches_path {
-                matched.push(entry.node_index);
+                    && has_character_prefix(component, &path_query.component_prefix))
+            {
+                matched.push(index);
             }
         }
         check()?;
@@ -585,10 +717,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_separators_make_a_query_match_paths() {
+        assert!(query_includes_path("a/b"));
+        assert!(query_includes_path("a\\"));
+        assert!(!query_includes_path("ab"));
+        assert!(!query_includes_path("/\u{fe0f}"));
+    }
+
+    #[test]
     fn normalization_folds_case_and_diacritics() {
         assert_eq!(normalize("Résumé.PDF"), "resume.pdf");
         assert_eq!(normalize("Straße"), "strasse");
         assert_eq!(normalize("ABC"), "abc");
+        assert_eq!(normalize("\u{1112}\u{1161}\u{11ab}"), "\u{d55c}");
         assert_eq!(normalize_path_component("lower/case"), "lower/case");
         assert_eq!(normalize_path_component("Upper"), "upper");
     }

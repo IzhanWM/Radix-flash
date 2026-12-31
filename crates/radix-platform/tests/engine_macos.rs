@@ -19,7 +19,7 @@ use radix_fs::macos::{MacDirectory, MacFileSystem};
 use radix_fs::{Batch, ChildName, Directory, EntryMetadata, FileSystem, VolumeCapacity};
 use radix_scan::engine::ScanEngine;
 use radix_scan::metadata::NodeMetadata;
-use radix_scan::rescan::{Changes, FileSystemEventFlags, FileSystemEventRecord, IncrementalRescan, Progress};
+use radix_scan::rescan::{Changes, FileSystemEventFlags, FileSystemEventRecord, IncrementalRescan};
 use radix_scan::summary::never_cancelled;
 
 const MIB: usize = 1024 * 1024;
@@ -524,7 +524,7 @@ fn rescans_exclude_by_the_case_policy_of_the_volume() {
         IncrementalRescan::new(&engine, &baseline, &options, never_cancelled())
             .unwrap()
             .run(&changes, &mut |progress| {
-                count += usize::from(matches!(progress, Progress::Reading { .. }));
+                count += usize::from(!progress.is_updating_tree);
             })
             .unwrap();
         count

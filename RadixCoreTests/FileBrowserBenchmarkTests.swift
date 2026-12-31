@@ -54,7 +54,7 @@ struct FileBrowserBenchmarkTests {
             }
             #expect(measurement.value.count == phase.count)
             if !phase.order.isEmpty, measurement.value.count > 1 {
-                Self.assertSorted(measurement.value, using: phase.order)
+                Self.assertSorted(Array(measurement.value), using: phase.order)
             }
             Self.report(
                 phase: phase.name,
@@ -66,7 +66,7 @@ struct FileBrowserBenchmarkTests {
                     startRSS: measurement.startRSS,
                     endRSS: measurement.endRSS,
                     phasePeakRSS: measurement.peakRSS,
-                    extra: "scenario=\(scenario) fingerprint=\(Self.fingerprint(measurement.value))"
+                    extra: "scenario=\(scenario) fingerprint=\(Self.fingerprint(Array(measurement.value)))"
                 )
             )
         }
@@ -275,12 +275,12 @@ struct FileBrowserBenchmarkTests {
             sortOrder: []
         )
         #expect(filterSamples.allSatisfy { $0.resultCount == fixture.fileCount })
-        let largeResults = try await searchService.search(
+        let largeResults = Array(try await searchService.search(
             snapshotID: snapshotID,
             treeStore: fixture.store,
             query: filterQuery,
             sortOrder: []
-        )
+        ))
         Self.reportSamples(
             phase: "filter_large",
             samples: filterSamples,
@@ -289,7 +289,7 @@ struct FileBrowserBenchmarkTests {
 
         let sortOrder = [FileNodeTableComparator(field: .allocatedSize, order: .reverse)]
         let sortingMeasurement = await Self.measureAsyncWithMemory {
-            FileBrowserResults.sorted(
+            try! FileBrowserResults.sorted(
                 largeResults,
                 sortOrder: sortOrder,
                 fileTreeStore: fixture.store
@@ -541,14 +541,17 @@ struct FileBrowserBenchmarkTests {
         baselineSortSeconds: Double
     ) async throws -> BenchmarkCancellationMeasurement {
         let task = Task.detached {
-            _ = try FileBrowserResults.sorted(
-                nodes,
-                sortOrder: sortOrder,
-                fileTreeStore: store,
-                cancellationCheck: {
-                    try Task.checkCancellation()
-                }
-            )
+            let cancellation = ParallelCancellation()
+            _ = try await withTaskCancellationHandler {
+                try FileBrowserResults.sorted(
+                    nodes,
+                    sortOrder: sortOrder,
+                    fileTreeStore: store,
+                    cancellation: cancellation
+                )
+            } onCancel: {
+                cancellation.cancel()
+            }
             return ContinuousClock.now
         }
         let delaySeconds = min(max(baselineSortSeconds * 0.5, 0.01), 1.5)
@@ -616,7 +619,6 @@ struct FileBrowserBenchmarkTests {
         ]
         nodes.reserveCapacity(nodeCount)
         var childIndicesByIndex = Array(repeating: [FileTreeNodeIndex](), count: nodeCount)
-        var parentIndices = [FileTreeNodeIndex?](repeating: nil, count: nodeCount)
         var rootChildren: [FileTreeNodeIndex] = []
         rootChildren.reserveCapacity(directoryCount)
 
@@ -640,7 +642,6 @@ struct FileBrowserBenchmarkTests {
                     isSynthetic: false,
                     isAutoSummarized: false
                 ))
-            parentIndices[Int(directoryIndex.rawValue)] = rootIndex
             rootChildren.append(directoryIndex)
 
             var directoryChildren: [FileTreeNodeIndex] = []
@@ -671,28 +672,13 @@ struct FileBrowserBenchmarkTests {
                         isSynthetic: false,
                         isAutoSummarized: false
                     ))
-                parentIndices[Int(fileIndex.rawValue)] = directoryIndex
                 directoryChildren.append(fileIndex)
             }
             childIndicesByIndex[Int(directoryIndex.rawValue)] = directoryChildren
         }
         childIndicesByIndex[0] = rootChildren
 
-        let store = FileTreeStore(
-            verifiedRootIndex: rootIndex,
-            nodes: nodes,
-            childIndicesByIndex: childIndicesByIndex,
-            parentIndices: parentIndices,
-            orderedNodeIndices: nodes.indices.map { FileTreeNodeIndex(rawValue: UInt32($0)) },
-            aggregateStats: ScanAggregateStats(
-                totalAllocatedSize: Int64(fileCount),
-                totalLogicalSize: Int64(fileCount),
-                fileCount: fileCount,
-                directoryCount: directoryCount + 1,
-                accessibleItemCount: nodeCount,
-                inaccessibleItemCount: 0
-            )
-        )
+        let store = FileTreeStore(nodes: nodes, childIndicesByIndex: childIndicesByIndex)
         let expectedTextQueryCount =
             filesPerDirectory > 777
             ? ((directoryCount - 1) / 100) + 1
@@ -740,7 +726,6 @@ struct FileBrowserBenchmarkTests {
         ]
         nodes.reserveCapacity(nodeCount)
         var childIndicesByIndex = Array(repeating: [FileTreeNodeIndex](), count: nodeCount)
-        var parentIndices = [FileTreeNodeIndex?](repeating: nil, count: nodeCount)
 
         // A forest of bounded chains keeps the fixture realistic while making
         // parent-path storage scale with directory count rather than shallow breadth.
@@ -782,7 +767,6 @@ struct FileBrowserBenchmarkTests {
                     isSynthetic: false,
                     isAutoSummarized: false
                 ))
-            parentIndices[Int(directoryIndex.rawValue)] = parentIndex
             childIndicesByIndex[Int(parentIndex.rawValue)].append(directoryIndex)
         }
 
@@ -813,25 +797,10 @@ struct FileBrowserBenchmarkTests {
                     isSynthetic: false,
                     isAutoSummarized: false
                 ))
-            parentIndices[Int(fileIndex.rawValue)] = directoryIndex
             childIndicesByIndex[Int(directoryIndex.rawValue)].append(fileIndex)
         }
 
-        let store = FileTreeStore(
-            verifiedRootIndex: rootIndex,
-            nodes: nodes,
-            childIndicesByIndex: childIndicesByIndex,
-            parentIndices: parentIndices,
-            orderedNodeIndices: nodes.indices.map { FileTreeNodeIndex(rawValue: UInt32($0)) },
-            aggregateStats: ScanAggregateStats(
-                totalAllocatedSize: Int64(fileCount),
-                totalLogicalSize: Int64(fileCount),
-                fileCount: fileCount,
-                directoryCount: directoryCount + 1,
-                accessibleItemCount: nodeCount,
-                inaccessibleItemCount: 0
-            )
-        )
+        let store = FileTreeStore(nodes: nodes, childIndicesByIndex: childIndicesByIndex)
         let pathDirectoryOffset = min(maximumDepth - 1, directoryCount - 1)
         let pathDirectoryIndex = FileTreeNodeIndex(rawValue: UInt32(pathDirectoryOffset + 1))
         return Fixture(

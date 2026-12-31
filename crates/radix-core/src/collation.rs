@@ -7,9 +7,15 @@
 //! 1. ICU4X root collation at secondary strength with numeric ordering
 //!    (case and width differences are tertiary, so they are ignored; accents
 //!    are secondary and count);
-//! 2. on a tie, the same collation at tertiary strength;
+//! 2. on a tie, the first difference decides: a number with fewer leading
+//!    zeros comes first, and other text follows the same collation at tertiary
+//!    strength;
 //! 3. on a tie, UTF-16 code unit order, as CoreFoundation's forced ordering
 //!    (`"aaa" > "AAA"`).
+//!
+//! Foundation compares only what follows the first difference, which makes it
+//! contradict itself for a few characters, such as the ligature "ﬁ". This is
+//! a total order, so sorting with it is safe.
 //!
 //! The root collation equals `en`, the locale the parity fixtures use.
 //! Golden fixtures exported from the Swift app check the order (M0).
@@ -17,7 +23,7 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-use icu_collator::options::{CollatorOptions, Strength};
+use icu_collator::options::{CaseLevel, CollatorOptions, Strength};
 use icu_collator::preferences::CollationNumericOrdering;
 use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 
@@ -26,6 +32,10 @@ use crate::record::FileNodeRecord;
 fn collator(strength: Strength) -> CollatorBorrowed<'static> {
     let mut options = CollatorOptions::default();
     options.strength = Some(strength);
+    // Case counts before other small differences, such as width.
+    if strength == Strength::Tertiary {
+        options.case_level = Some(CaseLevel::On);
+    }
     let mut preferences = CollatorPreferences::default();
     preferences.numeric_ordering = Some(CollationNumericOrdering::True);
     Collator::try_new(preferences, options).expect("compiled root collation data is present")
@@ -55,10 +65,38 @@ pub fn localized_standard_compare(lhs: &str, rhs: &str) -> Ordering {
 
 /// The order through ICU alone, without the ASCII fast path.
 fn icu_compare(lhs: &str, rhs: &str) -> Ordering {
-    secondary()
-        .compare(lhs, rhs)
-        .then_with(|| tertiary().compare(lhs, rhs))
+    secondary().compare(lhs, rhs).then_with(|| tie_break(lhs, rhs))
+}
+
+/// The order of two names that differ at most in case, width and leading zeros.
+/// It compares lists of parts of each name, so it is a total order.
+fn tie_break(lhs: &str, rhs: &str) -> Ordering {
+    let (mut lhs_rest, mut rhs_rest) = (lhs, rhs);
+    while !lhs_rest.is_empty() && !rhs_rest.is_empty() {
+        let (lhs_text, lhs_digits, lhs_end) = split_at_number(lhs_rest);
+        let (rhs_text, rhs_digits, rhs_end) = split_at_number(rhs_rest);
+        let order = tertiary()
+            .compare(lhs_text, rhs_text)
+            .then_with(|| lhs_digits.len().cmp(&rhs_digits.len()));
+        if order != Ordering::Equal {
+            return order;
+        }
+        (lhs_rest, rhs_rest) = (lhs_end, rhs_end);
+    }
+    lhs_rest
+        .len()
+        .min(1)
+        .cmp(&rhs_rest.len().min(1))
         .then_with(|| lhs.encode_utf16().cmp(rhs.encode_utf16()))
+}
+
+/// The text before the first ASCII number, that number, and the rest.
+fn split_at_number(text: &str) -> (&str, &str, &str) {
+    let start = text.find(|c: char| c.is_ascii_digit()).unwrap_or(text.len());
+    let (before, rest) = text.split_at(start);
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let (digits, rest) = rest.split_at(end);
+    (before, digits, rest)
 }
 
 /// Whether [`localized_standard_compare`] orders `name` against any other
@@ -162,8 +200,9 @@ fn ascii_table() -> &'static AsciiTable {
 /// For printable ASCII the root collation gives each byte one collation
 /// element with a common secondary weight, except that a run of digits is
 /// one number (numeric ordering, leading zeros ignored). So: compare the
-/// primaries token by token (numbers by value), then the first tertiary
-/// difference, then the bytes (UTF-16 order equals byte order for ASCII).
+/// primaries token by token (numbers by value), then the first difference in
+/// tertiary weight or leading zeros, then the bytes (UTF-16 order equals byte
+/// order for ASCII).
 fn ascii_compare(lhs: &[u8], rhs: &[u8]) -> Option<Ordering> {
     if !has_fast_order_bytes(lhs) || !has_fast_order_bytes(rhs) {
         return None;
@@ -194,7 +233,7 @@ fn fast_order(lhs: &[u8], rhs: &[u8]) -> Ordering {
         (significant, end)
     };
     let (mut i, mut j) = (0, 0);
-    let mut tertiary = Ordering::Equal;
+    let mut tie = Ordering::Equal;
     while i < lhs.len() && j < rhs.len() {
         let (a, b) = (lhs[i], rhs[j]);
         if a.is_ascii_digit() && b.is_ascii_digit() {
@@ -206,6 +245,9 @@ fn fast_order(lhs: &[u8], rhs: &[u8]) -> Ordering {
             if order != Ordering::Equal {
                 return order;
             }
+            if tie == Ordering::Equal {
+                tie = (end_a - i).cmp(&(end_b - j));
+            }
             i = end_a;
             j = end_b;
             continue;
@@ -214,21 +256,20 @@ fn fast_order(lhs: &[u8], rhs: &[u8]) -> Ordering {
         if rank_a != rank_b {
             return rank_a.cmp(&rank_b);
         }
-        if tertiary == Ordering::Equal {
-            tertiary = table.tertiary[usize::from(a)].cmp(&table.tertiary[usize::from(b)]);
+        if tie == Ordering::Equal {
+            tie = table.tertiary[usize::from(a)].cmp(&table.tertiary[usize::from(b)]);
         }
         i += 1;
         j += 1;
     }
     let primary = (i < lhs.len()).cmp(&(j < rhs.len()));
-    primary.then(tertiary).then_with(|| lhs.cmp(rhs))
+    primary.then(tie).then_with(|| lhs.cmp(rhs))
 }
 
 /// A precomputed Finder-order key for a name: the tertiary-strength ICU
 /// sort key, whose byte order equals collation order at that strength.
-/// Tertiary order refines secondary order, so comparing keys and then the
-/// UTF-16 code units gives exactly [`localized_standard_compare`], with the
-/// collation work done once per name instead of once per comparison.
+/// Tertiary order refines secondary order, so nearly all comparisons need
+/// only the keys, and the collation work is done once per name.
 #[must_use]
 pub fn name_sort_key(name: &str) -> Box<[u8]> {
     let mut key = Vec::with_capacity(name.len() * 3 + 8);
@@ -242,9 +283,21 @@ pub fn compare_with_sort_keys(lhs: &str, lhs_key: &[u8], rhs: &str, rhs_key: &[u
     if lhs == rhs {
         return Ordering::Equal;
     }
+    // A separator of one ends the part of a key for each strength.
+    let mut level = 0;
+    for (lhs_byte, rhs_byte) in lhs_key.iter().zip(rhs_key) {
+        if lhs_byte != rhs_byte {
+            return lhs_byte.cmp(rhs_byte);
+        }
+        level += u8::from(*lhs_byte == 1);
+        if level == 2 {
+            return tie_break(lhs, rhs);
+        }
+    }
     lhs_key
-        .cmp(rhs_key)
-        .then_with(|| lhs.encode_utf16().cmp(rhs.encode_utf16()))
+        .len()
+        .cmp(&rhs_key.len())
+        .then_with(|| tie_break(lhs, rhs))
 }
 
 /// `FileTreeStore.areInDisplayOrder`: larger allocation first, then Finder name order.
@@ -291,6 +344,32 @@ mod tests {
         );
         assert_ne!(localized_standard_compare("aaa", "AAA"), Ordering::Equal);
         assert_eq!(localized_standard_compare("Zebra", "apple"), Ordering::Greater);
+    }
+
+    /// The orders are Foundation's.
+    #[test]
+    fn fewer_leading_zeros_come_first_unless_the_case_differs_before() {
+        for (lhs, rhs) in [
+            ("file2", "file02"),
+            ("file02", "file002"),
+            ("file02", "File2"),
+            ("item-1.dat", "item-0001.dat"),
+            ("file2B", "file02b"),
+            ("file02a", "file2b"),
+            ("é2B", "é02b"),
+            ("é02", "É2"),
+        ] {
+            assert_eq!(
+                localized_standard_compare(lhs, rhs),
+                Ordering::Less,
+                "{lhs} {rhs}"
+            );
+            assert_eq!(
+                localized_standard_compare(rhs, lhs),
+                Ordering::Greater,
+                "{lhs} {rhs}"
+            );
+        }
     }
 
     #[test]

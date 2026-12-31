@@ -66,26 +66,6 @@ nonisolated struct FileSystemEventFlags: OptionSet, Codable, Hashable, Sendable 
     static let itemCloned = Self(rawValue: 1 << 15)
     static let itemIsHardLink = Self(rawValue: 1 << 16)
     static let itemIsLastHardLink = Self(rawValue: 1 << 17)
-
-    /// Why the history can't account for every change, if so.
-    var historyFallbackReason: IncrementalRescanFallbackReason? {
-        if contains(.userDropped) { return .userDroppedEvents }
-        if contains(.kernelDropped) { return .kernelDroppedEvents }
-        if contains(.eventIDsWrapped) { return .eventIDsWrapped }
-        if contains(.rootChanged) { return .watchedRootChanged }
-        if !isDisjoint(with: [.volumeMounted, .volumeUnmounted]) { return .nestedVolumeChanged }
-        // One event for many changes doesn't tell which linked files are among them.
-        if contains(.mustScanSubdirectories) { return .eventHistoryUnavailable }
-        return nil
-    }
-
-    var concernsLinkedFile: Bool {
-        !isDisjoint(with: [.itemIsHardLink, .itemIsLastHardLink, .itemCloned])
-    }
-
-    var invalidatesHistory: Bool {
-        !isDisjoint(with: [.userDropped, .kernelDropped, .eventIDsWrapped, .rootChanged])
-    }
 }
 
 /// Producers supply absolute paths in the scan's namespace. Preserve them:

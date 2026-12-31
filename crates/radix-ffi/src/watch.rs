@@ -15,7 +15,6 @@ use crate::handle::bytes;
 #[serde(rename_all = "camelCase")]
 pub struct WatchRequest {
     pub path: String,
-    pub resolved_path: String,
     /// Report events after this one.
     pub since: u64,
     /// In seconds.
@@ -93,8 +92,12 @@ pub unsafe extern "C" fn radix_watch_start(
     let started = catch_unwind(AssertUnwindSafe(|| {
         let request: WatchRequest = serde_json::from_slice(request).ok()?;
         let folder = WatchedFolder {
+            // Events name the folder without symbolic links: `/private/tmp` for `/tmp`.
+            resolved_path: std::fs::canonicalize(&request.path)
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .unwrap_or_else(|| request.path.clone()),
             path: request.path,
-            resolved_path: request.resolved_path,
             since: request.since,
         };
         let latency = Duration::try_from_secs_f64(request.latency).ok()?;

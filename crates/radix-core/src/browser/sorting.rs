@@ -1,8 +1,6 @@
 use std::cmp::Ordering;
 
 use crate::browser::results::package_contents_are_hidden;
-use crate::collation::localized_standard_compare;
-use crate::labels::{display_name, item_kind};
 use crate::record::{FileNodeRecord, Timestamp};
 
 /// A sortable table column.
@@ -44,22 +42,6 @@ impl FileNodeTableComparator {
     #[must_use]
     pub const fn with_order(field: SortField, order: SortOrder) -> Self {
         Self { field, order }
-    }
-
-    /// Compares two nodes by this column. Package contents that are hidden
-    /// count as zero files, as the table shows them.
-    #[must_use]
-    pub fn compare(&self, lhs: &FileNodeRecord, rhs: &FileNodeRecord) -> Ordering {
-        let result = match self.field {
-            SortField::Name => localized_standard_compare(display_name(lhs), display_name(rhs)),
-            SortField::AllocatedSize => lhs.allocated_size.cmp(&rhs.allocated_size),
-            SortField::ItemKind => localized_standard_compare(item_kind(lhs), item_kind(rhs)),
-            SortField::DescendantFileCount => {
-                displayed_file_count(lhs, None).cmp(&displayed_file_count(rhs, None))
-            }
-            SortField::LastModified => compare_optional_dates(lhs.last_modified, rhs.last_modified),
-        };
-        self.order.apply(result)
     }
 }
 

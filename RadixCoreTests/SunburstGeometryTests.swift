@@ -155,12 +155,28 @@ struct SunburstGeometryTests {
         let firstSegment = try #require(segments.first)
         let size = CGSize(width: 300, height: 300)
 
-        #expect(firstSegment.innerRadius == SunburstLayout.centerRadius)
-        #expect(SunburstCenterHitTester.contains(point: CGPoint(x: 150, y: 150), in: size))
-        #expect(SunburstCenterHitTester.contains(point: pointInRing(radius: 0.21, in: size), in: size))
-        #expect(!(SunburstCenterHitTester.contains(point: pointInRing(radius: 0.23, in: size), in: size)))
+        let hole = firstSegment.innerRadius
+
+        #expect(hole == SunburstLayout.centerRadiusOfOneRing)
+        #expect(SunburstCenterHitTester.contains(point: CGPoint(x: 150, y: 150), in: size, radius: hole))
+        #expect(SunburstCenterHitTester.contains(point: pointInRing(radius: hole - 0.01, in: size), in: size, radius: hole))
+        #expect(!SunburstCenterHitTester.contains(point: pointInRing(radius: hole + 0.01, in: size), in: size, radius: hole))
         let index = SunburstHitTestIndex(segmentIndex: SunburstSegmentIndex(segments: segments))
         #expect(index.segment(at: CGPoint(x: 150, y: 150), in: size) == nil)
+    }
+
+    @Test
+    func testShallowFolderReachesTheOuterEdgeWhateverTheDepthLimit() throws {
+        let children = [
+            makeTestFileNode(id: "/root/a", name: "a", size: 3),
+            makeTestFileNode(id: "/root/b", name: "b", size: 1),
+        ]
+        let root = makeTestDirectoryNode(id: "/root", name: "root", children: children)
+        let store = makeStore(root: root, children: children)
+
+        let segments = SunburstLayout.segments(in: store, rootID: root.id, depthLimit: 6)
+
+        #expect(segments.allSatisfy { abs($0.outerRadius - 0.99) < 0.0001 })
     }
 
     @Test
@@ -257,7 +273,7 @@ struct SunburstGeometryTests {
     }
 
     @Test
-    func testFocusedSubtreeKeepsScanRootBranchFamily() {
+    func testEachItemOfTheFocusedFolderHasItsOwnColor() {
         let nestedChildren = [
             makeTestFileNode(id: "/root/a/child-1", name: "child-1", size: 2),
             makeTestFileNode(id: "/root/a/child-2", name: "child-2", size: 1),
@@ -274,7 +290,8 @@ struct SunburstGeometryTests {
 
         let focusedSegments = SunburstLayout.segments(in: store, rootID: branchA.id, depthLimit: 1)
 
-        #expect(focusedSegments.map(\.colorToken.branchID) == [branchA.id, branchA.id])
+        #expect(focusedSegments.map(\.colorToken.branchID) == nestedChildren.map(\.id))
+        #expect(Set(focusedSegments.map(\.colorToken.branchIndex)).count == nestedChildren.count)
     }
 
     @Test
@@ -288,7 +305,7 @@ struct SunburstGeometryTests {
 
         #expect(throws: CancellationError.self) {
             try SunburstLayout.segments(
-                in: store,
+                in: DiskMapTreeStore(store),
                 rootID: root.id,
                 depthLimit: 2,
                 cancellationCheck: {
@@ -301,24 +318,6 @@ struct SunburstGeometryTests {
         }
     }
 
-    @Test
-    func testGroupedRootReusesChildrenForLayout() throws {
-        let children = [
-            makeTestFileNode(id: "/root/visible", name: "visible", size: 999),
-            makeTestFileNode(id: "/root/small-a", name: "small-a", size: 1),
-            makeTestFileNode(id: "/root/small-b", name: "small-b", size: 1),
-        ]
-        let root = makeTestDirectoryNode(id: "/root", name: "root", children: children)
-        let tree = ChartReadProbe(makeStore(root: root, children: children))
-
-        let segments = try SunburstLayout.segments(
-            in: tree, rootID: root.id, depthLimit: 1, cancellationCheck: {}
-        )
-        #expect(segments.count == 2)
-        #expect(segments.contains { $0.isAggregate })
-        #expect(tree.childReadCount(for: root.id) == 1)
-        #expect(tree.projectedNodeCount == children.count)
-    }
 }
 
 private func pointInside(segment: SunburstSegment, in size: CGSize) -> CGPoint {

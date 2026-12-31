@@ -7,10 +7,20 @@ use crate::browser::sorting::{
 };
 use crate::cancel::{Cancelled, check_every_256};
 use crate::collation::localized_standard_compare;
-use crate::labels::{display_name, item_kind};
+use crate::labels::{ItemKind, KindTitles, display_name};
 use crate::record::FileNodeRecord;
 use crate::sort;
 use crate::store::FileTreeStore;
+use crate::tree::NodeIndex;
+
+/// How the table shows its rows.
+#[derive(Clone, Copy, Debug)]
+pub struct TableOrder<'a> {
+    /// Sort descriptors, the first one deciding first. None keeps the rows as they come.
+    pub comparators: &'a [FileNodeTableComparator],
+    /// The names of the kinds, for sorting and searching by them.
+    pub kind_titles: &'a KindTitles,
+}
 
 /// Whether a package's contents are hidden from the table: a non-summarized
 /// package with content whose children are not in the store.
@@ -23,102 +33,82 @@ pub fn package_contents_are_hidden(node: &FileNodeRecord, store: Option<&FileTre
         && store.is_none_or(|store| !store.contains_children(Some(&node.id)))
 }
 
-/// `nodes` without those in (or below) `hidden_node_ids`, such as the Discard Pile.
+/// The rows of the current folder: `nodes`, which must be in `store`, without
+/// those in (or below) `hidden_node_ids`, such as the Discard Pile; filtered by
+/// `query` when it is active, then sorted.
 ///
 /// # Errors
 /// Returns [`Cancelled`] when `check` does.
-pub fn visible_nodes(
-    nodes: Vec<FileNodeRecord>,
-    hidden_node_ids: &HashSet<String>,
-    store: Option<&FileTreeStore>,
-    mut check: impl FnMut() -> Result<(), Cancelled>,
-) -> Result<Vec<FileNodeRecord>, Cancelled> {
-    let Some(store) = store.filter(|_| !hidden_node_ids.is_empty()) else {
-        check()?;
-        return Ok(nodes);
-    };
-    let hidden = store.prepared_node_set(hidden_node_ids.iter());
-    let mut visible = Vec::with_capacity(nodes.len());
-    for (offset, node) in nodes.into_iter().enumerate() {
-        check_every_256(offset, &mut check)?;
-        if !store.is_node_or_descendant(&node.id, &hidden) {
-            visible.push(node);
-        }
-    }
-    check()?;
-    Ok(visible)
-}
-
-/// The current folder's rows: filtered by `query` when it is active, then sorted.
-///
-/// # Errors
-/// Returns [`Cancelled`] when `check` does.
-pub fn filtered_and_sorted_current_contents(
-    nodes: Vec<FileNodeRecord>,
+pub fn folder_contents(
+    store: &FileTreeStore,
+    nodes: &[NodeIndex],
     query: &FileBrowserQuery,
-    sort_order: &[FileNodeTableComparator],
-    store: Option<&FileTreeStore>,
+    order: TableOrder<'_>,
+    hidden_node_ids: &HashSet<String>,
     mut check: impl FnMut() -> Result<(), Cancelled>,
-) -> Result<Vec<FileNodeRecord>, Cancelled> {
-    if !query.is_active() {
-        check()?;
-        return sorted(nodes, sort_order, store, check);
-    }
-    let prepared = query.prepared();
-    let mut filtered = Vec::with_capacity(nodes.len().min(256));
-    for (offset, node) in nodes.into_iter().enumerate() {
+) -> Result<Vec<NodeIndex>, Cancelled> {
+    check()?;
+    let hidden = store.prepared_node_set(hidden_node_ids.iter());
+    let prepared = query.is_active().then(|| query.prepared());
+    let mut visible = Vec::with_capacity(nodes.len());
+    for (offset, &index) in nodes.iter().enumerate() {
         check_every_256(offset, &mut check)?;
-        if prepared.matches(&node) {
-            filtered.push(node);
+        let Some(node) = store.node(index) else { continue };
+        if (hidden_node_ids.is_empty() || !store.is_node_or_descendant(&node.id, &hidden))
+            && prepared
+                .as_ref()
+                .is_none_or(|query| query.matches(node, order.kind_titles))
+        {
+            visible.push(index);
         }
     }
-    check()?;
-    sorted(filtered, sort_order, store, check)
+    sorted(store, visible, order, check)
 }
 
-/// Sorts by the descriptors in turn, then by name, then by ID. An empty
-/// `sort_order` keeps the input order.
+/// Sorts by the descriptors in turn, then by name, then by ID.
 ///
 /// # Errors
 /// Returns [`Cancelled`] when `check` does.
 pub fn sorted(
-    nodes: Vec<FileNodeRecord>,
-    sort_order: &[FileNodeTableComparator],
-    store: Option<&FileTreeStore>,
+    store: &FileTreeStore,
+    mut rows: Vec<NodeIndex>,
+    order: TableOrder<'_>,
     mut check: impl FnMut() -> Result<(), Cancelled>,
-) -> Result<Vec<FileNodeRecord>, Cancelled> {
+) -> Result<Vec<NodeIndex>, Cancelled> {
     check()?;
-    if sort_order.is_empty() {
-        return Ok(nodes);
+    if order.comparators.is_empty() {
+        return Ok(rows);
     }
-    let prepares_kind = sort_order.iter().any(|c| c.field == SortField::ItemKind);
-    let prepares_count = sort_order
-        .iter()
-        .any(|c| c.field == SortField::DescendantFileCount);
-    let mut indices = Vec::with_capacity(nodes.len());
-    let mut kinds = Vec::new();
-    let mut counts = Vec::new();
-    for (offset, node) in nodes.iter().enumerate() {
+    let mut nodes = Vec::with_capacity(rows.len());
+    for (offset, &index) in rows.iter().enumerate() {
         check_every_256(offset, &mut check)?;
-        indices.push(offset);
-        if prepares_kind {
-            kinds.push(item_kind(node));
-        }
-        if prepares_count {
-            counts.push(displayed_file_count(node, store));
-        }
+        nodes.push(store.node(index).expect("rows are nodes of the store"));
     }
-    check()?;
+    let counts: Vec<i64> = if order
+        .comparators
+        .iter()
+        .any(|comparator| comparator.field == SortField::DescendantFileCount)
+    {
+        nodes
+            .iter()
+            .map(|node| displayed_file_count(node, Some(store)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let kind_ranks = kind_ranks(order.kind_titles);
 
     let compare_names = |lhs: usize, rhs: usize| {
-        localized_standard_compare(display_name(&nodes[lhs]), display_name(&nodes[rhs]))
+        localized_standard_compare(display_name(nodes[lhs]), display_name(nodes[rhs]))
     };
-    sort::sort_by(&mut indices, &mut check, |&lhs, &rhs| {
-        for comparator in sort_order {
+    let kind_rank = |row: usize| kind_ranks[ItemKind::of(nodes[row]) as usize];
+    let mut offsets: Vec<usize> = (0..rows.len()).collect();
+    sort::sort_by(&mut offsets, &mut check, |&lhs, &rhs| {
+        for comparator in order.comparators {
             let result = match comparator.field {
                 SortField::Name => compare_names(lhs, rhs),
                 SortField::AllocatedSize => nodes[lhs].allocated_size.cmp(&nodes[rhs].allocated_size),
-                SortField::ItemKind => localized_standard_compare(kinds[lhs], kinds[rhs]),
+                SortField::ItemKind => kind_rank(lhs).cmp(&kind_rank(rhs)),
                 SortField::DescendantFileCount => counts[lhs].cmp(&counts[rhs]),
                 SortField::LastModified => {
                     compare_optional_dates(nodes[lhs].last_modified, nodes[rhs].last_modified)
@@ -131,14 +121,18 @@ pub fn sorted(
         }
         compare_names(lhs, rhs).then_with(|| localized_standard_compare(&nodes[lhs].id, &nodes[rhs].id))
     })?;
+    rows = offsets.into_iter().map(|offset| rows[offset]).collect();
     check()?;
+    Ok(rows)
+}
 
-    let mut slots: Vec<Option<FileNodeRecord>> = nodes.into_iter().map(Some).collect();
-    let mut result = Vec::with_capacity(slots.len());
-    for (step, index) in indices.into_iter().enumerate() {
-        check_every_256(step, &mut check)?;
-        result.push(slots[index].take().expect("each index appears once"));
-    }
-    check()?;
-    Ok(result)
+/// Kinds as numbers that sort like their titles. Equal titles are equal here.
+fn kind_ranks(titles: &KindTitles) -> [usize; ItemKind::COUNT] {
+    std::array::from_fn(|kind| {
+        titles
+            .0
+            .iter()
+            .filter(|title| localized_standard_compare(title, &titles.0[kind]) == Ordering::Less)
+            .count()
+    })
 }

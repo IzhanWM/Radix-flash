@@ -11,7 +11,6 @@ nonisolated final class RustWatch: @unchecked Sendable {
 
     private nonisolated struct Request: Encodable {
         let path: String
-        let resolvedPath: String
         let since: UInt64
         let latency: Double
     }
@@ -34,7 +33,6 @@ nonisolated final class RustWatch: @unchecked Sendable {
         stopFunction = stop
         let request = Request(
             path: targetURL.path,
-            resolvedPath: targetURL.resolvingSymlinksInPath().path,
             since: eventID,
             latency: latency
         )

@@ -438,7 +438,6 @@ struct TreemapResponsivenessBenchmark {
                     allocatedSize: Int64(filesPerDirectory),
                     descendantFileCount: filesPerDirectory
                 ))
-            parentIndices[Int(directoryIndex.rawValue)] = rootIndex
             rootChildren.append(directoryIndex)
 
             var directoryChildren: [FileTreeNodeIndex] = []
@@ -458,7 +457,6 @@ struct TreemapResponsivenessBenchmark {
                         allocatedSize: 1,
                         descendantFileCount: 1
                     ))
-                parentIndices[Int(fileIndex.rawValue)] = directoryIndex
                 directoryChildren.append(fileIndex)
             }
             childIndicesByIndex[Int(directoryIndex.rawValue)] = directoryChildren
@@ -473,7 +471,6 @@ struct TreemapResponsivenessBenchmark {
                 allocatedSize: Int64(denseFileCount),
                 descendantFileCount: denseFileCount
             ))
-        parentIndices[Int(denseDirectoryIndex.rawValue)] = rootIndex
         var denseChildren: [FileTreeNodeIndex] = []
         denseChildren.reserveCapacity(denseFileCount)
         for fileOffset in 0..<denseFileCount {
@@ -487,27 +484,12 @@ struct TreemapResponsivenessBenchmark {
                     allocatedSize: 1,
                     descendantFileCount: 1
                 ))
-            parentIndices[Int(fileIndex.rawValue)] = denseDirectoryIndex
             denseChildren.append(fileIndex)
         }
         childIndicesByIndex[Int(denseDirectoryIndex.rawValue)] = denseChildren
         childIndicesByIndex[0] = [denseDirectoryIndex] + rootChildren
 
-        let store = FileTreeStore(
-            verifiedRootIndex: rootIndex,
-            nodes: nodes,
-            childIndicesByIndex: childIndicesByIndex,
-            parentIndices: parentIndices,
-            orderedNodeIndices: nodes.indices.map { FileTreeNodeIndex(rawValue: UInt32($0)) },
-            aggregateStats: ScanAggregateStats(
-                totalAllocatedSize: Int64(regularFileCount + denseFileCount),
-                totalLogicalSize: Int64(regularFileCount + denseFileCount),
-                fileCount: regularFileCount + denseFileCount,
-                directoryCount: directoryCount + 2,
-                accessibleItemCount: nodeCount,
-                inaccessibleItemCount: 0
-            )
-        )
+        let store = FileTreeStore(nodes: nodes, childIndicesByIndex: childIndicesByIndex)
         return TreemapBenchmarkFixture(
             store: store,
             denseDirectoryID: denseDirectoryID
@@ -533,10 +515,6 @@ struct TreemapResponsivenessBenchmark {
         nodes.reserveCapacity(fileCount + 1)
         var rootChildren: [FileTreeNodeIndex] = []
         rootChildren.reserveCapacity(fileCount)
-        var parentIndices = [FileTreeNodeIndex?](
-            repeating: nil,
-            count: fileCount + 1
-        )
 
         for fileOffset in 0..<fileCount {
             let fileID = String(format: "%@/item-%05d.dat", rootID, fileOffset)
@@ -550,7 +528,6 @@ struct TreemapResponsivenessBenchmark {
                     descendantFileCount: 1
                 ))
             rootChildren.append(fileIndex)
-            parentIndices[Int(fileIndex.rawValue)] = rootIndex
         }
 
         var childIndicesByIndex = Array(
@@ -558,23 +535,7 @@ struct TreemapResponsivenessBenchmark {
             count: fileCount + 1
         )
         childIndicesByIndex[0] = rootChildren
-        let store = FileTreeStore(
-            verifiedRootIndex: rootIndex,
-            nodes: nodes,
-            childIndicesByIndex: childIndicesByIndex,
-            parentIndices: parentIndices,
-            orderedNodeIndices: nodes.indices.map {
-                FileTreeNodeIndex(rawValue: UInt32($0))
-            },
-            aggregateStats: ScanAggregateStats(
-                totalAllocatedSize: Int64(fileCount),
-                totalLogicalSize: Int64(fileCount),
-                fileCount: fileCount,
-                directoryCount: 1,
-                accessibleItemCount: fileCount + 1,
-                inaccessibleItemCount: 0
-            )
-        )
+        let store = FileTreeStore(nodes: nodes, childIndicesByIndex: childIndicesByIndex)
         let diskMapStore = DiskMapTreeStore(store)
         var samples: [ChartBenchmarkSupport.LayoutSample] = []
         samples.reserveCapacity(sampleCount)

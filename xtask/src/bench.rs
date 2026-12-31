@@ -3,8 +3,7 @@
 //! Same method as `tools/benchmark-rejected-probe.py`: one unrecorded warm-up
 //! round, then at least five recorded rounds whose order alternates, medians
 //! reported per side. Each side must produce identical fingerprints in every
-//! round; cross-side parity is reported (and required with
-//! `--require-parity`, which becomes the default once the M2 engine lands).
+//! round; cross-side parity is reported, and required with `--require-parity`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -180,8 +179,7 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
             println!("PARITY: MATCH. Swift and Rust produced identical trees, totals and warnings.")
         }
         Some(false) => {
-            let message = "PARITY: MISMATCH. Swift and Rust fingerprints differ \
-                           (expected until the M2 scan engine replaces the reference walker).";
+            let message = "PARITY: MISMATCH. Swift and Rust fingerprints differ.";
             if args.require_parity {
                 return Err(message.into());
             }
